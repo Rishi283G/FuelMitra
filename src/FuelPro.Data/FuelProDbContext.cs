@@ -355,6 +355,7 @@ public class FuelProDbContext : DbContext
         modelBuilder.Entity<SyncIdMapping>(entity =>
         {
             entity.HasIndex(e => new { e.TableName, e.RemoteGuid }).IsUnique();
+            entity.HasIndex(e => new { e.TableName, e.LocalId, e.StationId });
         });
 
         // DsmUser

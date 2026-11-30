@@ -71,6 +71,7 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _syncStatusText = "Not Connected";
     [ObservableProperty] private string _syncStatusToolTip = "Sync Status: Not Connected";
     [ObservableProperty] private bool _isSyncConnected;
+    [ObservableProperty] private string _syncVisualState = "Offline";
 
     // DSM status
     [ObservableProperty] private int _pendingDsmCount;
@@ -426,23 +427,81 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
         GC.SuppressFinalize(this);
     }
 
-    public void UpdateSyncStatus(DateTime lastSync, int pendingCount, bool isConnected, string statusMessage)
+    public readonly record struct SyncStatusPresentation(
+        string VisualState,
+        string StatusText,
+        string ToolTip,
+        bool IsConnected);
+
+    public static SyncStatusPresentation MapSyncStatusDisplay(
+        DateTime lastSync,
+        int pendingCount,
+        bool isConnected,
+        string? statusMessage)
     {
-        PendingSyncCount = pendingCount;
-        IsSyncConnected = isConnected;
-        
         var lastSyncStr = lastSync == DateTime.MinValue ? "Never" : lastSync.ToString("dd MMM yyyy hh:mm tt");
-        LastSyncTime = lastSyncStr;
+        var cleanMessage = (statusMessage ?? string.Empty).Trim();
 
         if (!isConnected)
         {
-            SyncStatusText = pendingCount > 0 ? $"Offline ({pendingCount} pending)" : "Offline";
-            SyncStatusToolTip = $"Status: Offline\nPending Changes: {pendingCount}\nLast Successful Sync: {lastSyncStr}\nRetrying automatically in the background...";
+            string offlineText = (cleanMessage.StartsWith("Sync disabled", StringComparison.OrdinalIgnoreCase)
+                || cleanMessage.StartsWith("Access Revoked", StringComparison.OrdinalIgnoreCase)
+                || cleanMessage.StartsWith("Database Error", StringComparison.OrdinalIgnoreCase))
+                ? cleanMessage
+                : (pendingCount > 0
+                    ? $"Offline — Waiting to reconnect ({pendingCount} pending)"
+                    : "Offline — Waiting to reconnect");
+
+            string offlineTip = $"Status: Offline — Waiting to reconnect\nPending Changes: {pendingCount}\nLast Successful Sync: {lastSyncStr}" +
+                (string.IsNullOrEmpty(cleanMessage) ? "" : $"\nDetails: {cleanMessage}");
+            return new SyncStatusPresentation("Offline", offlineText, offlineTip, false);
         }
-        else
+
+        if (cleanMessage.StartsWith("Syncing", StringComparison.OrdinalIgnoreCase)
+            || cleanMessage.StartsWith("Pulling", StringComparison.OrdinalIgnoreCase))
         {
-            SyncStatusText = string.IsNullOrWhiteSpace(statusMessage) ? "Synced" : statusMessage;
-            SyncStatusToolTip = $"Status: Online / Synced\nLast Successful Sync: {lastSyncStr}";
+            return new SyncStatusPresentation(
+                "Syncing",
+                cleanMessage,
+                $"Status: Online — Syncing\nPending Changes: {pendingCount}\nLast Successful Sync: {lastSyncStr}",
+                true);
         }
+
+        if (cleanMessage.Contains("conflict", StringComparison.OrdinalIgnoreCase))
+        {
+            return new SyncStatusPresentation(
+                "Conflict",
+                pendingCount > 0 ? $"Online — Sync conflict ({pendingCount} pending)" : "Online — Sync conflict",
+                $"Status: Online — Sync conflict\nPending Changes: {pendingCount}\nLast Successful Sync: {lastSyncStr}\nDetails: {cleanMessage}",
+                true);
+        }
+
+        if (cleanMessage.Contains("error", StringComparison.OrdinalIgnoreCase)
+            || cleanMessage.Contains("warnings", StringComparison.OrdinalIgnoreCase))
+        {
+            return new SyncStatusPresentation(
+                "Error",
+                pendingCount > 0 ? $"Online — Sync error ({pendingCount} pending)" : "Online — Sync error",
+                $"Status: Online — Sync error\nPending Changes: {pendingCount}\nLast Successful Sync: {lastSyncStr}\nDetails: {cleanMessage}",
+                true);
+        }
+
+        return new SyncStatusPresentation(
+            "Synced",
+            pendingCount > 0 ? $"Online ({pendingCount} pending)" : "Synced",
+            $"Status: Online — Synced\nPending Changes: {pendingCount}\nLast Successful Sync: {lastSyncStr}",
+            true);
+    }
+
+    public void UpdateSyncStatus(DateTime lastSync, int pendingCount, bool isConnected, string statusMessage)
+    {
+        PendingSyncCount = pendingCount;
+        LastSyncTime = lastSync == DateTime.MinValue ? "Never" : lastSync.ToString("dd MMM yyyy hh:mm tt");
+
+        var presentation = MapSyncStatusDisplay(lastSync, pendingCount, isConnected, statusMessage);
+        IsSyncConnected = presentation.IsConnected;
+        SyncVisualState = presentation.VisualState;
+        SyncStatusText = presentation.StatusText;
+        SyncStatusToolTip = presentation.ToolTip;
     }
 }

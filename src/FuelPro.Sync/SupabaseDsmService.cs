@@ -16,6 +16,9 @@ public class SupabaseDsmService
     private readonly SyncConfigService _syncConfigService;
     private readonly HttpClient _client;
     private readonly ILogger _logger = Log.ForContext<SupabaseDsmService>();
+    private readonly object _schemaCapabilityLock = new();
+    private string? _processingStatusUnsupportedBaseUrl;
+    private string? _claimOptionalColumnsUnsupportedBaseUrl;
 
     public SupabaseDsmService(SyncConfigService syncConfigService)
         : this(syncConfigService, SupabaseHttpClient.CreateHttpClient(TimeSpan.FromSeconds(20)))
@@ -57,33 +60,60 @@ public class SupabaseDsmService
             var settings = await _syncConfigService.GetSettingsAsync();
             if (string.IsNullOrEmpty(settings.StationId)) return Result<List<dynamic>>.Fail("Station ID is blank.");
 
-            // 1. Try to fetch pending AND recoverable in-flight submissions
-            try
+            var baseUrl = settings.SupabaseUrl.TrimEnd('/');
+            bool skipRecoverableQuery;
+            lock (_schemaCapabilityLock)
             {
-                var recoverableEndpoint = $"DsmSubmissions?select=*,DsmUsers(FullName)&StationId=eq.{settings.StationId}&or=(Status.eq.Pending,ProcessingStatus.in.(Claimed,LocalProcessing,RecoveryRequired))&order=SubmittedAt.asc";
-                var req = await CreateRequestAsync(HttpMethod.Get, recoverableEndpoint);
-                var res = await _client.SendAsync(req);
-                if (res.IsSuccessStatusCode)
-                {
-                    var content = await res.Content.ReadAsStringAsync();
-                    var list = JsonConvert.DeserializeObject<List<dynamic>>(content) ?? new List<dynamic>();
-                    return Result<List<dynamic>>.Ok(list);
-                }
-
-                // Fallback ONLY on schema mismatch (400 / 404); surface 429/5xx/401/403 directly
-                if (res.StatusCode != HttpStatusCode.BadRequest && res.StatusCode != HttpStatusCode.NotFound)
-                {
-                    var errContent = await res.Content.ReadAsStringAsync();
-                    return Result<List<dynamic>>.Fail($"Supabase request failed: {res.StatusCode} - {errContent}");
-                }
+                skipRecoverableQuery = string.Equals(_processingStatusUnsupportedBaseUrl, baseUrl, StringComparison.OrdinalIgnoreCase);
             }
-            catch (Exception ex)
+
+            // 1. Try to fetch pending AND recoverable in-flight submissions (when schema supports ProcessingStatus)
+            if (!skipRecoverableQuery)
             {
-                _logger.Warning(ex, "Failed to fetch with ProcessingStatus filter, falling back to Status=eq.Pending");
+                try
+                {
+                    var recoverableEndpoint = $"DsmSubmissions?select=*,DsmUsers(FullName)&StationId=eq.{settings.StationId}&or=(Status.eq.Pending,ProcessingStatus.in.(Claimed,LocalProcessing,RecoveryRequired))&order=SubmittedAt.asc";
+                    var req = await CreateRequestAsync(HttpMethod.Get, recoverableEndpoint);
+                    var res = await _client.SendAsync(req);
+                    if (res.IsSuccessStatusCode)
+                    {
+                        var content = await res.Content.ReadAsStringAsync();
+                        var list = JsonConvert.DeserializeObject<List<dynamic>>(content) ?? new List<dynamic>();
+                        return Result<List<dynamic>>.Ok(list);
+                    }
+
+                    // Fallback ONLY on schema mismatch (400 / 404); surface 429/5xx/401/403 directly
+                    if (res.StatusCode != HttpStatusCode.BadRequest && res.StatusCode != HttpStatusCode.NotFound)
+                    {
+                        var errContent = await res.Content.ReadAsStringAsync();
+                        return Result<List<dynamic>>.Fail($"Supabase request failed: {res.StatusCode} - {errContent}");
+                    }
+
+                    var schemaErr = await res.Content.ReadAsStringAsync();
+                    if (schemaErr.Contains("42703", StringComparison.Ordinal)
+                        || schemaErr.Contains("ProcessingStatus", StringComparison.OrdinalIgnoreCase)
+                        || schemaErr.Contains("PGRST204", StringComparison.OrdinalIgnoreCase))
+                    {
+                        bool shouldLog;
+                        lock (_schemaCapabilityLock)
+                        {
+                            shouldLog = !string.Equals(_processingStatusUnsupportedBaseUrl, baseUrl, StringComparison.OrdinalIgnoreCase);
+                            _processingStatusUnsupportedBaseUrl = baseUrl;
+                        }
+                        if (shouldLog)
+                        {
+                            _logger.Warning("DsmSubmissions.ProcessingStatus unavailable on {BaseUrl}; caching fallback to Status=eq.Pending for this session.", baseUrl);
+                        }
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warning(ex, "Failed to fetch with ProcessingStatus filter, falling back to Status=eq.Pending");
+                }
             }
 
             // Fallback: Join DsmUsers to get FullName where Status is Pending
-            var endpoint = $"DsmSubmissions?select=*,DsmUsers(FullName)&StationId=eq.{settings.StationId}&Status=eq.Pending";
+            var endpoint = $"DsmSubmissions?select=*,DsmUsers(FullName)&StationId=eq.{settings.StationId}&Status=eq.Pending&order=SubmittedAt.asc";
             var request = await CreateRequestAsync(HttpMethod.Get, endpoint);
 
             var response = await _client.SendAsync(request);
@@ -336,19 +366,44 @@ public class SupabaseDsmService
 
         try
         {
+            var baseUrl = settings.SupabaseUrl.TrimEnd('/');
             var encodedStation = Uri.EscapeDataString(stationId);
-            var primaryEndpoint = $"DsmSubmissions?select=Id,StationId,Status,ProcessingStatus,IsDeleted,DeletedAt,ClaimedByMachineId&Id=eq.{submissionId}&StationId=eq.{encodedStation}&limit=1";
-            var req = await CreateRequestAsync(HttpMethod.Get, primaryEndpoint);
-            var res = await _client.SendAsync(req);
+            var fallbackEndpoint = $"DsmSubmissions?select=Id,StationId,Status&Id=eq.{submissionId}&StationId=eq.{encodedStation}&limit=1";
 
-            // Fallback ONLY on schema mismatch (400 / 404 for optional columns such as ProcessingStatus/IsDeleted)
-            if (!res.IsSuccessStatusCode &&
-                (res.StatusCode == HttpStatusCode.BadRequest || res.StatusCode == HttpStatusCode.NotFound))
+            bool skipClaimOptionalCols;
+            lock (_schemaCapabilityLock)
             {
-                res.Dispose();
-                var fallbackEndpoint = $"DsmSubmissions?select=Id,StationId,Status&Id=eq.{submissionId}&StationId=eq.{encodedStation}&limit=1";
+                skipClaimOptionalCols = string.Equals(_claimOptionalColumnsUnsupportedBaseUrl, baseUrl, StringComparison.OrdinalIgnoreCase);
+            }
+
+            HttpResponseMessage res;
+            if (skipClaimOptionalCols)
+            {
                 var fallbackReq = await CreateRequestAsync(HttpMethod.Get, fallbackEndpoint);
                 res = await _client.SendAsync(fallbackReq);
+            }
+            else
+            {
+                var primaryEndpoint = $"DsmSubmissions?select=Id,StationId,Status,ProcessingStatus,IsDeleted,DeletedAt,ClaimedByMachineId&Id=eq.{submissionId}&StationId=eq.{encodedStation}&limit=1";
+                var req = await CreateRequestAsync(HttpMethod.Get, primaryEndpoint);
+                res = await _client.SendAsync(req);
+
+                // Fallback ONLY on schema mismatch (400 / 404 for optional columns such as ProcessingStatus/IsDeleted)
+                if (!res.IsSuccessStatusCode &&
+                    (res.StatusCode == HttpStatusCode.BadRequest || res.StatusCode == HttpStatusCode.NotFound))
+                {
+                    var errBody = await res.Content.ReadAsStringAsync();
+                    res.Dispose();
+                    if (errBody.Contains("42703", StringComparison.Ordinal) || errBody.Contains("does not exist", StringComparison.OrdinalIgnoreCase))
+                    {
+                        lock (_schemaCapabilityLock)
+                        {
+                            _claimOptionalColumnsUnsupportedBaseUrl = baseUrl;
+                        }
+                    }
+                    var fallbackReq = await CreateRequestAsync(HttpMethod.Get, fallbackEndpoint);
+                    res = await _client.SendAsync(fallbackReq);
+                }
             }
 
             using (res)

@@ -212,6 +212,11 @@ public static class SyncTimestampHelper
                 return ToUtcDateTime(dt, SyncTimestampSemantics.UtcInstant, localTz);
             }
 
+            if (dt.Kind == DateTimeKind.Unspecified && IsServerUtcWithoutOffsetColumn(entityType, propertyName))
+            {
+                return ConvertInstantForLocalStorage(DateTime.SpecifyKind(dt, DateTimeKind.Utc), localTz);
+            }
+
             return ConvertInstantForLocalStorage(dt, localTz);
         }
 
@@ -254,11 +259,68 @@ public static class SyncTimestampHelper
                 return DateTime.SpecifyKind(parsedNoOffset, DateTimeKind.Utc);
             }
 
+            if (IsServerUtcWithoutOffsetColumn(entityType, propertyName))
+            {
+                var assumedUtc = DateTime.SpecifyKind(parsedNoOffset, DateTimeKind.Utc);
+                var convertedLocal = TimeZoneInfo.ConvertTimeFromUtc(assumedUtc, localTz);
+                return DateTime.SpecifyKind(convertedLocal, DateTimeKind.Local);
+            }
+
             // Preserve already-local wall-clock value without double conversion
             return DateTime.SpecifyKind(parsedNoOffset, DateTimeKind.Unspecified);
         }
 
         throw new FormatException($"Unrecognized timestamp format '{str}' for {entityType.Name}.{propertyName}.");
+    }
+
+    /// <summary>
+    /// Resolves pulled Setting.LastUpdated safely when PostgreSQL TIMESTAMP WITHOUT TIME ZONE
+    /// strips the UTC suffix on Setting.LastUpdated, preferring timezone-aware updated_at when available.
+    /// </summary>
+    public static DateTime ParseSettingsLastUpdatedForPull(
+        object? rawLastUpdated,
+        object? rawRemoteUpdatedAt,
+        TimeZoneInfo? localTimeZone = null)
+    {
+        var localTz = localTimeZone ?? TimeZoneInfo.Local;
+
+        if (rawRemoteUpdatedAt != null &&
+            HasExplicitOffsetOrUtcValue(rawRemoteUpdatedAt) &&
+            TryParseRemoteUtcCursor(rawRemoteUpdatedAt, out _, out var authUtc))
+        {
+            if (rawLastUpdated == null || string.IsNullOrWhiteSpace(rawLastUpdated.ToString()) || !HasExplicitOffsetOrUtcValue(rawLastUpdated))
+            {
+                var convertedLocal = TimeZoneInfo.ConvertTimeFromUtc(authUtc, localTz);
+                return DateTime.SpecifyKind(convertedLocal, DateTimeKind.Local);
+            }
+        }
+
+        if (rawLastUpdated != null && !string.IsNullOrWhiteSpace(rawLastUpdated.ToString()))
+        {
+            return ParseForPull(typeof(Setting), nameof(Setting.LastUpdated), rawLastUpdated, localTz);
+        }
+
+        if (rawRemoteUpdatedAt != null && TryParseRemoteUtcCursor(rawRemoteUpdatedAt, out _, out var fallbackUtc))
+        {
+            var convertedLocal = TimeZoneInfo.ConvertTimeFromUtc(fallbackUtc, localTz);
+            return DateTime.SpecifyKind(convertedLocal, DateTimeKind.Local);
+        }
+
+        throw new FormatException("Cannot parse empty Setting.LastUpdated without remote updated_at metadata.");
+    }
+
+    private static bool IsServerUtcWithoutOffsetColumn(Type entityType, string propertyName)
+    {
+        // Supabase Settings."LastUpdated" is TIMESTAMP WITHOUT TIME ZONE written as UTC ISO-8601 on push.
+        return entityType == typeof(Setting) && string.Equals(propertyName, nameof(Setting.LastUpdated), StringComparison.Ordinal);
+    }
+
+    private static bool HasExplicitOffsetOrUtcValue(object rawValue)
+    {
+        if (rawValue is DateTime dt) return dt.Kind == DateTimeKind.Utc;
+        if (rawValue is DateTimeOffset) return true;
+        var s = rawValue.ToString()?.Trim();
+        return !string.IsNullOrWhiteSpace(s) && HasExplicitOffsetOrUtcSuffix(s);
     }
 
     /// <summary>

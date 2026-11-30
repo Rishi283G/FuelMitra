@@ -1,7 +1,10 @@
 #define MyAppName "PyroSync"
-#define MyAppVersion "1.3.75"
+#define MyAppVersion "1.3.76"
 #define MyAppPublisher "PyroSync"
 #define MyAppExeName "FuelPro.UI.exe"
+#ifndef PublishDir
+  #define PublishDir ".\publish_output"
+#endif
 
 [Setup]
 ; App Metadata
@@ -33,9 +36,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 ; The publish folder must contain the built application
-Source: ".\publish_output\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb,*.db,*.sqlite,*.db-wal,*.db-shm"
+Source: "{#PublishDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs; Excludes: "*.pdb,*.db,*.sqlite,*.db-wal,*.db-shm"
 ; Exclude PDB files from the final installer
-Source: ".\publish_output\*.pdb"; DestDir: "{app}"; Flags: dontcopy
+Source: "{#PublishDir}\*.pdb"; DestDir: "{app}"; Flags: dontcopy
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

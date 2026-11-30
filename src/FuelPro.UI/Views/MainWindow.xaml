@@ -382,17 +382,23 @@
                                     <Style TargetType="Ellipse">
                                         <Setter Property="Fill" Value="#F44336"/>
                                         <Style.Triggers>
-                                            <DataTrigger Binding="{Binding IsSyncConnected}" Value="True">
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Synced">
                                                 <Setter Property="Fill" Value="#4CAF50"/>
                                             </DataTrigger>
-                                            <DataTrigger Binding="{Binding SyncStatusText}" Value="Syncing">
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Syncing">
                                                 <Setter Property="Fill" Value="#FFEB3B"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Conflict">
+                                                <Setter Property="Fill" Value="#FF9800"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Error">
+                                                <Setter Property="Fill" Value="#FF9800"/>
                                             </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
                                 </Ellipse.Style>
                             </Ellipse>
-                            <TextBlock Text="{Binding SyncStatusText}" ToolTip="{Binding SyncStatusToolTip}" FontSize="12" FontWeight="Medium" VerticalAlignment="Center" Margin="0,0,16,0" Opacity="0.8" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" MaxWidth="220"/>
+                            <TextBlock Text="{Binding SyncStatusText}" ToolTip="{Binding SyncStatusToolTip}" FontSize="12" FontWeight="Medium" VerticalAlignment="Center" Margin="0,0,16,0" Opacity="0.8" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" MaxWidth="260"/>
 
                             <Button Command="{Binding ForceSyncCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Height="32" Padding="12,0" Margin="0,0,8,0">
                                 <StackPanel Orientation="Horizontal">

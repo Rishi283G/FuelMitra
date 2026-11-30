@@ -165,50 +165,7 @@ public partial class App : Application
                 }
 
                 // Also ensure Settings is queued for sync under the current StationId
-                var settingEntity = await context.Settings.FirstOrDefaultAsync();
-                if (settingEntity != null)
-                {
-                    var settingLogged = await context.SyncChangeLogs
-                        .AnyAsync(l => l.TableName == "Settings" && l.StationId == settings.StationId);
-                    if (!settingLogged)
-                    {
-                        var settingIdMappings = (await context.SyncIdMappings
-                            .Where(m => m.TableName == "Settings")
-                            .ToListAsync())
-                            .GroupBy(m => m.LocalId)
-                            .ToDictionary(g => g.Key, g => g.First().RemoteGuid);
-
-                        string recordGuid;
-                        if (settingIdMappings.TryGetValue(settingEntity.SettingId, out var sg))
-                        {
-                            recordGuid = sg;
-                        }
-                        else
-                        {
-                            recordGuid = Guid.NewGuid().ToString();
-                            context.SyncIdMappings.Add(new SyncIdMapping
-                            {
-                                TableName = "Settings",
-                                RemoteGuid = recordGuid,
-                                LocalId = settingEntity.SettingId
-                            });
-                        }
-                        context.SyncChangeLogs.Add(new SyncChangeLog
-                        {
-                            TableName = "Settings",
-                            RecordId = settingEntity.SettingId,
-                            Operation = "INSERT",
-                            CreatedAt = DateTime.Now,
-                            IsSynced = false,
-                            SyncGuid = Guid.NewGuid().ToString(),
-                            RecordGuid = recordGuid,
-                            StationId = settings.StationId,
-                            MachineId = settings.MachineId
-                        });
-                        await context.SaveChangesAsync();
-                        Log.Information("Queued Settings for sync to Supabase under station {StationId}", settings.StationId);
-                    }
-                }
+                await FuelPro.Sync.SyncEngine.EnsureStartupSettingsSyncQueuedAsync(context, settings);
             }
             catch (Exception syncEx)
             {

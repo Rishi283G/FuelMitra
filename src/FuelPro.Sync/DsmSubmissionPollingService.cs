@@ -39,6 +39,7 @@ public class DsmSubmissionPollingService : IDisposable
     private string? _activeStationId;
     private long _stateVersion;
     private long _appliedStateVersion;
+    private string? _processingStatusUnsupportedBaseUrl;
 
     // Polling intervals & bounds
     private static readonly TimeSpan BaseInterval = TimeSpan.FromSeconds(15);
@@ -400,19 +401,49 @@ public class DsmSubmissionPollingService : IDisposable
 
             var baseUrl = settings.SupabaseUrl.TrimEnd('/');
             var encodedStationId = Uri.EscapeDataString(stationId);
-            var primaryUrl = $"{baseUrl}/rest/v1/DsmSubmissions?select=*,DsmUsers(FullName)&StationId=eq.{encodedStationId}&or=(Status.eq.Pending,ProcessingStatus.in.(Claimed,LocalProcessing,RecoveryRequired))&order=SubmittedAt.asc";
+            var fallbackUrl = $"{baseUrl}/rest/v1/DsmSubmissions?select=*,DsmUsers(FullName)&StationId=eq.{encodedStationId}&Status=eq.Pending&order=SubmittedAt.asc";
 
-            var response = await SendAuthenticatedGetAsync(primaryUrl, settings.SupabaseApiKey);
-
-            // Fallback ONLY if ProcessingStatus/relational query is unsupported on remote schema (HTTP 400 / 404)
-            if (!response.IsSuccessStatusCode &&
-                (response.StatusCode == HttpStatusCode.BadRequest || response.StatusCode == HttpStatusCode.NotFound))
+            bool skipProcessingStatusQuery;
+            lock (_stateLock)
             {
-                var errPreview = await response.Content.ReadAsStringAsync();
-                response.Dispose();
-                _logger.Warning("Recoverable DSM polling query returned {StatusCode} ({Error}); falling back to Status=eq.Pending", response.StatusCode, errPreview);
-                var fallbackUrl = $"{baseUrl}/rest/v1/DsmSubmissions?select=*,DsmUsers(FullName)&StationId=eq.{encodedStationId}&Status=eq.Pending";
+                skipProcessingStatusQuery = string.Equals(_processingStatusUnsupportedBaseUrl, baseUrl, StringComparison.OrdinalIgnoreCase);
+            }
+
+            HttpResponseMessage response;
+            if (skipProcessingStatusQuery)
+            {
                 response = await SendAuthenticatedGetAsync(fallbackUrl, settings.SupabaseApiKey);
+            }
+            else
+            {
+                var primaryUrl = $"{baseUrl}/rest/v1/DsmSubmissions?select=*,DsmUsers(FullName)&StationId=eq.{encodedStationId}&or=(Status.eq.Pending,ProcessingStatus.in.(Claimed,LocalProcessing,RecoveryRequired))&order=SubmittedAt.asc";
+                response = await SendAuthenticatedGetAsync(primaryUrl, settings.SupabaseApiKey);
+
+                // Fallback ONLY if ProcessingStatus/relational query is unsupported on remote schema (HTTP 400 / 404)
+                if (!response.IsSuccessStatusCode &&
+                    (response.StatusCode == HttpStatusCode.BadRequest || response.StatusCode == HttpStatusCode.NotFound))
+                {
+                    var errPreview = await response.Content.ReadAsStringAsync();
+                    response.Dispose();
+                    if (IsMissingColumnSchemaMismatch(errPreview, "ProcessingStatus"))
+                    {
+                        bool shouldLog;
+                        lock (_stateLock)
+                        {
+                            shouldLog = !string.Equals(_processingStatusUnsupportedBaseUrl, baseUrl, StringComparison.OrdinalIgnoreCase);
+                            _processingStatusUnsupportedBaseUrl = baseUrl;
+                        }
+                        if (shouldLog)
+                        {
+                            _logger.Warning("Recoverable DSM polling query returned {StatusCode} ({Error}); caching fallback to Status=eq.Pending for this session.", response.StatusCode, errPreview);
+                        }
+                    }
+                    else
+                    {
+                        _logger.Warning("Recoverable DSM polling query returned {StatusCode} ({Error}); falling back to Status=eq.Pending", response.StatusCode, errPreview);
+                    }
+                    response = await SendAuthenticatedGetAsync(fallbackUrl, settings.SupabaseApiKey);
+                }
             }
 
             using (response)
@@ -577,6 +608,14 @@ public class DsmSubmissionPollingService : IDisposable
 
         if (countChanged) PendingCountChanged?.Invoke(0);
         if (stateChanged) PollStateChanged?.Invoke();
+    }
+
+    private static bool IsMissingColumnSchemaMismatch(string? errorBody, string columnName)
+    {
+        if (string.IsNullOrWhiteSpace(errorBody)) return false;
+        return errorBody.Contains("42703", StringComparison.Ordinal)
+            || (errorBody.Contains("does not exist", StringComparison.OrdinalIgnoreCase) && errorBody.Contains(columnName, StringComparison.OrdinalIgnoreCase))
+            || errorBody.Contains("PGRST204", StringComparison.OrdinalIgnoreCase);
     }
 
     private sealed record PollOutcome(bool IsSuccess, HttpStatusCode? StatusCode, TimeSpan? RetryAfter);

@@ -1199,6 +1199,7 @@ public static class SeedData
             "20260721090022_AddKhandharePetroleumEntries" => TableExists(connection, "KhandharePetroleumEntries"),
             var m when m.EndsWith("_AddOpeningBalancesTable") => TableExists(connection, "OpeningBalances") && ColumnExists(connection, "DsmPersonalDebtors", "EntryType"),
             var m when m.EndsWith("_AddOilDefDailyLogShift") => ColumnExists(connection, "OilDefDailyLogs", "ShiftId"),
+            var m when m.EndsWith("_AddStationIdToSyncIdMappings") => ColumnExists(connection, "SyncIdMappings", "StationId"),
             _ => false // For any new/unrecognized future migration, return false so MigrateAsync() executes it!
         };
     }

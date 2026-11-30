@@ -88,6 +88,7 @@ public class ReleasePackageSmokeTests : IDisposable
 
         string[] allowedVersions =
         [
+            "1.3.76.0",
             "1.3.75.0",
             "1.3.74.0",
             "1.3.73.0",

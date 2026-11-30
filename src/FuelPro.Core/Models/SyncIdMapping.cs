@@ -29,4 +29,11 @@ public class SyncIdMapping
     /// The auto-generated primary key on this machine's local SQLite database.
     /// </summary>
     public int LocalId { get; set; }
+
+    /// <summary>
+    /// Station scope for singleton or station-scoped synced tables (such as Settings).
+    /// Null for legacy/global mappings.
+    /// </summary>
+    [MaxLength(100)]
+    public string? StationId { get; set; }
 }
