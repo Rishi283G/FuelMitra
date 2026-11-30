@@ -124,7 +124,7 @@ public class OilDefStockSyncSafeguardsTests : IDisposable
 
     private static async Task InvokePushAsync(SyncEngine engine, SyncSettings settings)
     {
-        var method = typeof(SyncEngine).GetMethod("PerformPushAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var method = typeof(SyncEngine).GetMethod("PerformPushAsync", BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(SyncSettings) }, null)!;
         await (Task)method.Invoke(engine, new object[] { settings })!;
     }
 

@@ -95,25 +95,40 @@ public class StationConfigurationService : IStationConfigurationService
                 }
             }
 
+            var activeStationId = (await db.AppMeta.AsNoTracking()
+                .Where(m => m.Key == "Sync.StationId")
+                .Select(m => m.Value)
+                .FirstOrDefaultAsync())?.Trim();
+
             // Remove any obsolete mappings that are no longer part of the station layout
             foreach (var existing in existingAll)
             {
                 if (!processedIds.Contains(existing.PumpMappingId))
                 {
-                    var idMap = await db.SyncIdMappings.FirstOrDefaultAsync(m => m.TableName == "PumpMappings" && m.LocalId == existing.PumpMappingId);
+                    var candidateMaps = await db.SyncIdMappings
+                        .Where(m => m.TableName == "PumpMappings" && m.LocalId == existing.PumpMappingId)
+                        .OrderBy(m => m.Id)
+                        .ToListAsync();
+                    var idMap = !string.IsNullOrEmpty(activeStationId)
+                        ? candidateMaps.FirstOrDefault(m => string.Equals(m.StationId?.Trim(), activeStationId, StringComparison.OrdinalIgnoreCase))
+                          ?? candidateMaps.FirstOrDefault(m => string.IsNullOrWhiteSpace(m.StationId))
+                        : candidateMaps.FirstOrDefault();
                     if (idMap == null)
                     {
                         var lastLog = await db.SyncChangeLogs
-                            .Where(l => l.TableName == "PumpMappings" && l.RecordId == existing.PumpMappingId && !string.IsNullOrEmpty(l.RecordGuid))
+                            .Where(l => l.TableName == "PumpMappings" && l.RecordId == existing.PumpMappingId
+                                        && !string.IsNullOrEmpty(l.RecordGuid)
+                                        && (string.IsNullOrEmpty(activeStationId) || l.StationId == activeStationId))
                             .OrderByDescending(l => l.Id)
                             .FirstOrDefaultAsync();
-                        if (lastLog != null)
+                        if (lastLog != null && !string.IsNullOrWhiteSpace(lastLog.RecordGuid))
                         {
                             db.SyncIdMappings.Add(new SyncIdMapping
                             {
                                 TableName = "PumpMappings",
                                 RemoteGuid = lastLog.RecordGuid,
-                                LocalId = existing.PumpMappingId
+                                LocalId = existing.PumpMappingId,
+                                StationId = string.IsNullOrEmpty(activeStationId) ? null : activeStationId
                             });
                         }
                     }

@@ -13,12 +13,18 @@
  * 4. Zero cross-station reading leakage.
  */
 
+export interface LegacyDraftFilterOptions {
+  usedFallbackConfig?: boolean;
+  hasOtherStationScopedDrafts?: boolean;
+}
+
 export function isUnambiguousStationDraft(
   draft: any,
   activeStationId: string,
   authoritativeStationName?: string,
   allowedPumpIds?: number[],
-  stationNozzleIds?: number[]
+  stationNozzleIds?: number[],
+  options?: LegacyDraftFilterOptions
 ): boolean {
   if (!draft) return false;
 
@@ -32,6 +38,19 @@ export function isUnambiguousStationDraft(
 
   // 2. Legacy draft without stationId: MUST satisfy multi-factor proof of ownership
   if (!draft.stationId) {
+    // Reject legacy unscoped drafts when the browser has other stations' drafts,
+    // when pump/nozzle config fell back to hardcoded defaults, or when already submitted
+    // remotely in pre-v1.3.64 history (which causes false collisions on default station names).
+    if (options?.usedFallbackConfig) {
+      return false;
+    }
+    if (options?.hasOtherStationScopedDrafts) {
+      return false;
+    }
+    if (typeof draft.status === 'string' && draft.status.trim().toLowerCase() === 'submitted') {
+      return false;
+    }
+
     // A. Must have valid stationName matching authoritative config
     const draftStationName = (draft.stationName || '').trim().toLowerCase();
     const configStationName = (authoritativeStationName || '').trim().toLowerCase();

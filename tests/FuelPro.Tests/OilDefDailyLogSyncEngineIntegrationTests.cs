@@ -196,6 +196,7 @@ public sealed class OilDefDailyLogSyncEngineIntegrationTests
         string? remoteShiftLookup = null,
         string? remoteShifts = null)
     {
+        Environment.SetEnvironmentVariable("FUELPRO_ENV", "TEST");
         var dbPath = Path.Combine(Path.GetTempPath(), $"fuelpro-oil-sync-{Guid.NewGuid():N}.db");
         var requests = new List<CapturedRequest>();
         var oilJson = OilLogResponse(remoteOilShiftGuid);
@@ -226,23 +227,17 @@ public sealed class OilDefDailyLogSyncEngineIntegrationTests
         using (var context = provider.GetRequiredService<FuelProDbContext>())
         {
             await context.Database.EnsureCreatedAsync();
-            FuelProDbContext.BypassTracking = true;
-            try
-            {
-                context.AppMeta.AddRange(
-                    new AppMeta { Key = "Sync.SupabaseUrl", Value = "https://offline.invalid" },
-                    new AppMeta { Key = "Sync.SupabaseApiKey", Value = "offline-test-key" },
-                    new AppMeta { Key = "Sync.StationId", Value = StationId },
-                    new AppMeta { Key = "Sync.MachineId", Value = MachineId },
-                    new AppMeta { Key = "Sync.IsEnabled", Value = "true" },
-                    new AppMeta { Key = "Sync.LastSyncTime", Value = new DateTime(2026, 1, 1).ToString("o") });
-                await context.SaveChangesAsync();
-            }
-            finally
-            {
-                FuelProDbContext.BypassTracking = false;
-            }
         }
+        await provider.GetRequiredService<SyncConfigService>().SaveSettingsAsync(new SyncSettings
+        {
+            SupabaseUrl = "https://offline.invalid",
+            SupabaseApiKey = "offline-test-key",
+            StationId = StationId,
+            MachineId = MachineId,
+            SyncEnabled = true,
+            LastSyncTime = new DateTime(2026, 1, 1),
+            LastPullTime = new DateTime(2026, 1, 1)
+        });
 
         var auth = provider.GetRequiredService<AuthService>();
         typeof(AuthService).GetProperty(nameof(AuthService.CurrentUser))!

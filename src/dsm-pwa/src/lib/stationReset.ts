@@ -1,4 +1,5 @@
-import { syncProductListAndStockDirect } from './productSync';
+import { db } from './db';
+import { PRODUCTS_CACHE_STATION_KEY, syncProductListAndStockDirect } from './productSync';
 
 /**
  * Resets station-specific volatile caches and synchronizes authoritative data for the new station.
@@ -37,6 +38,13 @@ export async function resetStationData(newStationId: string): Promise<void> {
       console.warn('[resetStationData] Could not inspect CacheStorage:', cacheErr);
     }
   }
+
+  // 3b. Clear cached Oil/DEF products & stock balances from previous station before syncing new station
+  localStorage.removeItem(PRODUCTS_CACHE_STATION_KEY);
+  await db.transaction('rw', db.products, db.stockBalances, async () => {
+    await db.products.clear();
+    await db.stockBalances.clear();
+  });
 
   // 4. Perform atomic synchronization for products and stock scoped to cleanNewStation
   await syncProductListAndStockDirect(cleanNewStation);

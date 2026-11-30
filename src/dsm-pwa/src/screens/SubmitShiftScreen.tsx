@@ -1432,8 +1432,10 @@ export default function SubmitShiftScreen({ onBack }: SubmitProps) {
 
       let configRows: { nozzleId: number; fuelType: string; pumpId: number; tankName?: string }[] =
         [];
+      let usedAuthoritativePumpMappings = false;
 
       if (!nozzleErr && nozzleConfig && nozzleConfig.length > 0) {
+        usedAuthoritativePumpMappings = true;
         // Use Supabase config - deduplicate by NozzleNumber to prevent duplicate nozzle input cards
         const seenNozzles = new Set<number>();
         for (const r of nozzleConfig) {
@@ -1636,29 +1638,51 @@ export default function SubmitShiftScreen({ onBack }: SubmitProps) {
               .filter((d: any) => pumpsToFetch.includes(d.pumpId))
               .toArray();
 
-            // 2. If no indexed drafts found, check legacy unindexed drafts with multi-factor proof of ownership
+            // 2. If no indexed drafts found, check legacy unindexed drafts with strict cross-station guards
             if (localDrafts.length === 0) {
               const allDrafts = await db.drafts.toArray();
+              const hasOtherStationScopedDrafts = allDrafts.some(
+                (other: any) =>
+                  typeof other?.stationId === "string" &&
+                  other.stationId.trim() !== "" &&
+                  other.stationId.trim().toLowerCase() !== station.toLowerCase(),
+              );
+              const legacyOptions = {
+                usedFallbackConfig: !usedAuthoritativePumpMappings,
+                hasOtherStationScopedDrafts,
+              };
               localDrafts = allDrafts.filter((d: any) =>
                 isUnambiguousStationDraft(
                   d,
                   station,
                   stationConfig?.stationName || profile?.StationName,
                   pumpsToFetch,
-                  nozzleIds
+                  nozzleIds,
+                  legacyOptions
                 )
               );
             }
           } catch {
             try {
               const allDrafts = await db.drafts.toArray();
+              const hasOtherStationScopedDrafts = allDrafts.some(
+                (other: any) =>
+                  typeof other?.stationId === "string" &&
+                  other.stationId.trim() !== "" &&
+                  other.stationId.trim().toLowerCase() !== station.toLowerCase(),
+              );
+              const legacyOptions = {
+                usedFallbackConfig: !usedAuthoritativePumpMappings,
+                hasOtherStationScopedDrafts,
+              };
               localDrafts = allDrafts.filter((d: any) =>
                 isUnambiguousStationDraft(
                   d,
                   station,
                   stationConfig?.stationName || profile?.StationName,
                   pumpsToFetch,
-                  nozzleIds
+                  nozzleIds,
+                  legacyOptions
                 )
               );
             } catch {

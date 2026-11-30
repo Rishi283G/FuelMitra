@@ -17,13 +17,21 @@ public static class DsmOilDefSalePersistence
     {
         if (!string.IsNullOrWhiteSpace(remoteSyncGuid))
         {
+            var activeStationId = (await context.AppMeta.AsNoTracking()
+                .Where(m => m.Key == "Sync.StationId")
+                .Select(m => m.Value)
+                .FirstOrDefaultAsync(cancellationToken))?.Trim();
+
             var existingMapping = await context.SyncIdMappings
                 .AsNoTracking()
                 .FirstOrDefaultAsync(
                     m => m.TableName == "OilDefDailyLogs" && m.RemoteGuid == remoteSyncGuid,
                     cancellationToken);
 
-            if (existingMapping != null)
+            if (existingMapping != null
+                && (string.IsNullOrEmpty(activeStationId)
+                    || string.IsNullOrWhiteSpace(existingMapping.StationId)
+                    || string.Equals(existingMapping.StationId.Trim(), activeStationId, StringComparison.OrdinalIgnoreCase)))
             {
                 var mappedLog = await context.OilDefDailyLogs.FindAsync(new object[] { existingMapping.LocalId }, cancellationToken);
                 if (mappedLog != null)

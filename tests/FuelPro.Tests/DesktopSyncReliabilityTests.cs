@@ -435,7 +435,7 @@ public class DesktopSyncReliabilityTests : IDisposable
         var sp = CreateServiceProvider(client);
         var syncEngine = sp.GetRequiredService<SyncEngine>();
 
-        var performPushMethod = typeof(SyncEngine).GetMethod("PerformPushAsync", BindingFlags.NonPublic | BindingFlags.Instance);
+        var performPushMethod = typeof(SyncEngine).GetMethod("PerformPushAsync", BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(SyncSettings) }, null);
         Assert.NotNull(performPushMethod);
 
         var settings = await sp.GetRequiredService<SyncConfigService>().GetSettingsAsync();
@@ -510,7 +510,7 @@ public class DesktopSyncReliabilityTests : IDisposable
         var sp = CreateServiceProvider(client);
         var syncEngine = sp.GetRequiredService<SyncEngine>();
 
-        var performPushMethod = typeof(SyncEngine).GetMethod("PerformPushAsync", BindingFlags.NonPublic | BindingFlags.Instance);
+        var performPushMethod = typeof(SyncEngine).GetMethod("PerformPushAsync", BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(SyncSettings) }, null);
         Assert.NotNull(performPushMethod);
 
         var settings = await sp.GetRequiredService<SyncConfigService>().GetSettingsAsync();
@@ -603,7 +603,7 @@ public class DesktopSyncReliabilityTests : IDisposable
         var sp = CreateServiceProvider(client);
         var syncEngine = sp.GetRequiredService<SyncEngine>();
 
-        var performPushMethod = typeof(SyncEngine).GetMethod("PerformPushAsync", BindingFlags.NonPublic | BindingFlags.Instance);
+        var performPushMethod = typeof(SyncEngine).GetMethod("PerformPushAsync", BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(SyncSettings) }, null);
         Assert.NotNull(performPushMethod);
 
         var settings = await sp.GetRequiredService<SyncConfigService>().GetSettingsAsync();
@@ -1103,7 +1103,7 @@ public class DesktopSyncReliabilityTests : IDisposable
         var engine2 = sp2.GetRequiredService<SyncEngine>();
         var engine3 = sp3.GetRequiredService<SyncEngine>();
 
-        var pushMethod = typeof(SyncEngine).GetMethod("PerformPushAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
+        var pushMethod = typeof(SyncEngine).GetMethod("PerformPushAsync", BindingFlags.NonPublic | BindingFlags.Instance, null, new[] { typeof(SyncSettings) }, null)!;
         var pullMethod = typeof(SyncEngine).GetMethod("PerformPullAsync", BindingFlags.NonPublic | BindingFlags.Instance)!;
 
         // Scenario 1: Computer 1 creates a Shift + DsmEntry (with PINELABS_CARD Manual 500 + 2 identical TIDs 850+850 = 2200) and pushes

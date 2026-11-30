@@ -578,15 +578,28 @@ public class FuelProDbContext : DbContext
                 string? remoteGuid = null;
                 try
                 {
-                    var mapping = SyncIdMappings.Local.FirstOrDefault(m => m.TableName == tableName && m.LocalId == localId);
-                    remoteGuid = mapping?.RemoteGuid;
-                    if (remoteGuid == null)
+                    var currentEpoch = Volatile.Read(ref _syncMetadataEpoch);
+                    if (_loadedSyncMetadataEpoch != currentEpoch || string.IsNullOrEmpty(_cachedStationId))
                     {
-                        remoteGuid = SyncIdMappings.AsNoTracking()
-                            .Where(m => m.TableName == tableName && m.LocalId == localId)
-                            .Select(m => m.RemoteGuid)
-                            .FirstOrDefault();
+                        _cachedStationId = AppMeta.AsNoTracking().FirstOrDefault(m => m.Key == "Sync.StationId")?.Value ?? "";
                     }
+                    var activeStation = (_cachedStationId ?? string.Empty).Trim();
+
+                    var localMatches = SyncIdMappings.Local
+                        .Where(m => m.TableName == tableName && m.LocalId == localId)
+                        .ToList();
+                    var dbMatches = SyncIdMappings.AsNoTracking()
+                        .Where(m => m.TableName == tableName && m.LocalId == localId)
+                        .OrderBy(m => m.Id)
+                        .ToList();
+                    var candidates = localMatches.Count > 0 ? localMatches : dbMatches;
+
+                    SyncIdMapping? mapping = !string.IsNullOrEmpty(activeStation)
+                        ? candidates.FirstOrDefault(m => string.Equals(m.StationId?.Trim(), activeStation, StringComparison.OrdinalIgnoreCase))
+                          ?? candidates.FirstOrDefault(m => string.IsNullOrWhiteSpace(m.StationId))
+                        : candidates.FirstOrDefault();
+
+                    remoteGuid = mapping?.RemoteGuid;
                 }
                 catch
                 {

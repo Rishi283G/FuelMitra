@@ -137,4 +137,39 @@ describe('draftCompatibility - isUnambiguousStationDraft', () => {
     expect(isUnambiguousStationDraft(undefined, ACTIVE_STATION, STATION_NAME, ASSIGNED_PUMPS, CONFIGURED_NOZZLES)).toBe(false);
     expect(isUnambiguousStationDraft({}, ACTIVE_STATION, STATION_NAME, ASSIGNED_PUMPS, CONFIGURED_NOZZLES)).toBe(false);
   });
+
+  it('quarantines legacy drafts using default stationName/nozzles when multi-station drafts, fallback config, or submitted status apply', () => {
+    const legacyPumpDraft = {
+      stationName: 'Mitali Service Station',
+      pumpId: 1,
+      status: 'submitted',
+      nozzleReadings: [
+        { nozzleId: 1, closingReading: 40 },
+        { nozzleId: 2, closingReading: 40 },
+        { nozzleId: 3, closingReading: 40 },
+        { nozzleId: 4, closingReading: 42 },
+      ],
+    };
+
+    expect(
+      isUnambiguousStationDraft(legacyPumpDraft, 'DEFOIL', 'Mitali Service Station', [1, 2], [1, 2, 3, 4], {
+        usedFallbackConfig: true,
+        hasOtherStationScopedDrafts: false,
+      })
+    ).toBe(false);
+
+    expect(
+      isUnambiguousStationDraft(legacyPumpDraft, 'DEFOIL', 'Mitali Service Station', [1, 2], [1, 2, 3, 4], {
+        usedFallbackConfig: false,
+        hasOtherStationScopedDrafts: true,
+      })
+    ).toBe(false);
+
+    expect(
+      isUnambiguousStationDraft(legacyPumpDraft, 'DEFOIL', 'Mitali Service Station', [1, 2], [1, 2, 3, 4], {
+        usedFallbackConfig: false,
+        hasOtherStationScopedDrafts: false,
+      })
+    ).toBe(false);
+  });
 });

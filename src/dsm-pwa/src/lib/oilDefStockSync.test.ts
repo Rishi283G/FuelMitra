@@ -559,4 +559,21 @@ describe('Oil & DEF Stock Synchronization Safeguards', () => {
     expect(result.products).toHaveLength(1);
     expect(result.stockMap[3]).toBe(20);
   });
+
+  it('clears previous station products/stock when switching stations even if new station returns 0 products', async () => {
+    localStorageMock['current_station_id'] = 'DEFOIL';
+    localStorageMock['products_cache_station_id'] = 'OILDEF';
+    await db.products.put({ id: 1, productName: 'Castrol CRB 20W40', category: 'Oil', unit: 'Bottle', defaultSaleRate: 350 });
+    await db.stockBalances.put({ productId: 1, remainingStock: 0 });
+
+    mockSupabaseTables({
+      ProductMasters: () => ({ data: [], error: null }),
+    });
+
+    const result = await refreshAndLoadShiftProductsAndStock('DEFOIL', true);
+
+    expect(result.products).toEqual([]);
+    expect(result.stockMap).toEqual({});
+    expect(localStorageMock['products_cache_station_id']).toBeUndefined();
+  });
 });

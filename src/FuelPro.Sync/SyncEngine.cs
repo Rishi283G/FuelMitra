@@ -522,10 +522,25 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         IEnumerable<SyncIdMapping> mappings,
         int localSettingId,
         string? stationId,
-        IReadOnlyCollection<SyncChangeLog>? settingsChangeLogs = null)
+        IReadOnlyCollection<SyncChangeLog>? settingsChangeLogs = null) =>
+        SelectStationScopedMapping(mappings, "Settings", localSettingId, stationId, settingsChangeLogs);
+
+    /// <summary>
+    /// Selects the <see cref="SyncIdMapping"/> for (<paramref name="tableName"/>, <paramref name="localId"/>)
+    /// scoped to <paramref name="stationId"/>, only falling back to legacy <c>StationId == null</c>
+    /// mappings when they are not provably owned by a different synced station.
+    /// </summary>
+    public static SyncIdMapping? SelectStationScopedMapping(
+        IEnumerable<SyncIdMapping> mappings,
+        string tableName,
+        int localId,
+        string? stationId,
+        IReadOnlyCollection<SyncChangeLog>? changeLogs = null)
     {
         var list = mappings
-            .Where(m => m.TableName == "Settings" && m.LocalId == localSettingId && !string.IsNullOrWhiteSpace(m.RemoteGuid))
+            .Where(m => string.Equals(m.TableName, tableName, StringComparison.OrdinalIgnoreCase)
+                        && m.LocalId == localId
+                        && !string.IsNullOrWhiteSpace(m.RemoteGuid))
             .OrderBy(m => m.Id)
             .ToList();
         if (list.Count == 0) return null;
@@ -542,16 +557,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         // Fall back to legacy null/empty StationId mappings only if not provably owned by another synced station.
         foreach (var legacy in list.Where(m => string.IsNullOrWhiteSpace(m.StationId)))
         {
-            if (settingsChangeLogs != null && !string.IsNullOrEmpty(normStation))
+            if (changeLogs != null && !string.IsNullOrEmpty(normStation))
             {
-                bool ownedByDifferentStation = settingsChangeLogs.Any(l =>
-                    l.TableName == "Settings" &&
-                    l.RecordId == localSettingId &&
-                    l.IsSynced &&
-                    !string.IsNullOrWhiteSpace(l.StationId) &&
-                    !string.Equals(l.StationId.Trim(), normStation, StringComparison.OrdinalIgnoreCase) &&
-                    (string.IsNullOrWhiteSpace(l.RecordGuid) ||
-                     string.Equals(l.RecordGuid.Trim(), legacy.RemoteGuid.Trim(), StringComparison.OrdinalIgnoreCase)));
+                bool ownedByDifferentStation = IsLegacyMappingOwnedByDifferentStation(
+                    legacy, normStation, changeLogs);
                 if (ownedByDifferentStation)
                 {
                     continue;
@@ -562,6 +571,31 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         }
 
         return string.IsNullOrEmpty(normStation) ? list[0] : null;
+    }
+
+    public static bool IsLegacyMappingOwnedByDifferentStation(
+        SyncIdMapping mapping,
+        string? activeStationId,
+        IReadOnlyCollection<SyncChangeLog>? changeLogs)
+    {
+        var normStation = (activeStationId ?? string.Empty).Trim();
+        if (string.IsNullOrEmpty(normStation) || changeLogs == null || changeLogs.Count == 0)
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(mapping.StationId))
+        {
+            return !string.Equals(mapping.StationId.Trim(), normStation, StringComparison.OrdinalIgnoreCase);
+        }
+
+        var remoteGuid = (mapping.RemoteGuid ?? string.Empty).Trim();
+        return changeLogs.Any(l =>
+            string.Equals(l.TableName, mapping.TableName, StringComparison.OrdinalIgnoreCase) &&
+            l.RecordId == mapping.LocalId &&
+            l.IsSynced &&
+            !string.IsNullOrWhiteSpace(l.StationId) &&
+            !string.Equals(l.StationId.Trim(), normStation, StringComparison.OrdinalIgnoreCase) &&
+            (string.IsNullOrWhiteSpace(l.RecordGuid) ||
+             string.Equals(l.RecordGuid.Trim(), remoteGuid, StringComparison.OrdinalIgnoreCase)));
     }
 
     public static async Task<bool> EnsureStartupSettingsSyncQueuedAsync(FuelProDbContext context, SyncSettings settings)
@@ -632,35 +666,22 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
     private static Dictionary<string, Dictionary<int, string>> BuildStationScopedLocalToGuid(
         IEnumerable<SyncIdMapping> allMappings,
         string? stationId,
-        IReadOnlyCollection<SyncChangeLog>? settingsChangeLogs = null)
+        IReadOnlyCollection<SyncChangeLog>? changeLogs = null)
     {
         var map = new Dictionary<string, Dictionary<int, string>>(StringComparer.OrdinalIgnoreCase);
-        var settingsGroup = new List<SyncIdMapping>();
 
-        foreach (var m in allMappings)
+        foreach (var tableGroup in allMappings.GroupBy(m => m.TableName, StringComparer.OrdinalIgnoreCase))
         {
-            if (string.Equals(m.TableName, "Settings", StringComparison.OrdinalIgnoreCase))
+            var tableName = tableGroup.Key;
+            var tableList = tableGroup.ToList();
+            foreach (var localId in tableList.Select(m => m.LocalId).Distinct())
             {
-                settingsGroup.Add(m);
-                continue;
-            }
-
-            if (!map.ContainsKey(m.TableName))
-                map[m.TableName] = new Dictionary<int, string>();
-            map[m.TableName][m.LocalId] = m.RemoteGuid;
-        }
-
-        if (settingsGroup.Count > 0)
-        {
-            var byLocalId = settingsGroup.Select(m => m.LocalId).Distinct();
-            foreach (var localId in byLocalId)
-            {
-                var scoped = SelectStationScopedSettingsMapping(settingsGroup, localId, stationId, settingsChangeLogs);
+                var scoped = SelectStationScopedMapping(tableList, tableName, localId, stationId, changeLogs);
                 if (scoped != null)
                 {
-                    if (!map.ContainsKey("Settings"))
-                        map["Settings"] = new Dictionary<int, string>();
-                    map["Settings"][localId] = scoped.RemoteGuid;
+                    if (!map.ContainsKey(tableName))
+                        map[tableName] = new Dictionary<int, string>();
+                    map[tableName][localId] = scoped.RemoteGuid;
                 }
             }
         }
@@ -671,34 +692,15 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
     private static Dictionary<string, Dictionary<string, int>> BuildStationScopedGuidToLocal(
         IEnumerable<SyncIdMapping> allMappings,
         string? stationId,
-        IReadOnlyCollection<SyncChangeLog>? settingsChangeLogs = null)
+        IReadOnlyCollection<SyncChangeLog>? changeLogs = null)
     {
         var map = new Dictionary<string, Dictionary<string, int>>(StringComparer.OrdinalIgnoreCase);
         var normStation = (stationId ?? string.Empty).Trim();
 
         foreach (var m in allMappings)
         {
-            if (string.Equals(m.TableName, "Settings", StringComparison.OrdinalIgnoreCase))
-            {
-                if (!string.IsNullOrWhiteSpace(m.StationId))
-                {
-                    if (!string.Equals(m.StationId.Trim(), normStation, StringComparison.OrdinalIgnoreCase))
-                        continue;
-                }
-                else if (settingsChangeLogs != null && !string.IsNullOrEmpty(normStation))
-                {
-                    bool ownedByOther = settingsChangeLogs.Any(l =>
-                        l.TableName == "Settings" &&
-                        l.RecordId == m.LocalId &&
-                        l.IsSynced &&
-                        !string.IsNullOrWhiteSpace(l.StationId) &&
-                        !string.Equals(l.StationId.Trim(), normStation, StringComparison.OrdinalIgnoreCase) &&
-                        (string.IsNullOrWhiteSpace(l.RecordGuid) ||
-                         string.Equals(l.RecordGuid.Trim(), m.RemoteGuid.Trim(), StringComparison.OrdinalIgnoreCase)));
-                    if (ownedByOther)
-                        continue;
-                }
-            }
+            if (IsLegacyMappingOwnedByDifferentStation(m, normStation, changeLogs))
+                continue;
 
             if (!map.ContainsKey(m.TableName))
                 map[m.TableName] = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
@@ -949,36 +951,21 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
             if (localIds.Count == 0) continue;
 
-            HashSet<int> mappedIds;
-            HashSet<int> pendingLoggedIds;
-            if (tableName == "Settings")
-            {
-                var settingsMappings = await context.SyncIdMappings
-                    .AsNoTracking()
-                    .Where(m => m.TableName == "Settings")
-                    .ToListAsync();
-                var settingsLogs = await context.SyncChangeLogs
-                    .AsNoTracking()
-                    .Where(l => l.TableName == "Settings")
-                    .ToListAsync();
-                mappedIds = new HashSet<int>(localIds.Where(id =>
-                    SelectStationScopedSettingsMapping(settingsMappings, id, settings.StationId, settingsLogs) != null));
-                pendingLoggedIds = new HashSet<int>(settingsLogs
-                    .Where(l => !l.IsSynced && string.Equals((l.StationId ?? string.Empty).Trim(), (settings.StationId ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase))
-                    .Select(l => l.RecordId));
-            }
-            else
-            {
-                mappedIds = new HashSet<int>(await context.SyncIdMappings
-                    .Where(m => m.TableName == tableName)
-                    .Select(m => m.LocalId)
-                    .ToListAsync());
+            var tableMappings = await context.SyncIdMappings
+                .AsNoTracking()
+                .Where(m => m.TableName == tableName)
+                .ToListAsync();
+            var tableLogs = await context.SyncChangeLogs
+                .AsNoTracking()
+                .Where(l => l.TableName == tableName)
+                .ToListAsync();
 
-                pendingLoggedIds = new HashSet<int>(await context.SyncChangeLogs
-                    .Where(l => l.TableName == tableName && !l.IsSynced)
-                    .Select(l => l.RecordId)
-                    .ToListAsync());
-            }
+            var normStation = (settings.StationId ?? string.Empty).Trim();
+            var mappedIds = new HashSet<int>(localIds.Where(id =>
+                SelectStationScopedMapping(tableMappings, tableName, id, normStation, tableLogs) != null));
+            var pendingLoggedIds = new HashSet<int>(tableLogs
+                .Where(l => !l.IsSynced && string.Equals((l.StationId ?? string.Empty).Trim(), normStation, StringComparison.OrdinalIgnoreCase))
+                .Select(l => l.RecordId));
 
             int queuedForTable = 0;
             foreach (var localId in localIds)
@@ -986,15 +973,15 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                 if (!mappedIds.Contains(localId) && !pendingLoggedIds.Contains(localId))
                 {
                     string? recordGuid = null;
-                    if (tableName == "Settings")
+                    if (!string.Equals(tableName, "Shifts", StringComparison.OrdinalIgnoreCase))
                     {
                         recordGuid = Guid.NewGuid().ToString();
                         context.SyncIdMappings.Add(new SyncIdMapping
                         {
-                            TableName = "Settings",
+                            TableName = tableName,
                             LocalId = localId,
                             RemoteGuid = recordGuid,
-                            StationId = string.IsNullOrWhiteSpace(settings.StationId) ? null : settings.StationId.Trim()
+                            StationId = string.IsNullOrWhiteSpace(normStation) ? null : normStation
                         });
                     }
                     context.SyncChangeLogs.Add(new SyncChangeLog
@@ -1052,6 +1039,9 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             _logger.Warning(ex, "Failed to backfill missing stationId on SyncChangeLogs");
         }
 
+        var normStation = (stationId ?? string.Empty).Trim();
+        var newlyQueuedProductIds = new HashSet<int>();
+
         foreach (var tableName in SyncedTables)
         {
             if (tableName == "SyncChangeLogs") continue;
@@ -1071,62 +1061,46 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
                 if (localIds.Count == 0) continue;
 
-                Dictionary<int, string> idMappings;
-                HashSet<int> alreadyLoggedIds;
-                if (tableName == "Settings")
+                var tableMappings = await context.SyncIdMappings
+                    .AsNoTracking()
+                    .Where(m => m.TableName == tableName)
+                    .ToListAsync();
+                var tableLogs = await context.SyncChangeLogs
+                    .AsNoTracking()
+                    .Where(l => l.TableName == tableName)
+                    .ToListAsync();
+
+                var idMappings = new Dictionary<int, string>();
+                foreach (var id in localIds)
                 {
-                    var settingsMappings = await context.SyncIdMappings
-                        .AsNoTracking()
-                        .Where(m => m.TableName == "Settings")
-                        .ToListAsync();
-                    var settingsLogs = await context.SyncChangeLogs
-                        .AsNoTracking()
-                        .Where(l => l.TableName == "Settings")
-                        .ToListAsync();
-                    idMappings = new Dictionary<int, string>();
-                    foreach (var id in localIds)
+                    var scoped = SelectStationScopedMapping(tableMappings, tableName, id, normStation, tableLogs);
+                    if (scoped != null)
                     {
-                        var scoped = SelectStationScopedSettingsMapping(settingsMappings, id, stationId, settingsLogs);
-                        if (scoped != null)
-                        {
-                            idMappings[id] = scoped.RemoteGuid;
-                        }
+                        idMappings[id] = scoped.RemoteGuid;
                     }
-
-                    alreadyLoggedIds = new HashSet<int>(settingsLogs
-                        .Where(l => string.Equals((l.StationId ?? string.Empty).Trim(), (stationId ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase))
-                        .Select(l => l.RecordId));
                 }
-                else
-                {
-                    idMappings = (await context.SyncIdMappings
-                        .Where(m => m.TableName == tableName)
-                        .ToListAsync())
-                        .GroupBy(m => m.LocalId)
-                        .ToDictionary(g => g.Key, g => g.First().RemoteGuid);
 
-                    alreadyLoggedIds = new HashSet<int>(await context.SyncChangeLogs
-                        .Where(l => l.TableName == tableName && (l.StationId == stationId || l.IsSynced))
-                        .Select(l => l.RecordId)
-                        .ToListAsync());
-                }
+                var alreadyLoggedIds = new HashSet<int>(tableLogs
+                    .Where(l => string.Equals((l.StationId ?? string.Empty).Trim(), normStation, StringComparison.OrdinalIgnoreCase))
+                    .Select(l => l.RecordId));
 
                 int queuedForTable = 0;
                 foreach (var localId in localIds)
                 {
-                    // Never re-queue historical records that already have a remote SyncIdMapping
-                    // or prior sync log; they already possess cloud lineage and blind INSERTs risk stale overwrites.
+                    // Never re-queue historical records that already have a station-scoped SyncIdMapping
+                    // or prior sync log for THIS station; preserve independent identity per station.
                     if (!alreadyLoggedIds.Contains(localId) && !idMappings.ContainsKey(localId))
                     {
-                        var recordGuid = Guid.NewGuid().ToString();
-                        if (tableName == "Settings")
+                        string? recordGuid = null;
+                        if (!string.Equals(tableName, "Shifts", StringComparison.OrdinalIgnoreCase))
                         {
+                            recordGuid = Guid.NewGuid().ToString();
                             context.SyncIdMappings.Add(new SyncIdMapping
                             {
-                                TableName = "Settings",
+                                TableName = tableName,
                                 LocalId = localId,
                                 RemoteGuid = recordGuid,
-                                StationId = string.IsNullOrWhiteSpace(stationId) ? null : stationId.Trim()
+                                StationId = string.IsNullOrWhiteSpace(normStation) ? null : normStation
                             });
                         }
                         context.SyncChangeLogs.Add(new SyncChangeLog
@@ -1141,6 +1115,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                             SyncGuid = Guid.NewGuid().ToString(),
                             RecordGuid = recordGuid
                         });
+                        if (string.Equals(tableName, "ProductMasters", StringComparison.OrdinalIgnoreCase))
+                        {
+                            newlyQueuedProductIds.Add(localId);
+                        }
                         queuedForTable++;
                         totalQueued++;
                     }
@@ -1154,6 +1132,71 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             catch (Exception ex)
             {
                 _logger.Error(ex, "Failed to dynamically queue historical records for table {Table}", tableName);
+            }
+        }
+
+        // Heal any already-synced Oil & DEF child records under this station whose parent ProductMasters
+        // were missing from this station and just had to be newly queued with fresh station-scoped GUIDs.
+        if (newlyQueuedProductIds.Count > 0 && !string.IsNullOrEmpty(normStation))
+        {
+            var oilChildTables = new (string Table, Func<Task<List<(int Id, int ProductId)>>> Fetch)[]
+            {
+                ("OilDefInventories", async () => await context.OilDefInventories
+                    .Where(x => newlyQueuedProductIds.Contains(x.ProductId))
+                    .Select(x => new ValueTuple<int, int>(x.Id, x.ProductId))
+                    .ToListAsync()),
+                ("OilDefPurchases", async () => await context.OilDefPurchases
+                    .Where(x => newlyQueuedProductIds.Contains(x.ProductId))
+                    .Select(x => new ValueTuple<int, int>(x.Id, x.ProductId))
+                    .ToListAsync()),
+                ("OilDefDailyLogs", async () => await context.OilDefDailyLogs
+                    .Where(x => newlyQueuedProductIds.Contains(x.ProductId))
+                    .Select(x => new ValueTuple<int, int>(x.Id, x.ProductId))
+                    .ToListAsync())
+            };
+
+            foreach (var (childTable, fetch) in oilChildTables)
+            {
+                var rows = await fetch();
+                if (rows.Count == 0) continue;
+
+                var childLogs = await context.SyncChangeLogs
+                    .AsNoTracking()
+                    .Where(l => l.TableName == childTable)
+                    .ToListAsync();
+
+                var syncedForStation = new HashSet<int>(childLogs
+                    .Where(l => l.IsSynced && string.Equals((l.StationId ?? string.Empty).Trim(), normStation, StringComparison.OrdinalIgnoreCase))
+                    .Select(l => l.RecordId));
+                var pendingForStation = new HashSet<int>(childLogs
+                    .Where(l => !l.IsSynced && string.Equals((l.StationId ?? string.Empty).Trim(), normStation, StringComparison.OrdinalIgnoreCase))
+                    .Select(l => l.RecordId));
+
+                int repairedCount = 0;
+                foreach (var (childId, _) in rows)
+                {
+                    if (syncedForStation.Contains(childId) && !pendingForStation.Contains(childId))
+                    {
+                        context.SyncChangeLogs.Add(new SyncChangeLog
+                        {
+                            TableName = childTable,
+                            RecordId = childId,
+                            Operation = "UPDATE",
+                            CreatedAt = DateTime.Now,
+                            IsSynced = false,
+                            StationId = stationId,
+                            MachineId = settings.MachineId,
+                            SyncGuid = Guid.NewGuid().ToString()
+                        });
+                        repairedCount++;
+                        totalQueued++;
+                    }
+                }
+
+                if (repairedCount > 0)
+                {
+                    _logger.Information("Re-queued {Count} {Table} record(s) under station {StationId} to refresh ProductId FK to station-scoped ProductMasters.", repairedCount, childTable, stationId);
+                }
             }
         }
 
@@ -2045,15 +2088,16 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         _lastPushWasConflict = false;
         UpdateStatus(settings.LastSyncTime, pendingCount, true, "Syncing...");
 
-        // Load all existing SyncIdMappings into memory for FK translation (station-scoped for Settings)
+        // Load all existing SyncIdMappings into memory for FK translation (station-scoped across synced tables)
         var allMappings = await context.SyncIdMappings.AsNoTracking().ToListAsync();
-        var settingsLogs = pendingLogs.Any(l => l.TableName == "Settings")
-            ? await context.SyncChangeLogs.AsNoTracking().Where(l => l.TableName == "Settings").ToListAsync()
-            : new List<SyncChangeLog>();
-        var localToGuid = BuildStationScopedLocalToGuid(allMappings, settings.StationId, settingsLogs);
-        var settingsGuidOwners = allMappings
-            .Where(m => m.TableName == "Settings" && !string.IsNullOrWhiteSpace(m.RemoteGuid))
-            .GroupBy(m => m.RemoteGuid.Trim(), StringComparer.OrdinalIgnoreCase)
+        var stationProvenanceLogs = await context.SyncChangeLogs
+            .AsNoTracking()
+            .Where(l => !string.IsNullOrEmpty(l.StationId))
+            .ToListAsync();
+        var localToGuid = BuildStationScopedLocalToGuid(allMappings, settings.StationId, stationProvenanceLogs);
+        var guidOwners = allMappings
+            .Where(m => !string.IsNullOrWhiteSpace(m.RemoteGuid))
+            .GroupBy(m => $"{m.TableName}\0{m.RemoteGuid.Trim()}", StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.OrderBy(m => m.Id).First(), StringComparer.OrdinalIgnoreCase);
 
         // Track which SyncGuids have been confirmed pushed to Supabase in this cycle
@@ -2209,8 +2253,8 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                             bool hasStationScopedMapping = localToGuid.TryGetValue(tableName, out var existingTableMap)
                                 && existingTableMap.ContainsKey(op.RecordId);
 
-                            // For station-scoped Settings, preserve any pre-existing SyncChangeLog.RecordGuid
-                            // if it belongs to another station rather than silently generating a new SyncGuid.
+                            // Preserve any pre-existing SyncChangeLog.RecordGuid if it belongs to another
+                            // station rather than silently generating a new SyncGuid or overwriting remote state.
                             string? explicitOpRecordGuid = string.IsNullOrWhiteSpace(op.RecordGuid)
                                 ? upsertLogs.Where(l => l.RecordId == op.RecordId && !string.IsNullOrWhiteSpace(l.RecordGuid))
                                     .Select(l => l.RecordGuid!.Trim())
@@ -2218,15 +2262,27 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 : op.RecordGuid.Trim();
                             string syncGuid;
                             bool wasPreviouslyMapped;
-                            if (tableName == "Settings"
-                                && !hasStationScopedMapping
-                                && explicitOpRecordGuid != null)
+                            if (!hasStationScopedMapping && explicitOpRecordGuid != null)
                             {
-                                if (settingsGuidOwners.TryGetValue(explicitOpRecordGuid, out var guidOwner)
+                                var ownerKey = $"{tableName}\0{explicitOpRecordGuid}";
+                                guidOwners.TryGetValue(ownerKey, out var guidOwner);
+                                bool mappingOwnedByOtherStation = guidOwner != null
                                     && !string.IsNullOrWhiteSpace(guidOwner.StationId)
-                                    && !string.Equals(guidOwner.StationId.Trim(), activeStation, StringComparison.OrdinalIgnoreCase))
+                                    && !string.Equals(guidOwner.StationId.Trim(), activeStation, StringComparison.OrdinalIgnoreCase);
+                                string? syncedLogOwnerStation = stationProvenanceLogs
+                                    .Where(l => string.Equals(l.TableName, tableName, StringComparison.OrdinalIgnoreCase)
+                                                && l.IsSynced
+                                                && !string.IsNullOrWhiteSpace(l.StationId)
+                                                && !string.Equals(l.StationId.Trim(), activeStation, StringComparison.OrdinalIgnoreCase)
+                                                && (string.Equals((l.RecordGuid ?? string.Empty).Trim(), explicitOpRecordGuid, StringComparison.OrdinalIgnoreCase)
+                                                    || (l.RecordId == op.RecordId && guidOwner != null && string.Equals((guidOwner.RemoteGuid ?? string.Empty).Trim(), explicitOpRecordGuid, StringComparison.OrdinalIgnoreCase))))
+                                    .Select(l => l.StationId!.Trim())
+                                    .FirstOrDefault();
+
+                                if (mappingOwnedByOtherStation || !string.IsNullOrWhiteSpace(syncedLogOwnerStation))
                                 {
-                                    var crossMsg = $"Cross-station conflict pushing Settings LocalId={op.RecordId}: SyncGuid {explicitOpRecordGuid} belongs to station '{guidOwner.StationId}', not active station '{activeStation}'.";
+                                    var ownerStationName = guidOwner?.StationId ?? syncedLogOwnerStation ?? "unknown";
+                                    var crossMsg = $"Cross-station conflict pushing {tableName} LocalId={op.RecordId}: SyncGuid {explicitOpRecordGuid} belongs to station '{ownerStationName}', not active station '{activeStation}'.";
                                     deferredConflictRecordIds.Add(op.RecordId);
                                     _lastPushErrorMessage = crossMsg;
                                     _lastPushWasConflict = true;
@@ -2240,14 +2296,22 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                     {
                                         RecordDeferredConflictCooldown(tableName, op.RecordId, activeStation, explicitOpRecordGuid, op.Id, localAuthorityUtc, null, crossMsg, utcNow);
                                         _logger.Warning(
-                                            "Push conflict deferred (cross-station Settings mapping preserved): Table={Table}, LocalId={Id}, SyncGuid={Guid}, OwningStation={OwnerStation}, ActiveStation={ActiveStation}",
-                                            tableName, op.RecordId, explicitOpRecordGuid, guidOwner.StationId, activeStation);
+                                            "Push conflict deferred (cross-station {Table} mapping preserved): Table={Table}, LocalId={Id}, SyncGuid={Guid}, OwningStation={OwnerStation}, ActiveStation={ActiveStation}",
+                                            tableName, tableName, op.RecordId, explicitOpRecordGuid, ownerStationName, activeStation);
                                     }
                                     continue;
                                 }
 
-                                syncGuid = explicitOpRecordGuid;
-                                wasPreviouslyMapped = true;
+                                if (tableName == "Settings")
+                                {
+                                    syncGuid = explicitOpRecordGuid;
+                                    wasPreviouslyMapped = true;
+                                }
+                                else
+                                {
+                                    wasPreviouslyMapped = hasStationScopedMapping;
+                                    syncGuid = await GetOrCreateSyncGuidAsync(context, localToGuid, tableName, op.RecordId, settings);
+                                }
                             }
                             else
                             {
@@ -2483,11 +2547,23 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 var pg = parentDict["SyncGuid"]?.ToString() ?? "";
                                 if (parentHadJson && existingRemoteParents.TryGetValue(pg, out var existingParentMeta))
                                 {
-                                    pushedGuids.Add(pg);
-                                    _logger.Information(
-                                        "Skipping missingParents force-push for existing remote parent {Table} SyncGuid={Guid} (RemoteUpdatedAtUtc={RemoteUtc:o}, RemoteMachineId={RemoteMachine}).",
-                                        parentTable, pg, existingParentMeta.UpdatedAtUtc, existingParentMeta.MachineId ?? "");
-                                    continue;
+                                    bool belongsToDifferentStation = !string.IsNullOrWhiteSpace(existingParentMeta.StationId)
+                                        && !string.IsNullOrWhiteSpace(activeStation)
+                                        && !string.Equals(existingParentMeta.StationId.Trim(), activeStation, StringComparison.OrdinalIgnoreCase);
+                                    if (belongsToDifferentStation)
+                                    {
+                                        _logger.Warning(
+                                            "missingParents skipped reusing foreign remote parent {Table} SyncGuid={Guid} (RemoteStation={RemoteStation}, ActiveStation={ActiveStation}).",
+                                            parentTable, pg, existingParentMeta.StationId, activeStation);
+                                    }
+                                    else
+                                    {
+                                        pushedGuids.Add(pg);
+                                        _logger.Information(
+                                            "Skipping missingParents force-push for existing remote parent {Table} SyncGuid={Guid} (RemoteUpdatedAtUtc={RemoteUtc:o}, RemoteMachineId={RemoteMachine}).",
+                                            parentTable, pg, existingParentMeta.UpdatedAtUtc, existingParentMeta.MachineId ?? "");
+                                        continue;
+                                    }
                                 }
 
                                 parentList.Add(parentDict);
@@ -2788,14 +2864,29 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     string.Equals(rConnJson ?? "", lConnJson ?? "", StringComparison.OrdinalIgnoreCase) &&
                     localId > 0)
                 {
-                    var existingMap = await context.SyncIdMappings.FirstOrDefaultAsync(m => m.TableName == "DsmPumpAssignments" && m.LocalId == localId);
+                    var dsmAssignMaps = await context.SyncIdMappings
+                        .Where(m => m.TableName == "DsmPumpAssignments" && m.LocalId == localId)
+                        .ToListAsync();
+                    var dsmAssignLogs = await context.SyncChangeLogs
+                        .AsNoTracking()
+                        .Where(l => l.TableName == "DsmPumpAssignments" && l.RecordId == localId)
+                        .ToListAsync();
+                    var existingMap = SelectStationScopedMapping(dsmAssignMaps, "DsmPumpAssignments", localId, settings.StationId, dsmAssignLogs);
                     if (existingMap != null)
                     {
                         existingMap.RemoteGuid = rGuid;
+                        if (string.IsNullOrWhiteSpace(existingMap.StationId) && !string.IsNullOrWhiteSpace(settings.StationId))
+                            existingMap.StationId = settings.StationId.Trim();
                     }
                     else
                     {
-                        context.SyncIdMappings.Add(new SyncIdMapping { TableName = "DsmPumpAssignments", LocalId = localId, RemoteGuid = rGuid });
+                        context.SyncIdMappings.Add(new SyncIdMapping
+                        {
+                            TableName = "DsmPumpAssignments",
+                            LocalId = localId,
+                            RemoteGuid = rGuid,
+                            StationId = string.IsNullOrWhiteSpace(settings.StationId) ? null : settings.StationId.Trim()
+                        });
                     }
                     if (!localToGuid.ContainsKey("DsmPumpAssignments"))
                         localToGuid["DsmPumpAssignments"] = new Dictionary<int, string>();
@@ -2923,11 +3014,11 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         int pendingAtPullStart = await GetSyncedTablesPendingCountAsync(context);
         UpdateStatus(settings.LastSyncTime, pendingAtPullStart, true, "Pulling updates...");
 
-        // Load ALL existing ID mappings into memory for fast bidirectional lookup (station-scoped for Settings)
+        // Load ALL existing ID mappings into memory for fast bidirectional lookup (station-scoped across all synced tables)
         var allMappings = await context.SyncIdMappings.AsNoTracking().ToListAsync();
-        var settingsLogs = await context.SyncChangeLogs.AsNoTracking().Where(l => l.TableName == "Settings").ToListAsync();
-        var guidToLocal = BuildStationScopedGuidToLocal(allMappings, settings.StationId, settingsLogs);
-        var localToGuid = BuildStationScopedLocalToGuid(allMappings, settings.StationId, settingsLogs);
+        var stationProvenanceLogs = await context.SyncChangeLogs.AsNoTracking().Where(l => !string.IsNullOrEmpty(l.StationId)).ToListAsync();
+        var guidToLocal = BuildStationScopedGuidToLocal(allMappings, settings.StationId, stationProvenanceLogs);
+        var localToGuid = BuildStationScopedLocalToGuid(allMappings, settings.StationId, stationProvenanceLogs);
 
         var effectivePullTime = settings.LastPullTime == default ? settings.LastSyncTime : settings.LastPullTime;
         var utcEffective = SyncTimestampHelper.ToUtcDateTime(effectivePullTime, SyncTimestampSemantics.LocalInstant);
@@ -3343,10 +3434,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                             }
                             else
                             {
-                                // Step 1a: Check if SyncIdMappings in local DB already has this mapping
+                                // Step 1a: Check if SyncIdMappings in local DB already has this mapping for this station
                                 var existingMapping = await context.SyncIdMappings
                                     .FirstOrDefaultAsync(m => m.TableName == fk.ReferencedTable && m.RemoteGuid == parentGuid);
-                                if (existingMapping != null)
+                                if (existingMapping != null && !IsLegacyMappingOwnedByDifferentStation(existingMapping, settings.StationId, stationProvenanceLogs))
                                 {
                                     if (!guidToLocal.ContainsKey(fk.ReferencedTable))
                                         guidToLocal[fk.ReferencedTable] = new Dictionary<string, int>();
@@ -4007,21 +4098,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
                             if (!isAlreadyMappedToDifferentGuid)
                             {
-                                SyncIdMapping? existingDbMapping;
-                                if (tableDef.TableName == "Settings")
-                                {
-                                    var stationMaps = await context.SyncIdMappings
-                                        .Where(m => m.TableName == "Settings" && m.LocalId == pkValue && m.RemoteGuid != remoteGuid)
-                                        .ToListAsync();
-                                    existingDbMapping = SelectStationScopedSettingsMapping(stationMaps, pkValue, settings.StationId, settingsLogs);
-                                }
-                                else
-                                {
-                                    existingDbMapping = await context.SyncIdMappings
-                                        .FirstOrDefaultAsync(m => m.TableName == tableDef.TableName
-                                                               && m.LocalId == pkValue
-                                                               && m.RemoteGuid != remoteGuid);
-                                }
+                                var stationMaps = await context.SyncIdMappings
+                                    .Where(m => m.TableName == tableDef.TableName && m.LocalId == pkValue && m.RemoteGuid != remoteGuid)
+                                    .ToListAsync();
+                                var existingDbMapping = SelectStationScopedMapping(stationMaps, tableDef.TableName, pkValue, settings.StationId, stationProvenanceLogs);
                                 if (existingDbMapping != null)
                                 {
                                     isAlreadyMappedToDifferentGuid = true;
@@ -4096,7 +4176,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 TableName = tableDef.TableName,
                                 RemoteGuid = remoteGuid,
                                 LocalId = pkValue,
-                                StationId = tableDef.TableName == "Settings" && !string.IsNullOrWhiteSpace(settings.StationId)
+                                StationId = !string.IsNullOrWhiteSpace(settings.StationId)
                                     ? settings.StationId.Trim()
                                     : null
                             });
@@ -4276,7 +4356,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                             TableName = tableDef.TableName,
                             RemoteGuid = remoteGuid,
                             LocalId = newLocalId,
-                            StationId = tableDef.TableName == "Settings" && !string.IsNullOrWhiteSpace(settings.StationId)
+                            StationId = !string.IsNullOrWhiteSpace(settings.StationId)
                                 ? settings.StationId.Trim()
                                 : null
                         });
@@ -5883,7 +5963,8 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                         {
                             TableName = parentTableName,
                             RemoteGuid = parentGuid,
-                            LocalId = matchedId
+                            LocalId = matchedId,
+                            StationId = !string.IsNullOrWhiteSpace(settings.StationId) ? settings.StationId.Trim() : null
                         });
                         await context.SaveChangesAsync();
                     }
@@ -5977,7 +6058,8 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             {
                 TableName = parentTableName,
                 RemoteGuid = parentGuid,
-                LocalId = newLocalId
+                LocalId = newLocalId,
+                StationId = !string.IsNullOrWhiteSpace(settings.StationId) ? settings.StationId.Trim() : null
             });
             await context.SaveChangesAsync();
 
@@ -6013,26 +6095,21 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         if (localToGuid[tableName].TryGetValue(localId, out var existingGuid))
             return existingGuid;
 
-        // Check DB in case the in-memory cache is stale
-        SyncIdMapping? existing;
-        if (string.Equals(tableName, "Settings", StringComparison.OrdinalIgnoreCase))
-        {
-            var settingsMappings = await context.SyncIdMappings
-                .Where(m => m.TableName == "Settings" && m.LocalId == localId)
-                .ToListAsync();
-            var settingsLogs = await context.SyncChangeLogs
-                .AsNoTracking()
-                .Where(l => l.TableName == "Settings" && l.RecordId == localId)
-                .ToListAsync();
-            existing = SelectStationScopedSettingsMapping(settingsMappings, localId, settings.StationId, settingsLogs);
-        }
-        else
-        {
-            existing = await context.SyncIdMappings
-                .FirstOrDefaultAsync(m => m.TableName == tableName && m.LocalId == localId);
-        }
+        // Check DB in case the in-memory cache is stale (station-scoped across all synced tables)
+        var tableMappings = await context.SyncIdMappings
+            .Where(m => m.TableName == tableName && m.LocalId == localId)
+            .ToListAsync();
+        var tableLogs = await context.SyncChangeLogs
+            .AsNoTracking()
+            .Where(l => l.TableName == tableName && l.RecordId == localId)
+            .ToListAsync();
+        var existing = SelectStationScopedMapping(tableMappings, tableName, localId, settings.StationId, tableLogs);
         if (existing != null && !string.IsNullOrEmpty(existing.RemoteGuid))
         {
+            if (string.IsNullOrWhiteSpace(existing.StationId) && !string.IsNullOrWhiteSpace(settings.StationId))
+            {
+                existing.StationId = settings.StationId.Trim();
+            }
             localToGuid[tableName][localId] = existing.RemoteGuid;
             return existing.RemoteGuid;
         }
@@ -6047,23 +6124,29 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                 var normType = DeterministicGuid.NormalizeShiftType(shift.ShiftType);
 
                 // 1. Check if ANY shift for the exact same (ShiftDate, normalized ShiftType)
-                // already has a RemoteGuid in SyncIdMappings (e.g. historical random GUID).
-                var existingSameShiftMapping = await (
+                // already has a RemoteGuid in SyncIdMappings belonging to this station.
+                var shiftLogs = await context.SyncChangeLogs
+                    .AsNoTracking()
+                    .Where(l => l.TableName == "Shifts" && !string.IsNullOrEmpty(l.StationId))
+                    .ToListAsync();
+                var existingSameShiftMapping = (await (
                     from s in context.Shifts
                     join m in context.SyncIdMappings on s.ShiftId equals m.LocalId
                     where m.TableName == "Shifts" && s.ShiftDate.Date == shift.ShiftDate.Date
-                    select new { s.ShiftId, s.ShiftType, m.RemoteGuid }
-                ).ToListAsync();
+                    select new { s.ShiftId, s.ShiftType, Mapping = m }
+                ).ToListAsync())
+                .Where(x => !IsLegacyMappingOwnedByDifferentStation(x.Mapping, settings.StationId, shiftLogs))
+                .ToList();
 
                 var matchingHistorical = existingSameShiftMapping
                     .FirstOrDefault(x => DeterministicGuid.NormalizeShiftType(x.ShiftType) == normType);
 
-                if (matchingHistorical != null && !string.IsNullOrEmpty(matchingHistorical.RemoteGuid))
+                if (matchingHistorical != null && !string.IsNullOrEmpty(matchingHistorical.Mapping.RemoteGuid))
                 {
                     _logger.Information("Reusing existing RemoteGuid {Guid} for Shift {Date:yyyy-MM-dd} {Type} (LocalId={Id})",
-                        matchingHistorical.RemoteGuid, shift.ShiftDate, normType, localId);
-                    localToGuid[tableName][localId] = matchingHistorical.RemoteGuid;
-                    return matchingHistorical.RemoteGuid;
+                        matchingHistorical.Mapping.RemoteGuid, shift.ShiftDate, normType, localId);
+                    localToGuid[tableName][localId] = matchingHistorical.Mapping.RemoteGuid;
+                    return matchingHistorical.Mapping.RemoteGuid;
                 }
 
                 // 2. Generate canonical deterministic GUID based on stationId, date, and normalized shift type
@@ -6084,14 +6167,16 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             TableName = tableName,
             RemoteGuid = newGuid,
             LocalId = localId,
-            StationId = string.Equals(tableName, "Settings", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(settings.StationId)
+            StationId = !string.IsNullOrWhiteSpace(settings.StationId)
                 ? settings.StationId.Trim()
                 : null
         });
 
-        // Queue a sync log so the record is pushed to Supabase if it isn't already queued
+        // Queue a sync log so the record is pushed to Supabase under this station if it isn't already queued
+        var normStation = (settings.StationId ?? string.Empty).Trim();
         var hasPendingLog = await context.SyncChangeLogs
-            .AnyAsync(l => l.TableName == tableName && l.RecordId == localId && !l.IsSynced);
+            .AnyAsync(l => l.TableName == tableName && l.RecordId == localId && !l.IsSynced
+                        && (string.IsNullOrEmpty(normStation) || l.StationId == settings.StationId || l.StationId == normStation));
         if (!hasPendingLog)
         {
             context.SyncChangeLogs.Add(new SyncChangeLog

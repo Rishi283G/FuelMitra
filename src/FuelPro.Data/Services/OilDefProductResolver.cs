@@ -40,6 +40,11 @@ public static class OilDefProductResolver
         FuelProDbContext context,
         CancellationToken cancellationToken = default)
     {
+        var activeStationId = (await context.AppMeta.AsNoTracking()
+            .Where(m => m.Key == "Sync.StationId")
+            .Select(m => m.Value)
+            .FirstOrDefaultAsync(cancellationToken))?.Trim();
+
         var mappings = await context.SyncIdMappings
             .AsNoTracking()
             .Where(m => m.TableName == "ProductMasters" && !string.IsNullOrWhiteSpace(m.RemoteGuid))
@@ -48,6 +53,12 @@ public static class OilDefProductResolver
         var dict = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var mapping in mappings)
         {
+            if (!string.IsNullOrEmpty(activeStationId)
+                && !string.IsNullOrWhiteSpace(mapping.StationId)
+                && !string.Equals(mapping.StationId.Trim(), activeStationId, StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
             dict[mapping.RemoteGuid.Trim()] = mapping.LocalId;
         }
         return dict;

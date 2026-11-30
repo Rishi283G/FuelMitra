@@ -698,4 +698,212 @@ public class SyncConflictAndSettingsTests : IDisposable
         Assert.Equal("Synced", syncEngine.CurrentStatus.StatusMessage);
         Assert.True(syncEngine.CurrentStatus.IsConnected);
     }
+
+    [Fact]
+    public async Task StationSwitch_CreatesIndependentSyncIdMappings_ForPumpMappings_And_ProductMasters_And_RepairsOilDefFks()
+    {
+        var remoteTables = new Dictionary<string, Dictionary<string, JObject>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["Settings"] = new(StringComparer.OrdinalIgnoreCase),
+            ["PumpMappings"] = new(StringComparer.OrdinalIgnoreCase),
+            ["ProductMasters"] = new(StringComparer.OrdinalIgnoreCase),
+            ["OilDefPurchases"] = new(StringComparer.OrdinalIgnoreCase),
+            ["OilDefDailyLogs"] = new(StringComparer.OrdinalIgnoreCase),
+        };
+
+        var handler = new DelegatingStubHandler((req, body) =>
+        {
+            var path = req.RequestUri!.PathAndQuery;
+            foreach (var table in remoteTables.Keys)
+            {
+                if (!path.Contains($"/{table}", StringComparison.OrdinalIgnoreCase)) continue;
+                var store = remoteTables[table];
+
+                if (req.Method == HttpMethod.Post)
+                {
+                    var arr = JArray.Parse(body!);
+                    foreach (JObject row in arr)
+                    {
+                        var sg = row["SyncGuid"]!.ToString();
+                        var clone = (JObject)row.DeepClone();
+                        clone["updated_at"] = "2026-11-30T11:35:00.000000+00:00";
+                        store[sg] = clone;
+                    }
+                    return JsonOk("[]");
+                }
+
+                if (req.Method == HttpMethod.Get)
+                {
+                    if (path.Contains("SyncGuid=in.", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var matching = store.Values
+                            .Where(r => path.Contains(r["SyncGuid"]!.ToString(), StringComparison.OrdinalIgnoreCase))
+                            .ToList();
+                        return JsonOk(matching);
+                    }
+                    if (path.Contains("station_id=eq.", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var matching = store.Values
+                            .Where(r => path.Contains($"station_id=eq.{r["station_id"]}", StringComparison.OrdinalIgnoreCase))
+                            .ToList();
+                        return JsonOk(matching);
+                    }
+                }
+            }
+
+            return JsonOk("[]");
+        });
+
+        using var sp = BuildServices(handler, new SyncSettings
+        {
+            SyncEnabled = true,
+            SupabaseUrl = "https://mock.supabase.co",
+            SupabaseApiKey = "mock-key",
+            StationId = "pump-0f4313d8c892",
+            MachineId = "ORION-PRIME-TEST"
+        });
+
+        var configSvc = sp.GetRequiredService<SyncConfigService>();
+        var syncEngine = sp.GetRequiredService<SyncEngine>();
+        var initialSettings = await configSvc.GetSettingsAsync();
+
+        // 1. Seed initial defaults under temporary station pump-0f4313d8c892 and sync them
+        using (var db = sp.GetRequiredService<FuelProDbContext>())
+        {
+            db.Settings.Add(new Setting { SettingId = 1, PumpStationName = "Mitali Service Station", LastUpdated = DateTime.Now });
+            db.PumpMappings.Add(new PumpMapping { PumpMappingId = 1, PumpId = 1, NozzleNumber = 1, FuelType = "MS-I", IsActive = true, CreatedAt = DateTime.Now });
+            db.PumpMappings.Add(new PumpMapping { PumpMappingId = 2, PumpId = 1, NozzleNumber = 3, FuelType = "HSD", IsActive = true, CreatedAt = DateTime.Now });
+            db.ProductMasters.Add(new ProductMaster { Id = 1, ProductName = "Castrol CRB 20W40", Category = "Oil", Unit = "Bottle", DefaultSaleRate = 350, IsActive = true });
+            db.ProductMasters.Add(new ProductMaster { Id = 2, ProductName = "DEF 10L Can", Category = "DEF", Unit = "Bottle", DefaultSaleRate = 850, IsActive = true });
+            await db.SaveChangesAsync();
+        }
+
+        await syncEngine.QueueAllHistoricalRecordsForStationAsync("pump-0f4313d8c892");
+        await InvokePerformPushAsync(syncEngine, initialSettings);
+
+        Assert.Equal(2, remoteTables["PumpMappings"].Values.Count(r => r["station_id"]!.ToString() == "pump-0f4313d8c892"));
+        Assert.Equal(2, remoteTables["ProductMasters"].Values.Count(r => r["station_id"]!.ToString() == "pump-0f4313d8c892"));
+
+        // 2. Simulate Oil & DEF purchase recorded while ProductMasters still lacked DEFOIL mapping (legacy bug repair case)
+        using (var db = sp.GetRequiredService<FuelProDbContext>())
+        {
+            var oldProdGuid = (await db.SyncIdMappings.FirstAsync(m => m.TableName == "ProductMasters" && m.LocalId == 1)).RemoteGuid;
+            FuelProDbContext.BypassTracking = true;
+            try
+            {
+                var p = new OilDefPurchase { Id = 1, ProductId = 1, ProductType = "Oil", Quantity = 50, UnitPrice = 200, TotalCost = 10000, PurchaseDate = DateTime.Today };
+                var l = new OilDefDailyLog { Id = 1, LogDate = DateTime.Today, ProductId = 1, ProductType = "Oil", AddedQuantity = 50, RemainingStock = 50 };
+                db.OilDefPurchases.Add(p);
+                db.OilDefDailyLogs.Add(l);
+                await db.SaveChangesAsync();
+
+                var pGuid = Guid.NewGuid().ToString();
+                var lGuid = Guid.NewGuid().ToString();
+                db.SyncIdMappings.Add(new SyncIdMapping { TableName = "OilDefPurchases", LocalId = 1, RemoteGuid = pGuid, StationId = "DEFOIL" });
+                db.SyncIdMappings.Add(new SyncIdMapping { TableName = "OilDefDailyLogs", LocalId = 1, RemoteGuid = lGuid, StationId = "DEFOIL" });
+                db.SyncChangeLogs.Add(new SyncChangeLog { TableName = "OilDefPurchases", RecordId = 1, Operation = "INSERT", CreatedAt = DateTime.Now, IsSynced = true, SyncedAt = DateTime.Now, StationId = "DEFOIL", SyncGuid = Guid.NewGuid().ToString(), RecordGuid = pGuid });
+                db.SyncChangeLogs.Add(new SyncChangeLog { TableName = "OilDefDailyLogs", RecordId = 1, Operation = "INSERT", CreatedAt = DateTime.Now, IsSynced = true, SyncedAt = DateTime.Now, StationId = "DEFOIL", SyncGuid = Guid.NewGuid().ToString(), RecordGuid = lGuid });
+                await db.SaveChangesAsync();
+
+                remoteTables["OilDefDailyLogs"][lGuid] = new JObject
+                {
+                    ["SyncGuid"] = lGuid,
+                    ["station_id"] = "DEFOIL",
+                    ["ProductId"] = oldProdGuid, // Foreign pump-0f4313d8c892 ProductId
+                    ["RemainingStock"] = 50
+                };
+            }
+            finally
+            {
+                FuelProDbContext.BypassTracking = false;
+            }
+        }
+
+        // 3. Switch station to DEFOIL
+        initialSettings.StationId = "DEFOIL";
+        await configSvc.SaveSettingsAsync(initialSettings);
+        await syncEngine.QueueAllHistoricalRecordsForStationAsync("DEFOIL");
+        var defoilSettings = await configSvc.GetSettingsAsync();
+        await InvokePerformPushAsync(syncEngine, defoilSettings);
+
+        // Verify DEFOIL created its own distinct PumpMappings and ProductMasters remotely without touching pump-0f4313d8c892
+        var defoilPumps = remoteTables["PumpMappings"].Values.Where(r => r["station_id"]!.ToString() == "DEFOIL").ToList();
+        var oldPumps = remoteTables["PumpMappings"].Values.Where(r => r["station_id"]!.ToString() == "pump-0f4313d8c892").ToList();
+        Assert.Equal(2, defoilPumps.Count);
+        Assert.Equal(2, oldPumps.Count);
+        Assert.Empty(defoilPumps.Select(r => r["SyncGuid"]!.ToString()).Intersect(oldPumps.Select(r => r["SyncGuid"]!.ToString())));
+
+        var defoilProducts = remoteTables["ProductMasters"].Values.Where(r => r["station_id"]!.ToString() == "DEFOIL").ToList();
+        var oldProducts = remoteTables["ProductMasters"].Values.Where(r => r["station_id"]!.ToString() == "pump-0f4313d8c892").ToList();
+        Assert.Equal(2, defoilProducts.Count);
+        Assert.Equal(2, oldProducts.Count);
+
+        var defoilCastrolGuid = defoilProducts.Single(r => r["local_id"]!.Value<int>() == 1)["SyncGuid"]!.ToString();
+        var oldCastrolGuid = oldProducts.Single(r => r["local_id"]!.Value<int>() == 1)["SyncGuid"]!.ToString();
+        Assert.NotEqual(oldCastrolGuid, defoilCastrolGuid);
+
+        // Verify OilDefDailyLogs for DEFOIL was automatically repaired to reference DEFOIL's ProductMasters SyncGuid!
+        var defoilDailyLog = remoteTables["OilDefDailyLogs"].Values.Single(r => r["station_id"]!.ToString() == "DEFOIL");
+        Assert.Equal(defoilCastrolGuid, defoilDailyLog["ProductId"]!.ToString());
+
+        Assert.Equal("Synced", syncEngine.CurrentStatus.StatusMessage);
+        Assert.Equal(0, syncEngine.CurrentStatus.PendingRecords);
+    }
+
+    [Fact]
+    public async Task CrossStationPumpMappingGuid_ProtectedFromOverwrite_WhenPendingLogBelongsToDifferentStation()
+    {
+        const string foreignGuid = "4f88e293-b7de-40e0-b18a-71c892c1f15d";
+        int postCount = 0;
+
+        var handler = new DelegatingStubHandler((req, _) =>
+        {
+            if (req.Method == HttpMethod.Post) postCount++;
+            return JsonOk("[]");
+        });
+
+        using var sp = BuildServices(handler, new SyncSettings
+        {
+            SyncEnabled = true,
+            SupabaseUrl = "https://mock.supabase.co",
+            SupabaseApiKey = "mock-key",
+            StationId = "DEFOIL",
+            MachineId = "ORION-PRIME-TEST"
+        });
+
+        using (var db = sp.GetRequiredService<FuelProDbContext>())
+        {
+            FuelProDbContext.BypassTracking = true;
+            try
+            {
+                db.PumpMappings.Add(new PumpMapping { PumpMappingId = 1, PumpId = 1, NozzleNumber = 1, FuelType = "MS-I", IsActive = true, CreatedAt = DateTime.Now });
+                db.SyncIdMappings.Add(new SyncIdMapping { TableName = "PumpMappings", LocalId = 1, RemoteGuid = foreignGuid, StationId = "pump-0f4313d8c892" });
+                db.SyncChangeLogs.Add(new SyncChangeLog
+                {
+                    TableName = "PumpMappings",
+                    RecordId = 1,
+                    Operation = "INSERT",
+                    CreatedAt = DateTime.Now,
+                    IsSynced = false,
+                    StationId = "DEFOIL",
+                    MachineId = "ORION-PRIME-TEST",
+                    SyncGuid = Guid.NewGuid().ToString(),
+                    RecordGuid = foreignGuid
+                });
+                await db.SaveChangesAsync();
+            }
+            finally
+            {
+                FuelProDbContext.BypassTracking = false;
+            }
+        }
+
+        var syncEngine = sp.GetRequiredService<SyncEngine>();
+        var settings = await sp.GetRequiredService<SyncConfigService>().GetSettingsAsync();
+        await InvokePerformPushAsync(syncEngine, settings);
+
+        Assert.Equal(0, postCount);
+        Assert.Equal(1, syncEngine.CurrentStatus.PendingRecords);
+        Assert.Contains("Cross-station conflict pushing PumpMappings", syncEngine.CurrentStatus.StatusMessage);
+    }
 }

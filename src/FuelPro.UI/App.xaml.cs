@@ -103,48 +103,111 @@ public partial class App : Application
             EnsureLegacyDatabaseCompatibility(DbPath);
 
             // Ensure all 12 PumpMappings are queued for sync to Supabase under the current station ID.
-            // IMPORTANT: Check ALL logs (both synced and unsynced) to avoid re-queuing already-synced
-            // mappings with a new RecordGuid, which would create duplicate rows in Supabase.
+            // IMPORTANT: Check station-scoped SyncIdMappings and logs so switching away from an initial
+            // default station never reuses another station's SyncGuids or duplicates mappings.
             try
             {
                 var settings = await scope.ServiceProvider.GetRequiredService<SyncConfigService>().GetSettingsAsync();
+                var activeStation = (settings.StationId ?? string.Empty).Trim();
                 var allMappings = await context.PumpMappings.ToListAsync();
 
-                // Get IDs of mappings that have ANY log entry (synced OR pending) for this station
-                var alreadyLoggedRecordIds = await context.SyncChangeLogs
-                    .Where(l => l.TableName == "PumpMappings" && l.StationId == settings.StationId)
-                    .Select(l => l.RecordId)
-                    .Distinct()
+                var allPumpLogs = await context.SyncChangeLogs
+                    .Where(l => l.TableName == "PumpMappings")
                     .ToListAsync();
 
-                // Load the stable SyncIdMappings GUIDs so upserts hit the conflict key correctly
-                var idMappings = (await context.SyncIdMappings
+                var allPumpIdMappings = await context.SyncIdMappings
                     .Where(m => m.TableName == "PumpMappings")
-                    .ToListAsync())
-                    .GroupBy(m => m.LocalId)
-                    .ToDictionary(g => g.Key, g => g.First().RemoteGuid);
+                    .OrderBy(m => m.Id)
+                    .ToListAsync();
+
+                // Self-heal any pending startup-queued PumpMappings logs for this station whose
+                // RecordGuid was previously copied from another station's SyncIdMapping.
+                bool repairedPendingLogs = false;
+                if (!string.IsNullOrEmpty(activeStation))
+                {
+                    foreach (var pendingLog in allPumpLogs.Where(l =>
+                        !l.IsSynced &&
+                        string.Equals((l.StationId ?? string.Empty).Trim(), activeStation, StringComparison.OrdinalIgnoreCase) &&
+                        !string.IsNullOrWhiteSpace(l.RecordGuid)))
+                    {
+                        var logGuid = pendingLog.RecordGuid!.Trim();
+                        bool ownedByOtherMapping = allPumpIdMappings.Any(m =>
+                            string.Equals((m.RemoteGuid ?? string.Empty).Trim(), logGuid, StringComparison.OrdinalIgnoreCase) &&
+                            FuelPro.Sync.SyncEngine.IsLegacyMappingOwnedByDifferentStation(m, activeStation, allPumpLogs));
+
+                        if (ownedByOtherMapping)
+                        {
+                            var scopedMap = FuelPro.Sync.SyncEngine.SelectStationScopedMapping(
+                                allPumpIdMappings, "PumpMappings", pendingLog.RecordId, activeStation, allPumpLogs);
+                            string freshGuid;
+                            if (scopedMap != null && !string.IsNullOrWhiteSpace(scopedMap.RemoteGuid))
+                            {
+                                freshGuid = scopedMap.RemoteGuid;
+                                if (string.IsNullOrWhiteSpace(scopedMap.StationId))
+                                    scopedMap.StationId = activeStation;
+                            }
+                            else
+                            {
+                                freshGuid = Guid.NewGuid().ToString();
+                                var newMap = new SyncIdMapping
+                                {
+                                    TableName = "PumpMappings",
+                                    RemoteGuid = freshGuid,
+                                    LocalId = pendingLog.RecordId,
+                                    StationId = activeStation
+                                };
+                                context.SyncIdMappings.Add(newMap);
+                                allPumpIdMappings.Add(newMap);
+                            }
+
+                            pendingLog.RecordGuid = freshGuid;
+                            pendingLog.SyncGuid = Guid.NewGuid().ToString();
+                            repairedPendingLogs = true;
+                        }
+                    }
+
+                    if (repairedPendingLogs)
+                    {
+                        await context.SaveChangesAsync();
+                        Log.Information("Repaired cross-station pending PumpMappings SyncChangeLogs for station {StationId}", activeStation);
+                    }
+                }
+
+                // Get IDs of mappings that have ANY log entry (synced OR pending) for this station
+                var alreadyLoggedRecordIds = allPumpLogs
+                    .Where(l => string.Equals((l.StationId ?? string.Empty).Trim(), activeStation, StringComparison.OrdinalIgnoreCase))
+                    .Select(l => l.RecordId)
+                    .Distinct()
+                    .ToHashSet();
 
                 var mappingsToQueue = allMappings.Where(m => !alreadyLoggedRecordIds.Contains(m.PumpMappingId)).ToList();
                 if (mappingsToQueue.Any())
                 {
                     foreach (var mapping in mappingsToQueue)
                     {
-                        // Use the stable GUID from SyncIdMappings so the Supabase upsert on SyncGuid
-                        // updates the existing row rather than inserting a second one.
+                        var scopedMap = FuelPro.Sync.SyncEngine.SelectStationScopedMapping(
+                            allPumpIdMappings, "PumpMappings", mapping.PumpMappingId, activeStation, allPumpLogs);
                         string recordGuid;
-                        if (idMappings.TryGetValue(mapping.PumpMappingId, out var g))
+                        if (scopedMap != null && !string.IsNullOrWhiteSpace(scopedMap.RemoteGuid))
                         {
-                            recordGuid = g;
+                            recordGuid = scopedMap.RemoteGuid;
+                            if (string.IsNullOrWhiteSpace(scopedMap.StationId) && !string.IsNullOrEmpty(activeStation))
+                            {
+                                scopedMap.StationId = activeStation;
+                            }
                         }
                         else
                         {
                             recordGuid = Guid.NewGuid().ToString();
-                            context.SyncIdMappings.Add(new SyncIdMapping
+                            var newMap = new SyncIdMapping
                             {
                                 TableName = "PumpMappings",
                                 RemoteGuid = recordGuid,
-                                LocalId = mapping.PumpMappingId
-                            });
+                                LocalId = mapping.PumpMappingId,
+                                StationId = string.IsNullOrEmpty(activeStation) ? null : activeStation
+                            };
+                            context.SyncIdMappings.Add(newMap);
+                            allPumpIdMappings.Add(newMap);
                         }
                         var log = new SyncChangeLog
                         {

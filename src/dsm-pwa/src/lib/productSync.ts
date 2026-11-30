@@ -10,6 +10,19 @@ const activeSyncPromisesByStation = new Map<string, Promise<void>>();
 
 const OIL_DEF_LOGS_PAGE_SIZE = 1000;
 const OIL_DEF_LOGS_MAX_PAGES = 50;
+export const PRODUCTS_CACHE_STATION_KEY = 'products_cache_station_id';
+
+async function clearProductCacheIfStationMismatch(activeStationId: string): Promise<void> {
+  if (typeof localStorage === 'undefined' || !activeStationId) return;
+  const cachedStation = (localStorage.getItem(PRODUCTS_CACHE_STATION_KEY) || '').trim();
+  if (cachedStation && cachedStation.toLowerCase() !== activeStationId.trim().toLowerCase()) {
+    await db.transaction('rw', db.products, db.stockBalances, async () => {
+      await db.products.clear();
+      await db.stockBalances.clear();
+    });
+    localStorage.removeItem(PRODUCTS_CACHE_STATION_KEY);
+  }
+}
 
 interface RankedStockEntry {
   remainingStock: number;
@@ -103,6 +116,8 @@ export async function syncProductListAndStockDirect(stationIdOverride?: string):
 
   const syncOperation = async () => {
     try {
+      await clearProductCacheIfStationMismatch(effectiveStationId);
+
       // 1. Fetch active products scoped to this station
       const { data: products, error: pErr } = await supabase
         .from('ProductMasters')
@@ -322,6 +337,10 @@ export async function syncProductListAndStockDirect(stationIdOverride?: string):
           });
         }
       });
+
+      if (typeof localStorage !== 'undefined') {
+        localStorage.setItem(PRODUCTS_CACHE_STATION_KEY, effectiveStationId);
+      }
     } catch (err) {
       console.error('[syncProductListAndStock] Failed to sync product list and stock:', err);
     }
@@ -351,6 +370,10 @@ export async function refreshAndLoadShiftProductsAndStock(
 }> {
   const cleanStation = (stationId || '').trim();
   let syncedFromServer = false;
+
+  if (cleanStation) {
+    await clearProductCacheIfStationMismatch(cleanStation);
+  }
 
   if (isOnline && cleanStation) {
     await syncProductListAndStockDirect(cleanStation);
