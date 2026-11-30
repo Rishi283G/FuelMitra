@@ -273,6 +273,18 @@
                                         <TextBlock HorizontalAlignment="Right" Text="{Binding OilDefSalesTotal, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" />
                                     </Grid>
 
+                                    <!-- Personal Ledger Row -->
+                                    <Grid Margin="0,4" Visibility="{Binding HasPersonalLedger, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="{Binding PersonalLedgerTitle}" />
+                                        <TextBlock HorizontalAlignment="Right" Text="{Binding PersonalLedgerTotal, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" />
+                                    </Grid>
+
+                                    <!-- Collection Reduction Row -->
+                                    <Grid Margin="0,4" Visibility="{Binding HasCollectionReduction, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="Collection Reduction" />
+                                        <TextBlock HorizontalAlignment="Right" Text="{Binding CollectionReductionTotal, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" Foreground="Red" />
+                                    </Grid>
+
                                     <!-- Dynamic Tank-Wise Testing Rows -->
                                     <ItemsControl ItemsSource="{Binding TestingSummaryRows}">
                                         <ItemsControl.ItemTemplate>

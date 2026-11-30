@@ -2,6 +2,7 @@ import { useState, useEffect, useRef, useMemo } from "react";
 import { useAuth } from "../contexts/AuthContext";
 import { useSubmissionService } from "../hooks/useSubmissionService";
 import { db, type DraftNozzleReading } from "../lib/db";
+import { refreshAndLoadShiftProductsAndStock } from "../lib/productSync";
 import { supabase } from "../lib/supabase";
 import { parseAssignmentDateToYMD, getTodayYMD, formatYMDForDisplay } from "../lib/dateUtils";
 import {
@@ -656,31 +657,11 @@ export default function SubmitShiftScreen({ onBack }: SubmitProps) {
   const [productStocks, setProductStocks] = useState<Record<number, number>>(
     {},
   );
+  const [stockSyncing, setStockSyncing] = useState(false);
   const [salesQuantities, setSalesQuantities] = useState<
     Record<number, number>
   >({}); // productId -> quantity
-
-  useEffect(() => {
-    async function loadProductsAndStock() {
-      try {
-        const prods = await db.products.toArray();
-        const stocks = await db.stockBalances.toArray();
-        setAvailableProducts(prods);
-
-        const stockMap: Record<number, number> = {};
-        for (const s of stocks) {
-          stockMap[s.productId] = s.remainingStock;
-        }
-        setProductStocks(stockMap);
-      } catch (err) {
-        console.error(
-          "Failed to load products/stock from local database:",
-          err,
-        );
-      }
-    }
-    loadProductsAndStock();
-  }, []);
+  const lastProductSyncKeyRef = useRef<string | null>(null);
 
   // Loading state for nozzle config
   const [nozzleLoading, setNozzleLoading] = useState(true);
@@ -699,6 +680,43 @@ export default function SubmitShiftScreen({ onBack }: SubmitProps) {
   const rawProfileStationId = ((profile as any)?.station_id || "").trim();
   const activeStationId = profileStationId || rawProfileStationId;
   const activePumpId = pumpId || (profile?.AssignedPump ?? 0);
+
+  useEffect(() => {
+    const syncKey = `${activeStationId}:${online ? "online" : "offline"}`;
+    if (lastProductSyncKeyRef.current === syncKey) return;
+
+    let cancelled = false;
+    async function loadProductsAndStock() {
+      const shouldSyncFromServer = Boolean(online && activeStationId);
+      if (shouldSyncFromServer) {
+        setStockSyncing(true);
+      }
+      try {
+        const result = await refreshAndLoadShiftProductsAndStock(
+          activeStationId,
+          online,
+        );
+        if (cancelled) return;
+        setAvailableProducts(result.products);
+        setProductStocks(result.stockMap);
+        lastProductSyncKeyRef.current = syncKey;
+      } catch (err) {
+        console.error(
+          "Failed to refresh/load products and stock:",
+          err,
+        );
+      } finally {
+        if (!cancelled) {
+          setStockSyncing(false);
+        }
+      }
+    }
+    loadProductsAndStock();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeStationId, online]);
 
   const draftStorageKey = profile
     ? `dsm-shift-draft:${activeStationId}:${profile.AssignedDate}:${profile.AssignedPump}:${profile.AssignedShift}`
@@ -2430,15 +2448,17 @@ export default function SubmitShiftScreen({ onBack }: SubmitProps) {
         slot: q.slot,
       })),
       cash1Amount,
-      cash1Denominations: {
-        denom500: cash1Denom500,
-        denom200: cash1Denom200,
-        denom100: cash1Denom100,
-        denom50: 0,
-        denom20: 0,
-        denom10: 0,
-        coins: 0,
-      },
+      cash1Denominations: cash1DenominationsEnabled
+        ? {
+            denom500: cash1Denom500,
+            denom200: cash1Denom200,
+            denom100: cash1Denom100,
+            denom50: 0,
+            denom20: 0,
+            denom10: 0,
+            coins: 0,
+          }
+        : null,
       cashDenominations: {
         denom500,
         denom200,
@@ -5739,9 +5759,17 @@ export default function SubmitShiftScreen({ onBack }: SubmitProps) {
                   marginBottom: "12px",
                   borderBottom: "1px solid #334155",
                   paddingBottom: "6px",
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
                 }}
               >
-                Oil &amp; DEF Product Sales
+                <span>Oil &amp; DEF Product Sales</span>
+                {stockSyncing && (
+                  <span style={{ fontSize: "0.75rem", color: "#94a3b8", fontWeight: "normal" }}>
+                    Refreshing stock...
+                  </span>
+                )}
               </h3>
               <div
                 style={{

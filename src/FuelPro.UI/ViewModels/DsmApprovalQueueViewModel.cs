@@ -300,6 +300,7 @@ public partial class DsmOilDefSaleRow : ObservableObject
     [ObservableProperty] private double _quantity;
     [ObservableProperty] private double _price;
     [ObservableProperty] private string _unit = "Litre";
+    [ObservableProperty] private Guid? _productSyncGuid;
 
     public double Total => Quantity * Price;
 
@@ -888,9 +889,20 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
 
     [ObservableProperty]
     [NotifyPropertyChangedFor(nameof(IsEditable))]
+    [NotifyPropertyChangedFor(nameof(CanEditPendingOilDef))]
+    [NotifyPropertyChangedFor(nameof(IsPendingOilDefReadOnly))]
     private bool _isReadOnlyMode;
 
     public bool IsEditable => !_isReadOnlyMode;
+
+    /// <summary>
+    /// True only when the current user has Admin/Manager/Developer permission to edit Oil &amp; DEF items or catalog.
+    /// Owner users have strictly read-only visibility over Oil &amp; DEF.
+    /// </summary>
+    public bool CanManageOilDef => _authService?.CanManageOilDef ?? false;
+    public bool IsOilDefReadOnly => !CanManageOilDef;
+    public bool CanEditPendingOilDef => IsEditable && CanManageOilDef;
+    public bool IsPendingOilDefReadOnly => !CanEditPendingOilDef;
     [ObservableProperty] private ObservableCollection<DsmTimelineLog> _timelineLogs = new();
 
     // Filters
@@ -1311,13 +1323,16 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         }
     }
 
+    private Task _activeDetailsLoadTask = Task.CompletedTask;
+    public Task ActiveDetailsLoadTask => _activeDetailsLoadTask;
+
     partial void OnSelectedSubmissionChanged(DsmPendingSubmission? value)
     {
         if (value != null)
         {
             SelectedApprovedSubmission = null;
             IsReadOnlyMode = false;
-            _ = LoadSubmissionDetailsAsync(value);
+            _activeDetailsLoadTask = LoadSubmissionDetailsAsync(value);
         }
         else
         {
@@ -1356,7 +1371,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         return new List<int>();
     }
 
-    private async Task LoadSubmissionDetailsAsync(DsmPendingSubmission submission)
+    public async Task LoadSubmissionDetailsAsync(DsmPendingSubmission submission)
     {
         IsLoadingDetails = true;
         _isLoadingSubmission = true;
@@ -2623,16 +2638,35 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                         }
                         if (metadata.oilDefSales != null)
                         {
+                            if (AvailableProducts.Count == 0)
+                            {
+                                await LoadProductsAsync();
+                            }
+
+                            var catalogSnapshot = AvailableProducts.ToList();
                             foreach (var sale in metadata.oilDefSales)
                             {
+                                int rawProdId = (int)(sale.productId ?? sale.ProductId ?? 0);
+                                string rawProdName = (string?)(sale.productName ?? sale.ProductName ?? "") ?? "";
+                                string? rawGuidStr = (string?)(sale.productSyncGuid ?? sale.syncGuid ?? sale.productGuid);
+                                Guid.TryParse(rawGuidStr, out var parsedSyncGuid);
+
+                                var preResolved = OilDefProductResolver.Resolve(
+                                    catalogSnapshot,
+                                    rawProdId,
+                                    rawProdName,
+                                    parsedSyncGuid == Guid.Empty ? null : parsedSyncGuid);
+
+                                var resolvedProd = preResolved.Success ? preResolved.Product : null;
                                 var row = new DsmOilDefSaleRow
                                 {
-                                    ProductId = (int)(sale.productId ?? 0),
-                                    ProductName = sale.productName ?? "",
-                                    Category = sale.category ?? "Oil",
+                                    ProductId = resolvedProd?.Id ?? 0,
+                                    ProductName = resolvedProd?.ProductName ?? rawProdName,
+                                    Category = resolvedProd?.Category ?? (string?)(sale.category ?? "Oil") ?? "Oil",
                                     Quantity = (double)(sale.quantity ?? 0.0),
                                     Price = (double)(sale.price ?? 0.0),
-                                    Unit = sale.unit ?? ""
+                                    Unit = !string.IsNullOrWhiteSpace((string?)sale.unit) ? (string)sale.unit : (resolvedProd?.Unit ?? ""),
+                                    ProductSyncGuid = parsedSyncGuid == Guid.Empty ? null : parsedSyncGuid
                                 };
                                 row.PropertyChanged += (s, e) => RecalculateTotals();
                                 OilDefSales.Add(row);
@@ -3857,10 +3891,50 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             using var scope = _serviceProvider.CreateScope();
             using var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
             var list = await context.ProductMasters.Where(p => p.IsActive).ToListAsync();
-            AvailableProducts.Clear();
-            foreach (var p in list)
+
+            bool unchanged = AvailableProducts.Count == list.Count &&
+                             AvailableProducts.Zip(list, (a, b) =>
+                                 a.Id == b.Id &&
+                                 string.Equals(a.ProductName, b.ProductName, StringComparison.Ordinal) &&
+                                 string.Equals(a.Category, b.Category, StringComparison.Ordinal) &&
+                                 string.Equals(a.Unit, b.Unit, StringComparison.Ordinal) &&
+                                 Math.Abs(a.DefaultSaleRate - b.DefaultSaleRate) < 0.001)
+                             .All(match => match);
+
+            if (!unchanged)
             {
-                AvailableProducts.Add(p);
+                var rowSnapshots = OilDefSales.Select(r => (
+                    Row: r,
+                    r.ProductId,
+                    r.ProductName,
+                    r.Category,
+                    r.Unit,
+                    r.Price,
+                    r.ProductSyncGuid)).ToList();
+
+                AvailableProducts.Clear();
+                foreach (var p in list)
+                {
+                    AvailableProducts.Add(p);
+                }
+
+                foreach (var snap in rowSnapshots)
+                {
+                    var resolved = OilDefProductResolver.Resolve(list, snap.ProductId, snap.ProductName, snap.ProductSyncGuid);
+                    if (resolved.Success && resolved.Product != null)
+                    {
+                        snap.Row.ProductId = resolved.Product.Id;
+                        snap.Row.ProductName = resolved.Product.ProductName;
+                        if (string.IsNullOrWhiteSpace(snap.Row.Category)) snap.Row.Category = resolved.Product.Category;
+                        if (string.IsNullOrWhiteSpace(snap.Row.Unit)) snap.Row.Unit = resolved.Product.Unit;
+                    }
+                    else
+                    {
+                        snap.Row.ProductId = snap.ProductId;
+                        snap.Row.ProductName = snap.ProductName;
+                    }
+                    snap.Row.Price = snap.Price;
+                }
             }
         }
         catch (Exception ex)
@@ -3869,9 +3943,14 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private void AddOilDefSale()
     {
+        if (!CanManageOilDef)
+        {
+            ShowUiMessage("Oil & DEF management is restricted to Admin/Manager users; Owner access is read-only.", "Read-Only Access", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         var firstProd = AvailableProducts.FirstOrDefault();
         var newRow = new DsmOilDefSaleRow
         {
@@ -3887,9 +3966,14 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         RecalculateTotals();
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private void DeleteOilDefSale(DsmOilDefSaleRow? row)
     {
+        if (!CanManageOilDef)
+        {
+            ShowUiMessage("Oil & DEF management is restricted to Admin/Manager users; Owner access is read-only.", "Read-Only Access", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         if (row != null && OilDefSales.Contains(row))
         {
             OilDefSales.Remove(row);
@@ -3897,75 +3981,156 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private void ToggleProductCatalogPanel()
     {
+        if (!CanManageOilDef)
+        {
+            ShowProductCatalogPanel = false;
+            ShowUiMessage("Oil & DEF catalog management is restricted to Admin/Manager users; Owner access is read-only.", "Read-Only Access", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         ShowProductCatalogPanel = !ShowProductCatalogPanel;
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task AddProductMasterAsync()
     {
+        if (!CanManageOilDef)
+        {
+            ShowUiMessage("Oil & DEF catalog management is restricted to Admin/Manager users; Owner access is read-only.", "Read-Only Access", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         if (string.IsNullOrWhiteSpace(NewProductName))
         {
-            MessageBox.Show("Please enter a valid Product Name.", "Validation", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowUiMessage("Please enter a valid Product Name.", "Validation", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         try
         {
+            OilDefAdminSalePersistence.EnsureAuthorized(_authService, "Add Oil & DEF product");
             using var scope = _serviceProvider.CreateScope();
             using var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
-            
-            var prod = new ProductMaster
-            {
-                ProductName = NewProductName.Trim(),
-                Category = string.IsNullOrWhiteSpace(NewProductCategory) ? "Oil" : NewProductCategory,
-                Unit = string.IsNullOrWhiteSpace(NewProductUnit) ? "Litre" : NewProductUnit,
-                DefaultSaleRate = NewProductDefaultRate,
-                IsActive = true
-            };
 
-            context.ProductMasters.Add(prod);
-            await context.SaveChangesAsync();
+            var mgmt = _serviceProvider.GetService<IOilDefManagementService>() ?? new OilDefManagementService(_authService);
+            var prod = await mgmt.AddProductAsync(context, NewProductName, NewProductCategory, NewProductUnit, NewProductDefaultRate);
 
             NewProductName = "";
             NewProductDefaultRate = 0;
             await LoadProductsAsync();
 
-            MessageBox.Show($"Product '{prod.ProductName}' successfully added to catalog!", "Success", MessageBoxButton.OK, MessageBoxImage.Information);
+            ShowUiMessage($"Product '{prod.ProductName}' successfully added to catalog!", "Success", MessageBoxButton.OK, MessageBoxImage.Information);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            _logger.Warning(ex, "Unauthorized attempt to add Oil & DEF product");
+            ShowUiMessage(ex.Message, "Read-Only Access", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to add product master");
-            MessageBox.Show($"Error adding product: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowUiMessage($"Error adding product: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task DeleteProductMasterAsync(ProductMaster? product)
     {
+        if (!CanManageOilDef)
+        {
+            ShowUiMessage("Oil & DEF catalog management is restricted to Admin/Manager users; Owner access is read-only.", "Read-Only Access", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
         if (product == null) return;
-        var res = MessageBox.Show($"Are you sure you want to delete product '{product.ProductName}' from catalog?", "Confirm Delete", MessageBoxButton.YesNo, MessageBoxImage.Question);
-        if (res != MessageBoxResult.Yes) return;
+        if (Environment.GetEnvironmentVariable("FUELPRO_ENV") != "TEST")
+        {
+            var res = MessageBox.Show($"Are you sure you want to delete product '{product.ProductName}' from catalog?", "Confirm Delete", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (res != MessageBoxResult.Yes) return;
+        }
 
         try
         {
+            OilDefAdminSalePersistence.EnsureAuthorized(_authService, "Delete Oil & DEF product");
             using var scope = _serviceProvider.CreateScope();
             using var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
-            var tracked = await context.ProductMasters.FindAsync(product.Id);
-            if (tracked != null)
-            {
-                tracked.IsActive = false; // soft delete
-                await context.SaveChangesAsync();
-            }
+            var mgmt = _serviceProvider.GetService<IOilDefManagementService>() ?? new OilDefManagementService(_authService);
+            await mgmt.DeleteOrDeactivateProductAsync(context, product.Id, forceSoftDelete: true);
             await LoadProductsAsync();
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            _logger.Warning(ex, "Unauthorized attempt to delete Oil & DEF product");
+            ShowUiMessage(ex.Message, "Read-Only Access", MessageBoxButton.OK, MessageBoxImage.Warning);
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to delete product master");
             MessageBox.Show($"Error deleting product: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
+    }
+
+    private static bool TrySumOilDefSalesFromJson(string? json, out double total)
+    {
+        total = 0;
+        if (string.IsNullOrWhiteSpace(json)) return false;
+
+        try
+        {
+            var obj = Newtonsoft.Json.Linq.JObject.Parse(json);
+            var salesToken = obj["oilDefSales"] ?? obj["OilDefSales"];
+            if (salesToken is not Newtonsoft.Json.Linq.JArray arr || arr.Count == 0)
+                return false;
+
+            foreach (var item in arr)
+            {
+                double qty = (double?)(item["quantity"] ?? item["Quantity"]) ?? 0.0;
+                double price = (double?)(item["price"] ?? item["Price"]) ?? 0.0;
+                if (qty > 0)
+                {
+                    total += qty * price;
+                }
+            }
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static List<DsmOilDefSaleRow> ParseOilDefRowsFromJson(string? json)
+    {
+        var rows = new List<DsmOilDefSaleRow>();
+        if (string.IsNullOrWhiteSpace(json)) return rows;
+
+        try
+        {
+            var obj = Newtonsoft.Json.Linq.JObject.Parse(json);
+            var salesToken = obj["oilDefSales"] ?? obj["OilDefSales"];
+            if (salesToken is not Newtonsoft.Json.Linq.JArray arr) return rows;
+
+            foreach (var sale in arr)
+            {
+                double qty = (double?)(sale["quantity"] ?? sale["Quantity"]) ?? 0.0;
+                if (qty <= 0) continue;
+
+                rows.Add(new DsmOilDefSaleRow
+                {
+                    ProductId = (int?)(sale["productId"] ?? sale["ProductId"]) ?? 0,
+                    ProductName = (string?)(sale["productName"] ?? sale["ProductName"]) ?? "",
+                    Category = (string?)(sale["category"] ?? sale["Category"]) ?? "Oil",
+                    Quantity = qty,
+                    Price = (double?)(sale["price"] ?? sale["Price"]) ?? 0.0,
+                    Unit = (string?)(sale["unit"] ?? sale["Unit"]) ?? ""
+                });
+            }
+        }
+        catch
+        {
+        }
+
+        return rows;
     }
 
     private List<DsmPersonalDebtor> ParsePersonalDebtorsFromMetadata(string? metadataJson)
@@ -4092,6 +4257,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         StatusMessage = "⏳ Saving submission to local SQLite...";
         
         Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? transaction = null;
+        IAsyncDisposable? approvalSaveScope = null;
         try
         {
             // 1. Generate lock token for background update
@@ -4869,6 +5035,45 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            // Pre-validate Oil & DEF product resolution BEFORE acquiring cloud lease or opening transaction
+            var resolvedOilDefSales = new List<(DsmOilDefSaleRow Row, ProductMaster Product, int ItemIndex)>();
+            if (OilDefSales.Count > 0)
+            {
+                var localProducts = await context.ProductMasters.ToListAsync();
+                var productSyncMappings = await OilDefProductResolver.LoadProductSyncMappingsAsync(context);
+
+                for (int i = 0; i < OilDefSales.Count; i++)
+                {
+                    var sale = OilDefSales[i];
+                    if (sale.Quantity <= 0) continue;
+
+                    var resolution = OilDefProductResolver.Resolve(
+                        localProducts,
+                        sale.ProductId,
+                        sale.ProductName,
+                        sale.ProductSyncGuid,
+                        productSyncMappings);
+
+                    if (!resolution.Success || resolution.Product == null)
+                    {
+                        ShowUiMessage(
+                            resolution.ErrorMessage ?? $"Unable to resolve Oil & DEF product '{sale.ProductName}'.",
+                            "Oil & DEF Product Resolution Error",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Error);
+                        return;
+                    }
+
+                    sale.ProductId = resolution.Product.Id;
+                    sale.ProductName = resolution.Product.ProductName;
+                    sale.Category = resolution.Product.Category;
+                    if (string.IsNullOrWhiteSpace(sale.Unit))
+                        sale.Unit = resolution.Product.Unit;
+
+                    resolvedOilDefSales.Add((sale, resolution.Product, i));
+                }
+            }
+
             var submissionId = SelectedSubmission.Id;
             var syncConfig = _serviceProvider.GetService<FuelPro.Sync.SyncConfigService>();
             var syncSettings = syncConfig != null ? await syncConfig.GetSettingsAsync() : null;
@@ -4921,6 +5126,11 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                 }
             }
 
+            var syncCoordinator = _serviceProvider.GetService<ISyncSaveCoordinator>();
+            if (syncCoordinator != null)
+            {
+                approvalSaveScope = await syncCoordinator.BeginSaveScopeAsync();
+            }
             transaction = await context.Database.BeginTransactionAsync();
                 var localSaveResult = await _dsmEntryService.SaveCompleteEntryWithContextAsync(
                     context,
@@ -4951,34 +5161,37 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
 
                 var savedEntry = localSaveResult.Data!;
 
-                // Process Oil & DEF Sales from edited Owner collection
-                if (OilDefSales.Count > 0)
+                var persistedOilDefLogs = new List<(OilDefDailyLog Log, string DeterministicGuid)>();
+
+                // Process Oil & DEF Sales from validated/edited collection safely & idempotently
+                if (resolvedOilDefSales.Count > 0)
                 {
                     try
                     {
-                        foreach (var sale in OilDefSales)
+                        foreach (var (sale, productMaster, itemIndex) in resolvedOilDefSales)
                         {
-                            if (sale.Quantity <= 0) continue;
-                            int productId = sale.ProductId;
-                            if (productId <= 0)
-                            {
-                                var matchedProd = await context.ProductMasters.FirstOrDefaultAsync(p => p.ProductName == sale.ProductName);
-                                if (matchedProd != null) productId = matchedProd.Id;
-                            }
-                            if (productId <= 0) continue;
-
-                            var productMaster = await context.ProductMasters.FindAsync(productId);
-                            if (productMaster == null) continue;
-
                             double price = sale.Price;
                             double quantity = sale.Quantity;
+                            var expectedOilGuid = DeterministicGuid.CreateOilDefSaleGuid(submissionId, productMaster.Id, itemIndex);
 
-                            await DsmOilDefSalePersistence.AddOrAccumulateAsync(
-                                context, savedEntry.ShiftId, SelectedSubmission.ShiftDate, productMaster, quantity, price);
-                            await RecalculateRunningBalancesAsync(context, productId, SelectedSubmission.ShiftDate.Date);
+                            var (persistedLog, wasAlreadyMapped) = await DsmOilDefSalePersistence.AddOrAccumulateForSubmissionAsync(
+                                context,
+                                expectedOilGuid,
+                                savedEntry.ShiftId,
+                                SelectedSubmission.ShiftDate,
+                                productMaster,
+                                quantity,
+                                price);
+
+                            persistedOilDefLogs.Add((persistedLog, expectedOilGuid));
+
+                            if (!wasAlreadyMapped)
+                            {
+                                await RecalculateRunningBalancesAsync(context, productMaster.Id, SelectedSubmission.ShiftDate.Date);
+                            }
                         }
 
-                        // Sync edited OilDefSales back to MetadataJson
+                        // Sync resolved & edited OilDefSales back to MetadataJson
                         try
                         {
                             var metaObj = string.IsNullOrEmpty(SelectedSubmission.MetadataJson)
@@ -5126,7 +5339,18 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                         d.EntryTime
                     }),
                     khandhareEntries = KhandhareEntries.Select(k => new { k.Name, k.VehicleNumber, k.SlipNumber, k.Amount }),
-                    debtorRepayments = DebtorRepayments.Select(r => new { r.DebtorName, r.Amount, r.PaymentMode, r.Notes })
+                    debtorRepayments = DebtorRepayments.Select(r => new { r.DebtorName, r.Amount, r.PaymentMode, r.Notes }),
+                    oilDefSales = OilDefSales.Select(o => new
+                    {
+                        productId = o.ProductId,
+                        productName = o.ProductName,
+                        category = o.Category,
+                        quantity = o.Quantity,
+                        price = o.Price,
+                        unit = o.Unit,
+                        total = o.Total,
+                        productSyncGuid = o.ProductSyncGuid
+                    })
                 };
 
                 var rateAdjustments = NozzleReadings
@@ -5151,6 +5375,16 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                         Rate = r.Rate,
                         r.SaleLitres,
                         r.Amount
+                    }),
+                    oilDefSales = resolvedOilDefSales.Select(x => new
+                    {
+                        productId = x.Product.Id,
+                        productName = x.Product.ProductName,
+                        category = x.Product.Category,
+                        quantity = x.Row.Quantity,
+                        price = x.Row.Price,
+                        unit = string.IsNullOrWhiteSpace(x.Row.Unit) ? x.Product.Unit : x.Row.Unit,
+                        total = x.Row.Quantity * x.Row.Price
                     }),
                     RateAdjustments = rateAdjustments
                 };
@@ -5246,7 +5480,8 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                     expenseModels,
                     cashModels,
                     OilDefSales.ToList(),
-                    QrPayments.ToList());
+                    QrPayments.ToList(),
+                    persistedOilDefLogs);
 
                 await context.SaveChangesAsync();
 
@@ -5351,6 +5586,13 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                     });
                 }
 
+                // Release save coordination scope strictly after transaction commit and before post-commit sync
+                if (approvalSaveScope != null)
+                {
+                    await approvalSaveScope.DisposeAsync();
+                    approvalSaveScope = null;
+                }
+
                 // 7. Push local change to Supabase immediately (for DsmApprovalAudits, etc.)
                 var syncEngine = _serviceProvider.GetService<SyncEngine>();
                 if (syncEngine != null)
@@ -5394,6 +5636,10 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             }
             finally
             {
+                if (approvalSaveScope != null)
+                {
+                    await approvalSaveScope.DisposeAsync();
+                }
                 transaction?.Dispose();
                 StatusMessage = "";
             }
@@ -5834,6 +6080,9 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
 
         using var context = _serviceProvider.GetRequiredService<FuelProDbContext>();
         var entryIds = resultList.Select(s => s.DsmEntryId).Where(id => id > 0).ToList();
+        var subIds = resultList.Select(s => s.SubmissionId).Where(id => id != Guid.Empty).ToList();
+        var entryShiftMap = new Dictionary<int, int>();
+
         if (entryIds.Any())
         {
             var entries = context.DsmEntries
@@ -5846,26 +6095,68 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             totalExpenses = entries.Sum(e => e.Expenses.Sum(x => x.Amount));
             totalDebtors = entries.Sum(e => e.DebitEntries.Sum(x => x.Amount));
             totalTesting = entries.Sum(e => e.TestingEntries.Sum(x => x.Amount));
+            foreach (var e in entries)
+            {
+                entryShiftMap[e.DsmEntryId] = e.ShiftId;
+            }
         }
+
+        var shiftIds = entryShiftMap.Values.Distinct().ToList();
+        var shiftOilTotals = shiftIds.Any()
+            ? context.OilDefDailyLogs
+                .AsNoTracking()
+                .Include(o => o.Product)
+                .Where(o => o.ShiftId != null && shiftIds.Contains(o.ShiftId.Value) && o.SoldQuantity > 0)
+                .ToList()
+                .GroupBy(o => o.ShiftId!.Value)
+                .ToDictionary(g => g.Key, g => g.Sum(x => x.SoldQuantity * (x.OverrideSaleRate ?? x.Product?.DefaultSaleRate ?? 0)))
+            : new Dictionary<int, double>();
+
+        var auditBySubId = subIds.Any()
+            ? context.DsmApprovalAudits
+                .AsNoTracking()
+                .Where(a => subIds.Contains(a.SubmissionId))
+                .ToList()
+                .GroupBy(a => a.SubmissionId)
+                .ToDictionary(g => g.Key, g => g.OrderByDescending(a => a.ApprovedAt).First())
+            : new Dictionary<Guid, DsmApprovalAudit>();
+
+        var shiftCountsInFilter = entryShiftMap.Values
+            .GroupBy(id => id)
+            .ToDictionary(g => g.Key, g => g.Count());
+        var countedShiftIds = new HashSet<int>();
 
         foreach (var s in resultList)
         {
-            if (!string.IsNullOrEmpty(s.MetadataJson))
+            if (s.DsmEntryId > 0 && entryShiftMap.TryGetValue(s.DsmEntryId, out var shiftId))
             {
-                try
+                bool multiSubmissionsInShift = shiftCountsInFilter.TryGetValue(shiftId, out var count) && count > 1;
+                if (multiSubmissionsInShift &&
+                    auditBySubId.TryGetValue(s.SubmissionId, out var subAudit) &&
+                    TrySumOilDefSalesFromJson(subAudit.ApprovedDataJson, out var auditTotal))
                 {
-                    var metadata = JsonConvert.DeserializeObject<dynamic>(s.MetadataJson);
-                    if (metadata != null && metadata.oilDefSales != null)
-                    {
-                        foreach (var sale in metadata.oilDefSales)
-                        {
-                            double qty = (double)(sale.quantity ?? 0.0);
-                            double price = (double)(sale.price ?? 0.0);
-                            totalOilDef += qty * price;
-                        }
-                    }
+                    totalOilDef += auditTotal;
+                    continue;
                 }
-                catch {}
+
+                if (shiftOilTotals.TryGetValue(shiftId, out var shiftTotal))
+                {
+                    if (countedShiftIds.Add(shiftId))
+                    {
+                        totalOilDef += shiftTotal;
+                    }
+                    continue;
+                }
+            }
+
+            if (auditBySubId.TryGetValue(s.SubmissionId, out var fallbackAudit) &&
+                TrySumOilDefSalesFromJson(fallbackAudit.ApprovedDataJson, out var fallbackAuditTotal))
+            {
+                totalOilDef += fallbackAuditTotal;
+            }
+            else if (TrySumOilDefSalesFromJson(s.MetadataJson, out var metaTotal))
+            {
+                totalOilDef += metaTotal;
             }
         }
 
@@ -5888,7 +6179,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         if (value != null)
         {
             SelectedSubmission = null;
-            _ = LoadApprovedSubmissionDetailsAsync(value);
+            _activeDetailsLoadTask = LoadApprovedSubmissionDetailsAsync(value);
         }
         else
         {
@@ -5903,7 +6194,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         }
     }
 
-    private async Task LoadApprovedSubmissionDetailsAsync(DsmApprovedSubmissionDto approvedSub)
+    public async Task LoadApprovedSubmissionDetailsAsync(DsmApprovedSubmissionDto approvedSub)
     {
         _isLoadingSubmission = true;
         IsLoadingDetails = true;
@@ -6496,26 +6787,65 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                 }
             }
 
-            if (!string.IsNullOrEmpty(approvedSub.MetadataJson))
+            // Authoritative Oil & DEF loading for Approved History:
+            // 1. Prefer DsmApprovalAudit.ApprovedDataJson on multi-submission shifts for per-submission accuracy
+            // 2. Otherwise load persisted OilDefDailyLogs from SQLite (works offline and reflects post-approval state)
+            // 3. Fall back to DsmApprovalAudit.ApprovedDataJson, then MetadataJson only if no persisted rows exist
+            var approvalAudit = await context.DsmApprovalAudits
+                .AsNoTracking()
+                .OrderByDescending(a => a.ApprovedAt)
+                .FirstOrDefaultAsync(a => a.SubmissionId == approvedSub.SubmissionId);
+
+            int shiftSubmissionCount = entry != null
+                ? await context.DsmEntries.AsNoTracking().CountAsync(e => e.ShiftId == entry.ShiftId && e.ReconciledToPumpId == null)
+                : 0;
+
+            var persistedShiftOilLogs = entry != null
+                ? await context.OilDefDailyLogs
+                    .AsNoTracking()
+                    .Include(o => o.Product)
+                    .Where(o => o.ShiftId == entry.ShiftId && o.SoldQuantity > 0)
+                    .OrderBy(o => o.Id)
+                    .ToListAsync()
+                : new List<OilDefDailyLog>();
+
+            var auditOilRows = approvalAudit != null ? ParseOilDefRowsFromJson(approvalAudit.ApprovedDataJson) : new List<DsmOilDefSaleRow>();
+
+            if (shiftSubmissionCount > 1 && auditOilRows.Count > 0)
             {
-                try
+                foreach (var row in auditOilRows)
                 {
-                    var metadata = JsonConvert.DeserializeObject<dynamic>(approvedSub.MetadataJson);
-                    if (metadata != null && metadata.oilDefSales != null)
-                    {
-                        foreach (var sale in metadata.oilDefSales)
-                        {
-                            OilDefSales.Add(new DsmOilDefSaleRow
-                            {
-                                ProductName = sale.productName ?? "",
-                                Quantity = (double)(sale.quantity ?? 0.0),
-                                Price = (double)(sale.price ?? 0.0),
-                                Unit = sale.unit ?? ""
-                            });
-                        }
-                    }
+                    OilDefSales.Add(row);
                 }
-                catch {}
+            }
+            else if (persistedShiftOilLogs.Count > 0)
+            {
+                foreach (var log in persistedShiftOilLogs)
+                {
+                    OilDefSales.Add(new DsmOilDefSaleRow
+                    {
+                        ProductId = log.ProductId,
+                        ProductName = log.Product?.ProductName ?? log.ProductType,
+                        Category = log.Product?.Category ?? log.ProductType,
+                        Quantity = log.SoldQuantity,
+                        Price = log.EffectiveRate,
+                        Unit = log.Product?.Unit ?? ""
+                    });
+                }
+            }
+            else if (auditOilRows.Count > 0)
+            {
+                foreach (var row in auditOilRows)
+                {
+                    OilDefSales.Add(row);
+                }
+            }
+            else
+            {
+                foreach (var row in ParseOilDefRowsFromJson(approvedSub.MetadataJson))
+                {
+                    OilDefSales.Add(row);
+                }
             }
 
             await PopulateCollectionTypesAndDynamicCollectionsAsync();
@@ -6574,7 +6904,8 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         List<Expense>? expenseModels,
         List<CashDenomination>? cashModels,
         List<DsmOilDefSaleRow>? oilDefSales,
-        List<DsmQrPaymentEntry>? qrPayments)
+        List<DsmQrPaymentEntry>? qrPayments,
+        List<(OilDefDailyLog Log, string DeterministicGuid)>? persistedOilDefLogs = null)
     {
         try
         {
@@ -6687,7 +7018,15 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             }
 
             // 10. OilDefDailyLogs
-            if (oilDefSales != null && oilDefSales.Count > 0)
+            if (persistedOilDefLogs != null && persistedOilDefLogs.Count > 0)
+            {
+                foreach (var (log, oilGuid) in persistedOilDefLogs)
+                {
+                    await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
+                        context, "OilDefDailyLogs", log.Id, oilGuid);
+                }
+            }
+            else if (oilDefSales != null && oilDefSales.Count > 0)
             {
                 var oilSales = await context.OilDefDailyLogs
                     .Where(o => o.ShiftId == savedEntry.ShiftId)

@@ -1,7 +1,9 @@
 using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using FuelPro.Core.Models;
+using FuelPro.Core.Services;
 using FuelPro.Data;
+using FuelPro.Data.Services;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using System;
@@ -15,6 +17,12 @@ namespace FuelPro.UI.ViewModels;
 public partial class OilDefInventoryViewModel : ObservableObject
 {
     private readonly FuelProDbContext _dbContext;
+    private readonly AuthService? _authService;
+    private readonly IOilDefManagementService _managementService;
+    private readonly System.Threading.SemaphoreSlim _dbLock = new(1, 1);
+
+    public bool CanManageOilDef => _authService?.CanManageOilDef ?? false;
+    public bool IsReadOnlyMode => !CanManageOilDef;
 
     [ObservableProperty] private int _selectedYear = DateTime.Today.Year;
     [ObservableProperty] private string _selectedMonthName = DateTime.Today.ToString("MMMM");
@@ -49,8 +57,24 @@ public partial class OilDefInventoryViewModel : ObservableObject
     };
 
     public OilDefInventoryViewModel()
+        : this(
+            App.Services.GetRequiredService<FuelProDbContext>(),
+            App.Services.GetService<AuthService>(),
+            App.Services.GetService<IOilDefManagementService>(),
+            autoLoad: true)
     {
-        _dbContext = App.Services.GetRequiredService<FuelProDbContext>();
+    }
+
+    [ActivatorUtilitiesConstructor]
+    public OilDefInventoryViewModel(
+        FuelProDbContext dbContext,
+        AuthService? authService = null,
+        IOilDefManagementService? managementService = null,
+        bool autoLoad = true)
+    {
+        _dbContext = dbContext;
+        _authService = authService;
+        _managementService = managementService ?? new OilDefManagementService(_authService);
 
         // Populate Years (Current Year - 2 to Current Year + 2)
         var currYear = DateTime.Today.Year;
@@ -65,7 +89,10 @@ public partial class OilDefInventoryViewModel : ObservableObject
             Months.Add(m);
         }
 
-        _ = LoadDataAsync();
+        if (autoLoad)
+        {
+            _ = LoadDataAsync();
+        }
     }
 
     private int GetMonthNumber(string name)
@@ -80,6 +107,7 @@ public partial class OilDefInventoryViewModel : ObservableObject
     [RelayCommand]
     public async Task LoadDataAsync()
     {
+        await _dbLock.WaitAsync();
         IsLoading = true;
         try
         {
@@ -116,12 +144,27 @@ public partial class OilDefInventoryViewModel : ObservableObject
         {
             Serilog.Log.Error(ex, "Failed to load inventory data");
         }
-        finally { IsLoading = false; }
+        finally
+        {
+            IsLoading = false;
+            _dbLock.Release();
+        }
     }
 
-    [RelayCommand]
+    private static void ShowUiMessage(string message, string caption, MessageBoxButton button = MessageBoxButton.OK, MessageBoxImage image = MessageBoxImage.Information)
+    {
+        if (Environment.GetEnvironmentVariable("FUELPRO_ENV") != "TEST" && Application.Current != null)
+        {
+            MessageBox.Show(message, caption, button, image);
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task SaveStockTakeAsync()
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Save Oil & DEF monthly stock take");
+        await _dbLock.WaitAsync();
         IsLoading = true;
         try
         {
@@ -176,29 +219,36 @@ public partial class OilDefInventoryViewModel : ObservableObject
             }
 
             await _dbContext.SaveChangesAsync();
-            MessageBox.Show("Monthly stock take saved successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
+            ShowUiMessage("Monthly stock take saved successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
             await LoadDataAsync();
         }
         catch (Exception ex)
         {
             Serilog.Log.Error(ex, "Failed to save monthly stock take");
-            MessageBox.Show($"Error saving stock take: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowUiMessage($"Error saving stock take: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
-        finally { IsLoading = false; }
+        finally
+        {
+            IsLoading = false;
+            _dbLock.Release();
+        }
+        await LoadDataAsync();
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task AddPurchaseAsync()
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Add Oil & DEF purchase invoice");
         if (string.IsNullOrWhiteSpace(NewPurchaseSupplierName) || string.IsNullOrWhiteSpace(NewPurchaseInvoiceNumber))
         {
-            MessageBox.Show("Supplier Name and Invoice Number are required.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowUiMessage("Supplier Name and Invoice Number are required.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         if (NewPurchaseQuantity <= 0 || NewPurchaseUnitPrice <= 0)
         {
-            MessageBox.Show("Quantity and Unit Price must be greater than zero.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowUiMessage("Quantity and Unit Price must be greater than zero.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -219,7 +269,7 @@ public partial class OilDefInventoryViewModel : ObservableObject
             _dbContext.OilDefPurchases.Add(newPurchase);
             await _dbContext.SaveChangesAsync();
 
-            MessageBox.Show("Purchase invoice logged successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
+            ShowUiMessage("Purchase invoice logged successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
 
             // Reset fields
             NewPurchaseSupplierName = string.Empty;
@@ -232,31 +282,36 @@ public partial class OilDefInventoryViewModel : ObservableObject
         catch (Exception ex)
         {
             Serilog.Log.Error(ex, "Failed to add purchase invoice");
-            MessageBox.Show($"Error saving purchase: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowUiMessage($"Error saving purchase: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally { IsLoading = false; }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task DeletePurchaseAsync(OilDefPurchase purchase)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Delete Oil & DEF purchase invoice");
         if (purchase == null) return;
 
-        var confirm = MessageBox.Show($"Are you sure you want to delete invoice '{purchase.InvoiceNumber}' from supplier '{purchase.SupplierName}'?", "Confirm Delete", MessageBoxButton.YesNo, MessageBoxImage.Question);
-        if (confirm != MessageBoxResult.Yes) return;
+        if (Environment.GetEnvironmentVariable("FUELPRO_ENV") != "TEST")
+        {
+            var confirm = MessageBox.Show($"Are you sure you want to delete invoice '{purchase.InvoiceNumber}' from supplier '{purchase.SupplierName}'?", "Confirm Delete", MessageBoxButton.YesNo, MessageBoxImage.Question);
+            if (confirm != MessageBoxResult.Yes) return;
+        }
 
         IsLoading = true;
         try
         {
             _dbContext.OilDefPurchases.Remove(purchase);
             await _dbContext.SaveChangesAsync();
-            MessageBox.Show("Invoice deleted successfully.", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
+            ShowUiMessage("Invoice deleted successfully.", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
             await LoadDataAsync();
         }
         catch (Exception ex)
         {
             Serilog.Log.Error(ex, "Failed to delete purchase invoice");
-            MessageBox.Show($"Error deleting invoice: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowUiMessage($"Error deleting invoice: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally { IsLoading = false; }
     }

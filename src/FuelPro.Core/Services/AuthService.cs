@@ -30,6 +30,32 @@ public class AuthService
     /// </summary>
     public bool IsDeveloper => CurrentUser?.IsDeveloper ?? false;
 
+    /// <summary>
+    /// True if the currently logged-in user is authorized to manage (add, edit, delete) Oil & DEF records and catalog entries.
+    /// Owners are strictly read-only; unauthenticated callers are denied.
+    /// </summary>
+    public bool CanManageOilDef => CurrentUser != null && !CurrentUser.IsOwner && (CurrentUser.IsManager || CurrentUser.IsDeveloper);
+
+    /// <summary>
+    /// Ensures the current user is authenticated and authorized to modify Oil & DEF records or product catalog entries.
+    /// Throws <see cref="UnauthorizedAccessException"/> if denied.
+    /// </summary>
+    public void EnsureCanManageOilDef(string? actionDescription = null)
+    {
+        if (!CanManageOilDef)
+        {
+            var reason = CurrentUser == null
+                ? "Authentication is required to manage Oil & DEF records."
+                : "Oil & DEF management is restricted to Admin/Manager users; Owner access is read-only.";
+            var message = string.IsNullOrWhiteSpace(actionDescription)
+                ? reason
+                : $"{actionDescription}: {reason}";
+            _logger.Warning("Unauthorized Oil & DEF operation blocked for user {Username} (Role={Role}): {Action}",
+                CurrentUser?.Username ?? "<none>", CurrentUser?.Role ?? "<none>", actionDescription ?? "OilDefMutation");
+            throw new UnauthorizedAccessException(message);
+        }
+    }
+
     public AuthService(IUserRepository userRepo) => _userRepo = userRepo;
 
     public async Task<Result<User>> LoginAsync(string username, string pin)

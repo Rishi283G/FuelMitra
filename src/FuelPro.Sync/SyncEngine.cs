@@ -18,7 +18,7 @@ using Serilog;
 
 namespace FuelPro.Sync;
 
-public class SyncEngine : IDisposable
+public class SyncEngine : IDisposable, ISyncSaveCoordinator
 {
     private readonly IServiceProvider _serviceProvider;
     private readonly SyncConfigService _configService;
@@ -29,6 +29,11 @@ public class SyncEngine : IDisposable
     private Timer? _syncTimer;
     private readonly SemaphoreSlim _syncLock = new(1, 1);
     private bool _isSyncing;
+    private int _activeSaveCount;
+    private readonly object _saveDrainLock = new();
+    private TaskCompletionSource<bool> _savesDrainedTcs = CreateCompletedDrainTcs();
+    private readonly AsyncLocal<SaveFlowState?> _saveFlowState = new();
+    private static readonly TimeSpan SaveCoordinationTimeout = TimeSpan.FromSeconds(15);
     private string? _lastPushErrorMessage;
     public string? LastPushErrorMessage => _lastPushErrorMessage;
     private bool _isDisposed;
@@ -36,6 +41,70 @@ public class SyncEngine : IDisposable
     private readonly TimeSpan _syncInterval = TimeSpan.FromSeconds(3);
     private DateTime _lastPullTime = DateTime.MinValue;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<string>> _knownMissingColumnsByTable = new(StringComparer.OrdinalIgnoreCase);
+
+    public bool IsSaveInProgress => Volatile.Read(ref _activeSaveCount) > 0;
+
+    private static TaskCompletionSource<bool> CreateCompletedDrainTcs()
+    {
+        var tcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        tcs.TrySetResult(true);
+        return tcs;
+    }
+
+    private sealed class SaveFlowState
+    {
+        public int Depth;
+    }
+
+    private sealed class NestedSaveScopeHandle : IAsyncDisposable
+    {
+        private readonly SaveFlowState _state;
+        private int _disposed;
+
+        public NestedSaveScopeHandle(SaveFlowState state) => _state = state;
+
+        public ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return ValueTask.CompletedTask;
+
+            if (_state.Depth > 0)
+                _state.Depth--;
+
+            return ValueTask.CompletedTask;
+        }
+    }
+
+    private sealed class OuterSaveScopeHandle : IAsyncDisposable
+    {
+        private readonly SyncEngine _owner;
+        private readonly SaveFlowState _state;
+        private int _disposed;
+
+        public OuterSaveScopeHandle(SyncEngine owner, SaveFlowState state)
+        {
+            _owner = owner;
+            _state = state;
+        }
+
+        public ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return ValueTask.CompletedTask;
+
+            try
+            {
+                _state.Depth = 0;
+                _owner._saveFlowState.Value = null;
+            }
+            finally
+            {
+                _owner.DecrementActiveSaveCount();
+            }
+
+            return ValueTask.CompletedTask;
+        }
+    }
 
     private static readonly JsonSerializerSettings PullJsonSettings = new()
     {
@@ -304,6 +373,97 @@ public class SyncEngine : IDisposable
         _syncLock.Dispose();
     }
 
+    /// <summary>
+    /// Synchronously checks/updates AsyncLocal save depth in caller ExecutionContext
+    /// so nested save calls never deadlock, while awaiting active sync completion only at the outermost scope.
+    /// </summary>
+    public Task<IAsyncDisposable> BeginSaveScopeAsync(CancellationToken cancellationToken = default)
+    {
+        var currentFlow = _saveFlowState.Value;
+        if (currentFlow != null && currentFlow.Depth > 0)
+        {
+            currentFlow.Depth++;
+            return Task.FromResult<IAsyncDisposable>(new NestedSaveScopeHandle(currentFlow));
+        }
+
+        var state = new SaveFlowState();
+        _saveFlowState.Value = state;
+        return EnterOuterSaveScopeAsync(state, cancellationToken);
+    }
+
+    private async Task<IAsyncDisposable> EnterOuterSaveScopeAsync(SaveFlowState state, CancellationToken cancellationToken)
+    {
+        IncrementActiveSaveCount();
+        try
+        {
+            bool acquired = await _syncLock.WaitAsync(SaveCoordinationTimeout, cancellationToken);
+            if (!acquired)
+            {
+                throw new TimeoutException($"Timed out after {SaveCoordinationTimeout.TotalSeconds:0}s waiting for active synchronization to complete before saving.");
+            }
+
+            try
+            {
+                // Releasing immediately proves in-flight sync finished cleanly while _activeSaveCount > 0 blocks new sync cycles.
+                _syncLock.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+                // Engine disposed cleanly while exiting wait
+            }
+
+            state.Depth = 1;
+            return new OuterSaveScopeHandle(this, state);
+        }
+        catch
+        {
+            state.Depth = 0;
+            _saveFlowState.Value = null;
+            DecrementActiveSaveCount();
+            throw;
+        }
+    }
+
+    private void IncrementActiveSaveCount()
+    {
+        lock (_saveDrainLock)
+        {
+            _activeSaveCount++;
+            if (_activeSaveCount == 1 && _savesDrainedTcs.Task.IsCompleted)
+            {
+                _savesDrainedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+        }
+    }
+
+    private void DecrementActiveSaveCount()
+    {
+        lock (_saveDrainLock)
+        {
+            if (_activeSaveCount > 0)
+                _activeSaveCount--;
+
+            if (_activeSaveCount == 0)
+            {
+                _savesDrainedTcs.TrySetResult(true);
+            }
+        }
+    }
+
+    private async Task<bool> WaitForActiveSavesToDrainAsync(TimeSpan timeout)
+    {
+        Task drainTask;
+        lock (_saveDrainLock)
+        {
+            if (_activeSaveCount == 0)
+                return true;
+            drainTask = _savesDrainedTcs.Task;
+        }
+
+        var completed = await Task.WhenAny(drainTask, Task.Delay(timeout));
+        return completed == drainTask;
+    }
+
     public async Task<int> GetPendingCountAsync()
     {
         try
@@ -321,6 +481,12 @@ public class SyncEngine : IDisposable
 
     public async Task ForceSyncAsync()
     {
+        if (_saveFlowState.Value?.Depth > 0)
+        {
+            _logger.Warning("ForceSyncAsync skipped inside an active save coordination scope to avoid re-entrant deadlock.");
+            return;
+        }
+
         var settings = await _configService.GetSettingsAsync();
         if (!settings.SyncEnabled || string.IsNullOrEmpty(settings.SupabaseUrl) || string.IsNullOrEmpty(settings.SupabaseApiKey))
         {
@@ -328,6 +494,11 @@ public class SyncEngine : IDisposable
         }
 
         _logger.Information("Force sync requested.");
+        if (IsSaveInProgress)
+        {
+            await WaitForActiveSavesToDrainAsync(TimeSpan.FromSeconds(15));
+        }
+
         try
         {
             await QueueAllUnsyncedHistoricalRecordsAsync();
@@ -546,16 +717,18 @@ public class SyncEngine : IDisposable
                     .ToDictionary(g => g.Key, g => g.First().RemoteGuid);
 
                 var alreadyLoggedIds = new HashSet<int>(await context.SyncChangeLogs
-                    .Where(l => l.TableName == tableName && l.StationId == stationId)
+                    .Where(l => l.TableName == tableName && (l.StationId == stationId || l.IsSynced))
                     .Select(l => l.RecordId)
                     .ToListAsync());
 
                 int queuedForTable = 0;
                 foreach (var localId in localIds)
                 {
-                    if (!alreadyLoggedIds.Contains(localId))
+                    // Never re-queue historical records that already have a remote SyncIdMapping
+                    // or prior sync log; they already possess cloud lineage and blind INSERTs risk stale overwrites.
+                    if (!alreadyLoggedIds.Contains(localId) && !idMappings.ContainsKey(localId))
                     {
-                        var recordGuid = idMappings.TryGetValue(localId, out var g) ? g : Guid.NewGuid().ToString();
+                        var recordGuid = Guid.NewGuid().ToString();
                         context.SyncChangeLogs.Add(new SyncChangeLog
                         {
                             TableName = tableName,
@@ -595,6 +768,17 @@ public class SyncEngine : IDisposable
     {
         if (_isStopped || _isDisposed) return;
 
+        if (IsSaveInProgress)
+        {
+            _logger.Debug("Background timer sync tick deferred because a DSM save scope is active.");
+            if (_syncTimer != null)
+            {
+                try { _syncTimer.Change(_syncInterval, Timeout.InfiniteTimeSpan); }
+                catch (ObjectDisposedException) { }
+            }
+            return;
+        }
+
         try
         {
             await RunSyncCycleAsync(forcePull: false);
@@ -620,16 +804,57 @@ public class SyncEngine : IDisposable
     {
         if (waitForLock)
         {
-            if (!await _syncLock.WaitAsync(TimeSpan.FromSeconds(20)))
+            if (_saveFlowState.Value?.Depth > 0)
             {
-                _logger.Warning("Timed out waiting for sync lock during queued sync request.");
+                _logger.Warning("RunSyncCycleAsync skipped inside an active save coordination scope.");
+                return;
+            }
+
+            if (IsSaveInProgress && !await WaitForActiveSavesToDrainAsync(TimeSpan.FromSeconds(20)))
+            {
+                _logger.Warning("Timed out waiting for active DSM saves to complete before sync.");
+                return;
+            }
+
+            const int maxGateRetries = 3;
+            bool acquired = false;
+            for (int attempt = 0; attempt < maxGateRetries; attempt++)
+            {
+                if (!await _syncLock.WaitAsync(TimeSpan.FromSeconds(20)))
+                {
+                    _logger.Warning("Timed out waiting for sync lock during queued sync request.");
+                    return;
+                }
+
+                if (!IsSaveInProgress)
+                {
+                    acquired = true;
+                    break;
+                }
+
+                _syncLock.Release();
+                if (!await WaitForActiveSavesToDrainAsync(TimeSpan.FromSeconds(20)))
+                {
+                    _logger.Warning("Timed out waiting for active DSM save drain during queued sync retry.");
+                    return;
+                }
+            }
+
+            if (!acquired)
+            {
+                _logger.Warning("Sync deferred: active DSM save continuously in progress.");
                 return;
             }
         }
         else
         {
-            if (_isSyncing) return;
+            if (_isSyncing || IsSaveInProgress) return;
             if (!await _syncLock.WaitAsync(0)) return;
+            if (IsSaveInProgress)
+            {
+                _syncLock.Release();
+                return;
+            }
         }
 
         _isSyncing = true;
@@ -992,29 +1217,141 @@ public class SyncEngine : IDisposable
         return changed;
     }
 
+    private static DateTime? TryGetEntityAuthorityUpdatedUtc(DbContext context, object entity)
+    {
+        var entry = context.Entry(entity);
+        var prop = entry.Metadata.FindProperty("UpdatedAt") ?? entry.Metadata.FindProperty("LastUpdated");
+        if (prop == null) return null;
+
+        var val = entry.Property(prop.Name).CurrentValue;
+        if (val is DateTime dt && dt != default)
+        {
+            return SyncTimestampHelper.ToUtcDateTime(dt, SyncTimestampHelper.Classify(entry.Metadata.ClrType, prop.Name));
+        }
+
+        return null;
+    }
+
+    private static DateTime? TryParseRemoteUpdatedAtUtc(Dictionary<string, object?> dict)
+    {
+        if (TryGetDictValue(dict, "updated_at", out var raw) && raw != null)
+        {
+            return ParseRemoteUtcOrNull(raw);
+        }
+        if (TryGetDictValue(dict, "UpdatedAt", out var rawPascal) && rawPascal != null)
+        {
+            return ParseRemoteUtcOrNull(rawPascal);
+        }
+        if (TryGetDictValue(dict, "LastUpdated", out var rawLast) && rawLast != null)
+        {
+            return ParseRemoteUtcOrNull(rawLast);
+        }
+        return null;
+    }
+
+    private static DateTime? ParseRemoteUtcOrNull(object raw)
+    {
+        try
+        {
+            if (raw is DateTime dt)
+                return dt.Kind == DateTimeKind.Utc ? dt : dt.ToUniversalTime();
+            if (raw is DateTimeOffset dto)
+                return dto.UtcDateTime;
+            var str = raw.ToString();
+            if (string.IsNullOrWhiteSpace(str)) return null;
+            if (DateTimeOffset.TryParse(str, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsed))
+                return parsed.UtcDateTime;
+        }
+        catch
+        {
+            // Malformed timestamp treated as unknown
+        }
+        return null;
+    }
+
+    private sealed record RemoteRowMetadata(string SyncGuid, DateTime? UpdatedAtUtc, string? MachineId);
+
+    private async Task<(bool QuerySucceeded, bool HadJsonPayload, Dictionary<string, RemoteRowMetadata> RowsByGuid)> FetchRemoteMetadataByGuidsAsync(
+        string tableName,
+        IReadOnlyCollection<string> guids)
+    {
+        var result = new Dictionary<string, RemoteRowMetadata>(StringComparer.OrdinalIgnoreCase);
+        if (guids.Count == 0)
+            return (true, true, result);
+
+        const int chunkSize = 50;
+        var distinctGuids = guids.Where(g => !string.IsNullOrWhiteSpace(g)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        bool anyJsonPayload = false;
+
+        for (int i = 0; i < distinctGuids.Count; i += chunkSize)
+        {
+            var chunk = distinctGuids.Skip(i).Take(chunkSize).Select(Uri.EscapeDataString);
+            var endpoint = $"{tableName}?SyncGuid=in.({string.Join(",", chunk)})&select=SyncGuid,updated_at,machine_id";
+            try
+            {
+                var response = await _httpClient.SendRequestAsync(HttpMethod.Get, endpoint);
+                if (!response.IsSuccessStatusCode)
+                {
+                    _logger.Warning("Remote metadata check failed for {Table} with HTTP {StatusCode}.", tableName, (int)response.StatusCode);
+                    return (false, anyJsonPayload, result);
+                }
+
+                var body = await response.Content.ReadAsStringAsync();
+                if (string.IsNullOrWhiteSpace(body))
+                {
+                    // Minimal test stubs may return empty 200 OK; report unavailable JSON payload cleanly
+                    continue;
+                }
+
+                anyJsonPayload = true;
+                var rows = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(body, PullJsonSettings);
+                if (rows == null) continue;
+
+                foreach (var row in rows)
+                {
+                    if (TryGetDictValue(row, "SyncGuid", out var sgObj) && sgObj != null)
+                    {
+                        var guid = sgObj.ToString()!;
+                        var updatedUtc = TryParseRemoteUpdatedAtUtc(row);
+                        string? machineId = TryGetDictValue(row, "machine_id", out var mObj) && mObj != null ? mObj.ToString() : null;
+                        result[guid] = new RemoteRowMetadata(guid, updatedUtc, machineId);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Warning(ex, "Remote metadata pre-check exception for {Table}.", tableName);
+                return (false, anyJsonPayload, result);
+            }
+        }
+
+        return (true, anyJsonPayload, result);
+    }
+
+    private sealed class PendingPullConflictState
+    {
+        public Dictionary<(string TableName, int RecordId), DateTime> PendingLogsByRecord { get; } = new();
+        public HashSet<int> DeferredDsmEntryIds { get; } = new();
+        public int ConflictCount { get; set; }
+    }
+
     private static async Task SyncPaymentCollectionItemsFromJsonAsync(FuelProDbContext context, PaymentCollection pc)
     {
         if (string.IsNullOrWhiteSpace(pc.DynamicItemsJson)) return;
-        var items = JsonConvert.DeserializeObject<List<PaymentCollectionItem>>(pc.DynamicItemsJson);
-        if (items == null || items.Count == 0) return;
+        var incomingItems = JsonConvert.DeserializeObject<List<PaymentCollectionItem>>(pc.DynamicItemsJson);
+        if (incomingItems == null) return;
 
-        var existing = await context.PaymentCollectionItems.Where(i => i.PaymentId == pc.PaymentId).ToListAsync();
-        context.PaymentCollectionItems.RemoveRange(existing);
-        foreach (var itm in items)
-        {
-            context.PaymentCollectionItems.Add(new PaymentCollectionItem
-            {
-                PaymentId = pc.PaymentId,
-                TransactionId = itm.TransactionId,
-                CollectionTypeCode = itm.CollectionTypeCode ?? "OTHERS",
-                Amount = itm.Amount,
-                Tid = itm.Tid,
-                Batch = itm.Batch,
-                Slot = itm.Slot ?? "General",
-                Otp = itm.Otp,
-                IsSyntheticSummary = itm.IsSyntheticSummary
-            });
-        }
+        var existing = await context.PaymentCollectionItems
+            .Where(i => i.PaymentId == pc.PaymentId)
+            .OrderBy(i => i.Id)
+            .ToListAsync();
+
+        PaymentCollection.ReconcileItems(
+            existing,
+            incomingItems,
+            pc.PaymentId,
+            added => context.PaymentCollectionItems.Add(added),
+            removed => context.PaymentCollectionItems.Remove(removed));
     }
 
     private async Task<bool> BackfillZeroHistoricalPaymentCollectionsAsync(
@@ -1415,12 +1752,17 @@ public class SyncEngine : IDisposable
                     .ToList();
 
                 var recordsToUpsert = new List<Dictionary<string, object?>>();
+                var deferredConflictRecordIds = new HashSet<int>();
 
                 var entityType = context.Model.GetEntityTypes().FirstOrDefault(t => t.GetTableName() == tableName);
                 if (entityType != null)
                 {
-                    // ── Collect parent records that need to be force-pushed ──
-                    // Key: parentTableName → Dict of (localId → record dict ready for upsert)
+                    // Collect existing remote mappings BEFORE preparing payloads so we can detect stale overwrites cleanly
+                    var candidatePushItems = new List<(SyncChangeLog Op, object Record, Dictionary<string, object?> Dict, string SyncGuid, bool WasPreviouslyMapped, DateTime LocalAuthorityUtc)>();
+                    var guidsToVerifyRemote = new List<string>();
+
+                    // ── Collect parent records that might be missing remotely ──
+                    // Key: parentTableName → Dict of (localId → (record dict ready for upsert, SyncGuid))
                     var missingParents = new Dictionary<string, Dictionary<int, Dictionary<string, object?>>>();
 
                     foreach (var op in latestOps)
@@ -1429,10 +1771,21 @@ public class SyncEngine : IDisposable
                         if (record != null)
                         {
                             var dict = GetDatabaseValues(context, record);
+                            bool wasPreviouslyMapped = localToGuid.TryGetValue(tableName, out var existingTableMap)
+                                && existingTableMap.ContainsKey(op.RecordId);
 
                             // ── Assign or retrieve SyncGuid ──
                             var syncGuid = await GetOrCreateSyncGuidAsync(context, localToGuid, tableName, op.RecordId, settings);
                             dict["SyncGuid"] = syncGuid;
+
+                            var entityUpdatedUtc = TryGetEntityAuthorityUpdatedUtc(context, record);
+                            var logCreatedUtc = SyncTimestampHelper.ToUtcDateTime(op.CreatedAt, SyncTimestampSemantics.LocalInstant);
+                            var localAuthorityUtc = entityUpdatedUtc ?? logCreatedUtc;
+
+                            if (wasPreviouslyMapped || string.Equals(op.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase))
+                            {
+                                guidsToVerifyRemote.Add(syncGuid);
+                            }
 
                             // ── Translate FK integer IDs → parent SyncGuids ──
                             if (FkConfigByTable.TryGetValue(tableName, out var fkMappings))
@@ -1456,8 +1809,6 @@ public class SyncEngine : IDisposable
                                             var parentIsPending = pendingLogs.Any(l => l.TableName == fk.ReferencedTable && l.RecordId == localFkId && !l.IsSynced);
                                             if (!parentIsPending)
                                             {
-                                                // Parent has no pending sync log — it was already synced before (or never queued).
-                                                // We need to force-push it to ensure it exists in Supabase.
                                                 if (!missingParents.ContainsKey(fk.ReferencedTable))
                                                     missingParents[fk.ReferencedTable] = new Dictionary<int, Dictionary<string, object?>>();
 
@@ -1470,11 +1821,12 @@ public class SyncEngine : IDisposable
                                                         if (parentRecord != null)
                                                         {
                                                             var parentDict = GetDatabaseValues(context, parentRecord);
+                                                            var parentAuthorityUtc = TryGetEntityAuthorityUpdatedUtc(context, parentRecord);
                                                             parentDict["SyncGuid"] = parentGuid;
                                                             parentDict["station_id"] = settings.StationId;
                                                             parentDict["local_id"] = localFkId;
                                                             parentDict["machine_id"] = settings.MachineId;
-                                                            parentDict["updated_at"] = SyncTimestampHelper.FormatUtcIso(DateTime.UtcNow);
+                                                            parentDict["updated_at"] = SyncTimestampHelper.FormatUtcIso(parentAuthorityUtc ?? DateTime.UtcNow);
 
                                                             // Also translate any grandparent FKs on the parent record
                                                             if (FkConfigByTable.TryGetValue(fk.ReferencedTable, out var parentFkMappings))
@@ -1492,7 +1844,6 @@ public class SyncEngine : IDisposable
                                                             }
 
                                                             missingParents[fk.ReferencedTable][localFkId] = parentDict;
-                                                            _logger.Information("Will force-push missing parent {Table} LocalId={Id} SyncGuid={Guid}", fk.ReferencedTable, localFkId, parentGuid);
                                                         }
                                                     }
                                                 }
@@ -1508,7 +1859,7 @@ public class SyncEngine : IDisposable
                                 ? op.RecordId
                                 : (record is Setting settingForId && settingForId.SettingId > 0 ? settingForId.SettingId : op.RecordId);
                             dict["machine_id"] = settings.MachineId;
-                            dict["updated_at"] = SyncTimestampHelper.FormatUtcIso(DateTime.UtcNow);
+                            dict["updated_at"] = SyncTimestampHelper.FormatUtcIso(entityUpdatedUtc ?? DateTime.UtcNow);
 
                             if (record is PaymentCollection pcPush)
                             {
@@ -1545,38 +1896,122 @@ public class SyncEngine : IDisposable
                                 dict["PumpMappingsJson"] = JsonConvert.SerializeObject(activePumpMappings);
                             }
 
-                            recordsToUpsert.Add(dict);
+                            candidatePushItems.Add((op, record, dict, syncGuid, wasPreviouslyMapped, localAuthorityUtc));
                         }
                     }
 
-                    // ── Force-push any missing parent records before the child batch ──
+                    // ── Verify stale overwrite safety against remote server timestamps ──
+                    if (guidsToVerifyRemote.Count > 0)
+                    {
+                        var (checkOk, hadJson, remoteMetaByGuid) = await FetchRemoteMetadataByGuidsAsync(tableName, guidsToVerifyRemote);
+                        if (!checkOk)
+                        {
+                            _logger.Warning("Push aborted for {Table}: unable to verify remote timestamps before pushing {Count} mapped update(s); retaining pending logs for retry.",
+                                tableName, guidsToVerifyRemote.Count);
+                            _lastPushErrorMessage = $"Push deferred for {tableName}: remote version check failed.";
+                            continue;
+                        }
+
+                        foreach (var item in candidatePushItems)
+                        {
+                            if (hadJson
+                                && remoteMetaByGuid.TryGetValue(item.SyncGuid, out var remoteMeta)
+                                && remoteMeta.UpdatedAtUtc.HasValue
+                                && remoteMeta.UpdatedAtUtc.Value > item.LocalAuthorityUtc.AddSeconds(2))
+                            {
+                                bool isSelfAuthoredOilLogUpdate =
+                                    string.Equals(tableName, "OilDefDailyLogs", StringComparison.Ordinal)
+                                    && !string.IsNullOrWhiteSpace(settings.MachineId)
+                                    && !string.IsNullOrWhiteSpace(remoteMeta.MachineId)
+                                    && string.Equals(remoteMeta.MachineId, settings.MachineId, StringComparison.OrdinalIgnoreCase);
+
+                                if (!isSelfAuthoredOilLogUpdate)
+                                {
+                                    deferredConflictRecordIds.Add(item.Op.RecordId);
+                                    _lastPushErrorMessage = $"Conflict pushing {tableName} LocalId={item.Op.RecordId}: remote version ({remoteMeta.UpdatedAtUtc:o}) is newer than local ({item.LocalAuthorityUtc:o}).";
+                                    _logger.Warning(
+                                        "Push conflict deferred (preserving server & retaining pending log): Table={Table}, LocalId={Id}, SyncGuid={Guid}, LocalAuthorityUtc={LocalUtc:o}, RemoteUpdatedAtUtc={RemoteUtc:o}, RemoteMachineId={RemoteMachine}, Reason={Reason}",
+                                        tableName, item.Op.RecordId, item.SyncGuid, item.LocalAuthorityUtc, remoteMeta.UpdatedAtUtc.Value, remoteMeta.MachineId ?? "", "Remote updated_at is newer than local edit");
+                                    continue;
+                                }
+
+                                _logger.Information(
+                                    "Allowing same-machine OilDefDailyLogs update despite local/server clock skew: LocalId={Id}, SyncGuid={Guid}, MachineId={Machine}, LocalAuthorityUtc={LocalUtc:o}, RemoteUpdatedAtUtc={RemoteUtc:o}",
+                                    item.Op.RecordId, item.SyncGuid, settings.MachineId, item.LocalAuthorityUtc, remoteMeta.UpdatedAtUtc.Value);
+                            }
+
+                            recordsToUpsert.Add(item.Dict);
+                        }
+                    }
+                    else
+                    {
+                        foreach (var item in candidatePushItems)
+                        {
+                            recordsToUpsert.Add(item.Dict);
+                        }
+                    }
+
+                    // ── Verify and push ONLY genuinely missing parent records (never overwrite existing remote parents) ──
                     bool hasParentError = false;
                     foreach (var (parentTable, parentRecords) in missingParents)
                     {
                         if (parentRecords.Count > 0)
                         {
-                            var parentList = parentRecords.Values.ToList();
-                            var parentJson = JsonConvert.SerializeObject(parentList);
-                            var parentResponse = await _httpClient.SendRequestAsync(HttpMethod.Post, parentTable, parentJson, isUpsert: true, onConflict: "SyncGuid");
-                            if (!parentResponse.IsSuccessStatusCode)
+                            var parentGuids = parentRecords.Values
+                                .Select(d => d.TryGetValue("SyncGuid", out var g) ? g?.ToString() : null)
+                                .Where(g => !string.IsNullOrEmpty(g))
+                                .Cast<string>()
+                                .ToList();
+
+                            var (parentCheckOk, parentHadJson, existingRemoteParents) = await FetchRemoteMetadataByGuidsAsync(parentTable, parentGuids);
+                            if (!parentCheckOk)
                             {
-                                var parentError = await parentResponse.Content.ReadAsStringAsync();
-                                _logger.Error("Failed to force-push missing parent records for table {Table}: {Error}", parentTable, parentError);
-                                if (parentError.Contains("PGRST205") || parentError.Contains("Could not find the table"))
+                                _logger.Warning("Push skipped for child table {ChildTable}: could not verify whether parent records exist in {ParentTable}.", tableName, parentTable);
+                                _lastPushErrorMessage = $"Failed to verify parent table {parentTable} in Supabase before pushing {tableName}.";
+                                hasParentError = true;
+                                break;
+                            }
+
+                            var parentList = new List<Dictionary<string, object?>>();
+                            foreach (var parentDict in parentRecords.Values)
+                            {
+                                var pg = parentDict["SyncGuid"]?.ToString() ?? "";
+                                if (parentHadJson && existingRemoteParents.TryGetValue(pg, out var existingParentMeta))
                                 {
-                                    _logger.Warning("Parent table {ParentTable} does not exist in Supabase schema cache (PGRST205). Skipping push for dependent table {ChildTable} until Supabase schema migration is applied.", parentTable, tableName);
-                                    hasParentError = true;
-                                    break;
+                                    pushedGuids.Add(pg);
+                                    _logger.Information(
+                                        "Skipping missingParents force-push for existing remote parent {Table} SyncGuid={Guid} (RemoteUpdatedAtUtc={RemoteUtc:o}, RemoteMachineId={RemoteMachine}).",
+                                        parentTable, pg, existingParentMeta.UpdatedAtUtc, existingParentMeta.MachineId ?? "");
+                                    continue;
                                 }
-                                throw new HttpRequestException($"Supabase UPSERT failed for parent table {parentTable}: {parentError}");
+
+                                parentList.Add(parentDict);
                             }
-                            // Mark these parent GUIDs as pushed
-                            foreach (var parentDict in parentList)
+
+                            if (parentList.Count > 0)
                             {
-                                if (parentDict.TryGetValue("SyncGuid", out var pg) && pg != null)
-                                    pushedGuids.Add(pg.ToString()!);
+                                var parentJson = JsonConvert.SerializeObject(parentList);
+                                var parentResponse = await _httpClient.SendRequestAsync(HttpMethod.Post, parentTable, parentJson, isUpsert: true, onConflict: "SyncGuid");
+                                if (!parentResponse.IsSuccessStatusCode)
+                                {
+                                    var parentError = await parentResponse.Content.ReadAsStringAsync();
+                                    _logger.Error("Failed to push missing parent records for table {Table}: {Error}", parentTable, parentError);
+                                    if (parentError.Contains("PGRST205") || parentError.Contains("Could not find the table"))
+                                    {
+                                        _logger.Warning("Parent table {ParentTable} does not exist in Supabase schema cache (PGRST205). Skipping push for dependent table {ChildTable} until Supabase schema migration is applied.", parentTable, tableName);
+                                        hasParentError = true;
+                                        break;
+                                    }
+                                    throw new HttpRequestException($"Supabase UPSERT failed for parent table {parentTable}: {parentError}");
+                                }
+                                // Mark these newly pushed parent GUIDs as pushed
+                                foreach (var parentDict in parentList)
+                                {
+                                    if (parentDict.TryGetValue("SyncGuid", out var pg) && pg != null)
+                                        pushedGuids.Add(pg.ToString()!);
+                                }
+                                _logger.Information("Pushed {Count} missing parent records to {Table}", parentList.Count, parentTable);
                             }
-                            _logger.Information("Force-pushed {Count} missing parent records to {Table}", parentList.Count, parentTable);
                         }
                     }
 
@@ -1673,15 +2108,18 @@ public class SyncEngine : IDisposable
                             pushedGuids.Add(sg.ToString()!);
                     }
                 }
-            }
 
-            // Mark non-DELETE log entries as synced
-            var upsertLogIds = group.Where(l => l.Operation != "DELETE").Select(l => l.Id).ToList();
-            if (upsertLogIds.Count > 0)
-            {
-                var idsCsv = string.Join(",", upsertLogIds);
-                await context.Database.ExecuteSqlRawAsync(
-                    $"UPDATE SyncChangeLogs SET IsSynced = 1, SyncedAt = '{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}' WHERE Id IN ({idsCsv})");
+                // Mark ONLY actually pushed non-DELETE log entries as synced; preserve deferred conflict logs untouched
+                var upsertLogIds = group
+                    .Where(l => l.Operation != "DELETE" && !deferredConflictRecordIds.Contains(l.RecordId))
+                    .Select(l => l.Id)
+                    .ToList();
+                if (upsertLogIds.Count > 0)
+                {
+                    var idsCsv = string.Join(",", upsertLogIds);
+                    await context.Database.ExecuteSqlRawAsync(
+                        $"UPDATE SyncChangeLogs SET IsSynced = 1, SyncedAt = '{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}' WHERE Id IN ({idsCsv})");
+                }
             }
         }
 
@@ -1987,6 +2425,22 @@ public class SyncEngine : IDisposable
         bool payrollChanged = false;
         bool debtorChanged = false;
 
+        // Pre-load pending local non-delete changes so pull (including forcePull) never silently overwrites unsynced edits
+        var conflictState = new PendingPullConflictState();
+        var pendingPullCheckLogs = await context.SyncChangeLogs
+            .AsNoTracking()
+            .Where(l => !l.IsSynced && l.Operation != "DELETE")
+            .ToListAsync();
+        foreach (var log in pendingPullCheckLogs)
+        {
+            var key = (log.TableName, log.RecordId);
+            var logUtc = SyncTimestampHelper.ToUtcDateTime(log.CreatedAt, SyncTimestampSemantics.LocalInstant);
+            if (!conflictState.PendingLogsByRecord.TryGetValue(key, out var existingLogUtc) || logUtc > existingLogUtc)
+            {
+                conflictState.PendingLogsByRecord[key] = logUtc;
+            }
+        }
+
         foreach (var tableDef in PullTableOrder)
         {
             if (tableDef.TableName == "SyncChangeLogs")
@@ -2283,7 +2737,7 @@ public class SyncEngine : IDisposable
                     if (!TryGetDictValue(dict, "SyncGuid", out var syncGuidObj) || syncGuidObj == null) continue;
                     var remoteGuid = syncGuidObj.ToString()!;
 
-                    // Skip records that this machine pushed (avoid re-importing our own changes)
+                    // Check local tombstone/layout rules for records from this machine that no longer exist locally
                     if (TryGetDictValue(dict, "machine_id", out var machineIdObj) && machineIdObj != null)
                     {
                         if (machineIdObj.ToString() == settings.MachineId)
@@ -2299,27 +2753,25 @@ public class SyncEngine : IDisposable
                                 }
                             }
                             
-                            if (existsLocally)
+                            if (!existsLocally)
                             {
-                                continue;
-                            }
+                                // Check if this record was intentionally deleted locally on this machine
+                                bool isDeletedLocally = await context.SyncChangeLogs
+                                    .AnyAsync(l => l.TableName == tableDef.TableName && l.RecordGuid == remoteGuid && l.Operation == "DELETE");
 
-                            // Check if this record was intentionally deleted locally on this machine
-                            bool isDeletedLocally = await context.SyncChangeLogs
-                                .AnyAsync(l => l.TableName == tableDef.TableName && l.RecordGuid == remoteGuid && l.Operation == "DELETE");
+                                if (isDeletedLocally)
+                                {
+                                    continue; // Never resurrect records deleted on this machine
+                                }
 
-                            if (isDeletedLocally)
-                            {
-                                continue; // Never resurrect records deleted on this machine
+                                // For PumpMappings: if we already have local pump mappings configured, do not re-import obsolete cloud mappings from this machine
+                                if (tableDef.TableName == "PumpMappings" && await context.PumpMappings.AnyAsync())
+                                {
+                                    _logger.Information("Pull: Skipping re-import of missing PumpMapping {SyncGuid} from this machine to prevent overwriting active layout.", remoteGuid);
+                                    continue;
+                                }
                             }
-
-                            // For PumpMappings: if we already have local pump mappings configured, do not re-import obsolete cloud mappings from this machine
-                            if (tableDef.TableName == "PumpMappings" && await context.PumpMappings.AnyAsync())
-                            {
-                                _logger.Information("Pull: Skipping re-import of missing PumpMapping {SyncGuid} from this machine to prevent overwriting active layout.", remoteGuid);
-                                continue;
-                            }
-                            // If it doesn't exist locally and was not deleted, we proceed to import it (e.g. fresh database install or tests)
+                            // If existsLocally == true, proceed to Step 3 conflict & timestamp evaluation instead of blindly skipping remote updates.
                         }
                     }
 
@@ -3080,6 +3532,7 @@ public class SyncEngine : IDisposable
                                             log.RecordGuid = remoteGuid;
                                         }
                                         await context.SaveChangesAsync();
+                                        conflictState.PendingLogsByRecord.Remove((tableDef.TableName, pkValue));
                                         _logger.Information("Acknowledged {Count} pending rejected SyncChangeLogs for DsmPumpAssignment LocalId={Id}",
                                             pendingConflictLogs.Count, pkValue);
                                     }
@@ -3121,6 +3574,59 @@ public class SyncEngine : IDisposable
                             if (entity == null) continue;
                             context.Add(entity);
                             isNew = true;
+                        }
+                    }
+
+                    // ── Conflict & Stale-Overwrite Protection (enforced even when forcePull == true) ──
+                    if (!isNew)
+                    {
+                        var localPkVal = Convert.ToInt32(context.Entry(entity).Property(pkProp.Name).CurrentValue);
+                        var remoteUpdatedUtc = TryParseRemoteUpdatedAtUtc(dict);
+                        var localUpdatedUtc = TryGetEntityAuthorityUpdatedUtc(context, entity);
+                        string remoteMachineIdStr = TryGetDictValue(dict, "machine_id", out var rmObj) && rmObj != null ? rmObj.ToString() ?? "" : "";
+
+                        // 1. Protect records with pending unsynchronized local changes (timestamped OR non-timestamped tables)
+                        if (conflictState.PendingLogsByRecord.TryGetValue((tableDef.TableName, localPkVal), out var pendingLogUtc))
+                        {
+                            conflictState.ConflictCount++;
+                            if (entity is DsmEntry)
+                                conflictState.DeferredDsmEntryIds.Add(localPkVal);
+
+                            _logger.Warning(
+                                "Pull conflict deferred (preserving pending local change): Table={Table}, LocalId={Id}, SyncGuid={Guid}, ForcePull={ForcePull}, LocalUpdatedUtc={LocalUtc:o}, PendingLogCreatedUtc={PendingUtc:o}, RemoteUpdatedUtc={RemoteUtc:o}, RemoteMachineId={RemoteMachine}, Reason={Reason}",
+                                tableDef.TableName, localPkVal, remoteGuid, forcePull, localUpdatedUtc, pendingLogUtc, remoteUpdatedUtc, remoteMachineIdStr, "Pending unsynchronized local changes exist");
+                            continue;
+                        }
+
+                        // 2. Keep child entities consistent if their parent DsmEntry pull was deferred due to local conflict
+                        if (entity is not DsmEntry)
+                        {
+                            var dsmFkProp = entityType.FindProperty("DsmEntryId");
+                            if (dsmFkProp != null)
+                            {
+                                var fkValObj = context.Entry(entity).Property("DsmEntryId").CurrentValue;
+                                if (fkValObj != null && conflictState.DeferredDsmEntryIds.Contains(Convert.ToInt32(fkValObj)))
+                                {
+                                    conflictState.ConflictCount++;
+                                    _logger.Warning(
+                                        "Pull conflict deferred (parent DsmEntry preserved): Table={Table}, LocalId={Id}, SyncGuid={Guid}, ParentDsmEntryId={ParentId}, ForcePull={ForcePull}",
+                                        tableDef.TableName, localPkVal, remoteGuid, Convert.ToInt32(fkValObj), forcePull);
+                                    continue;
+                                }
+                            }
+                        }
+
+                        // 3. On tables with local authority timestamps, never let an older remote timestamp overwrite a strictly newer local version
+                        if (remoteUpdatedUtc.HasValue && localUpdatedUtc.HasValue && remoteUpdatedUtc.Value < localUpdatedUtc.Value.AddSeconds(-2))
+                        {
+                            conflictState.ConflictCount++;
+                            if (entity is DsmEntry)
+                                conflictState.DeferredDsmEntryIds.Add(localPkVal);
+
+                            _logger.Warning(
+                                "Pull conflict deferred (local UpdatedAt is newer than remote): Table={Table}, LocalId={Id}, SyncGuid={Guid}, ForcePull={ForcePull}, LocalUpdatedUtc={LocalUtc:o}, RemoteUpdatedUtc={RemoteUtc:o}, RemoteMachineId={RemoteMachine}",
+                                tableDef.TableName, localPkVal, remoteGuid, forcePull, localUpdatedUtc, remoteUpdatedUtc, remoteMachineIdStr);
+                            continue;
                         }
                     }
 
@@ -3248,7 +3754,10 @@ public class SyncEngine : IDisposable
                 // Post-pull recalculations & caches
                 if (records.Count > 0)
                 {
-                    if (tableDef.TableName == "OilDefDailyLogs" || tableDef.TableName == "OilDefPurchases" || tableDef.TableName == "ProductMasters")
+                    if (tableDef.TableName == "OilDefDailyLogs"
+                        || tableDef.TableName == "OilDefPurchases"
+                        || tableDef.TableName == "OilDefInventories"
+                        || tableDef.TableName == "ProductMasters")
                     {
                         try
                         {
@@ -3258,6 +3767,7 @@ public class SyncEngine : IDisposable
                                 var earliestLog = await context.OilDefDailyLogs
                                     .Where(l => l.ProductId == pid)
                                     .OrderBy(l => l.LogDate)
+                                    .ThenBy(l => l.Id)
                                     .FirstOrDefaultAsync();
                                 if (earliestLog != null)
                                 {
@@ -3268,7 +3778,19 @@ public class SyncEngine : IDisposable
                                         .ThenByDescending(l => l.Id)
                                         .FirstOrDefaultAsync();
 
-                                    double prevRemaining = prevLog?.RemainingStock ?? 0.0;
+                                    double prevRemaining;
+                                    if (prevLog != null)
+                                    {
+                                        prevRemaining = prevLog.RemainingStock;
+                                    }
+                                    else
+                                    {
+                                        var monthInv = await context.OilDefInventories
+                                            .Where(i => i.ProductId == pid && i.Year == from.Year && i.Month == from.Month)
+                                            .FirstOrDefaultAsync();
+                                        prevRemaining = monthInv?.OpeningStock ?? 0.0;
+                                    }
+
                                     var subsequentLogs = await context.OilDefDailyLogs
                                         .Where(l => l.ProductId == pid && l.LogDate.Date >= from)
                                         .OrderBy(l => l.LogDate)
@@ -3279,8 +3801,11 @@ public class SyncEngine : IDisposable
                                     foreach (var log in subsequentLogs)
                                     {
                                         running = running + log.AddedQuantity - log.SoldQuantity + log.AdjustmentQuantity;
-                                        log.RemainingStock = running;
-                                        context.Entry(log).State = EntityState.Modified;
+                                        if (Math.Abs(log.RemainingStock - running) > 1e-9)
+                                        {
+                                            log.RemainingStock = running;
+                                            context.Entry(log).State = EntityState.Modified;
+                                        }
                                     }
                                 }
                             }
@@ -3770,6 +4295,14 @@ public class SyncEngine : IDisposable
             }
         }
 
+        if (conflictState.ConflictCount > 0)
+        {
+            pullSucceededCompletely = false;
+            _logger.Warning(
+                "PerformPullAsync deferred {Count} record(s) due to local change conflicts; pending SyncChangeLogs and LastPullTime preserved for retry.",
+                conflictState.ConflictCount);
+        }
+
         // Update checkpoints: only advance LastPullTime if all tables were pulled and saved completely
         if (pullSucceededCompletely)
         {
@@ -3789,8 +4322,11 @@ public class SyncEngine : IDisposable
         }
         else
         {
-            _logger.Warning("PerformPullAsync completed with partial table failures. Checkpoint LastPullTime ({LastPullTime}) was retained to ensure retry on next cycle.", settings.LastPullTime);
-            UpdateStatus(settings.LastSyncTime, 0, true, "Sync completed with warnings (retrying pending tables...)");
+            _logger.Warning("PerformPullAsync completed with partial table failures or deferred conflicts. Checkpoint LastPullTime ({LastPullTime}) was retained to ensure retry on next cycle.", settings.LastPullTime);
+            var msg = conflictState.ConflictCount > 0
+                ? $"Sync preserved {conflictState.ConflictCount} local conflict(s) for retry"
+                : "Sync completed with warnings (retrying pending tables...)";
+            UpdateStatus(settings.LastSyncTime, conflictState.ConflictCount, true, msg);
         }
     }
 

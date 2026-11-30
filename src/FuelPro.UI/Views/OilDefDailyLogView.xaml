@@ -26,20 +26,27 @@
         </Style>
     </UserControl.Resources>
 
-    <Grid Margin="24,16">
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto"/>
-            <!-- Header -->
-            <RowDefinition Height="Auto"/>
-            <!-- Rate Card -->
-            <RowDefinition Height="*"/>
-            <!-- Tabs -->
-        </Grid.RowDefinitions>
+    <ScrollViewer x:Name="PageScrollViewer"
+                  VerticalScrollBarVisibility="Auto"
+                  HorizontalScrollBarVisibility="Disabled">
+        <Grid Margin="24,16">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto"/>
+                <!-- Header -->
+                <RowDefinition Height="Auto"/>
+                <!-- Rate Card -->
+                <RowDefinition Height="*"/>
+                <!-- Tabs -->
+            </Grid.RowDefinitions>
 
         <!-- ─── Header ─── -->
         <StackPanel Grid.Row="0" Orientation="Horizontal" Margin="0,0,0,12">
             <materialDesign:PackIcon Kind="Oil" Width="28" Height="28" Foreground="#00796B" VerticalAlignment="Center" Margin="0,0,10,0"/>
             <TextBlock Text="Oil &amp; DEF Management" FontSize="24" FontWeight="Bold" VerticalAlignment="Center"/>
+            <Border Background="#E0F2F1" CornerRadius="10" Padding="10,3" Margin="12,0,0,0" VerticalAlignment="Center"
+                    Visibility="{Binding IsReadOnlyMode, Converter={StaticResource BoolToVisConverter}}">
+                <TextBlock Text="Read-Only" FontSize="11" FontWeight="SemiBold" Foreground="#00695C"/>
+            </Border>
         </StackPanel>
 
         <!-- ─── Persistent Sale Rate Card ─── -->
@@ -56,9 +63,11 @@
                     </StackPanel>
                 </StackPanel>
 
-                <!-- Save Rates Button -->
+                <!-- Save Rates Button (Admin-only) -->
                 <Button DockPanel.Dock="Right" Content="Save Rates" Style="{StaticResource MaterialDesignRaisedButton}"
                         Command="{Binding SaveProductRatesCommand}"
+                        Visibility="{Binding CanManageOilDef, Converter={StaticResource BoolToVisConverter}}"
+                        IsEnabled="{Binding CanManageOilDef}"
                         Background="#2E7D32" BorderBrush="#2E7D32"
                         Height="40" Padding="16,0" VerticalAlignment="Center"
                         Margin="12,0,0,0"/>
@@ -97,6 +106,7 @@
                                     <!-- Style=null bypasses MaterialDesign theme which overrides Foreground via its internal template -->
                                     <TextBox Grid.Column="2"
                                              Text="{Binding DefaultSaleRate, UpdateSourceTrigger=PropertyChanged, Mode=TwoWay}"
+                                             IsReadOnly="{Binding DataContext.IsReadOnlyMode, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                              Style="{x:Null}"
                                              Width="105" Height="36"
                                              Background="#F1F8E9"
@@ -127,11 +137,12 @@
                         <ColumnDefinition Width="6.8*"/>
                     </Grid.ColumnDefinitions>
 
-                    <!-- Left: Purchase Entry Form -->
-                    <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto" MaxHeight="600" Margin="0,0,16,0">
-                        <materialDesign:Card Padding="20"
-                                            UniformCornerRadius="10" materialDesign:ElevationAssist.Elevation="Dp1"
-                                            VerticalAlignment="Top">
+                    <!-- Left: Purchase Entry Form (Admin-only) -->
+                    <materialDesign:Card Grid.Column="0" Padding="20" Margin="0,0,16,0"
+                                         UniformCornerRadius="10" materialDesign:ElevationAssist.Elevation="Dp1"
+                                         VerticalAlignment="Top"
+                                         Visibility="{Binding CanManageOilDef, Converter={StaticResource BoolToVisConverter}}"
+                                         IsEnabled="{Binding CanManageOilDef}">
                             <StackPanel>
                                 <StackPanel Orientation="Horizontal" Margin="0,0,0,18">
                                     <materialDesign:PackIcon Kind="PackageVariant" Width="22" Height="22" Foreground="#00796B" VerticalAlignment="Center" Margin="0,0,8,0"/>
@@ -182,8 +193,7 @@
                                             Height="44" Foreground="#D32F2F" Margin="10,0,0,0"/>
                                 </StackPanel>
                             </StackPanel>
-                        </materialDesign:Card>
-                    </ScrollViewer>
+                    </materialDesign:Card>
 
                     <!-- Right: Recent Purchase History -->
                     <Grid Grid.Column="1">
@@ -198,6 +208,8 @@
                                   GridLinesVisibility="All"
                                   VerticalGridLinesBrush="#CFD8DC"
                                   HorizontalGridLinesBrush="#ECEFF1"
+                                  MinHeight="260" MaxHeight="560"
+                                  PreviewMouseWheel="DataGrid_PreviewMouseWheel"
                                   VerticalScrollBarVisibility="Auto">
                             <DataGrid.Columns>
                                 <DataGridTextColumn Header="Date" Binding="{Binding PurchaseDate, StringFormat='{}{0:dd-MMM-yyyy}'}" Width="105"/>
@@ -210,7 +222,9 @@
                                 <DataGridTemplateColumn Header="Action" Width="140">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
-                                            <StackPanel Orientation="Horizontal">
+                                            <StackPanel Orientation="Horizontal"
+                                                        Visibility="{Binding DataContext.CanManageOilDef, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource BoolToVisConverter}}"
+                                                        IsEnabled="{Binding DataContext.CanManageOilDef, RelativeSource={RelativeSource AncestorType=UserControl}}">
                                                 <Button Content="Edit" Style="{StaticResource MaterialDesignFlatButton}"
                                                         Command="{Binding DataContext.EditPurchaseCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                         CommandParameter="{Binding}"
@@ -239,11 +253,12 @@
                         <ColumnDefinition Width="6.8*"/>
                     </Grid.ColumnDefinitions>
 
-                    <!-- Left: Sales Entry Form -->
-                    <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto" MaxHeight="600" Margin="0,0,16,0">
-                        <materialDesign:Card Padding="20"
-                                            UniformCornerRadius="10" materialDesign:ElevationAssist.Elevation="Dp1"
-                                            VerticalAlignment="Top">
+                    <!-- Left: Sales Entry Form (Admin-only) -->
+                    <materialDesign:Card Grid.Column="0" Padding="20" Margin="0,0,16,0"
+                                         UniformCornerRadius="10" materialDesign:ElevationAssist.Elevation="Dp1"
+                                         VerticalAlignment="Top"
+                                         Visibility="{Binding CanManageOilDef, Converter={StaticResource BoolToVisConverter}}"
+                                         IsEnabled="{Binding CanManageOilDef}">
                             <StackPanel>
                                 <StackPanel Orientation="Horizontal" Margin="0,0,0,18">
                                     <materialDesign:PackIcon Kind="Cart" Width="22" Height="22" Foreground="#1565C0" VerticalAlignment="Center" Margin="0,0,8,0"/>
@@ -289,8 +304,7 @@
                                             Height="44" Foreground="#D32F2F" Margin="10,0,0,0"/>
                                 </StackPanel>
                             </StackPanel>
-                        </materialDesign:Card>
-                    </ScrollViewer>
+                    </materialDesign:Card>
 
                     <!-- Right: Recent Sales History -->
                     <Grid Grid.Column="1">
@@ -305,6 +319,8 @@
                                   GridLinesVisibility="All"
                                   VerticalGridLinesBrush="#CFD8DC"
                                   HorizontalGridLinesBrush="#ECEFF1"
+                                  MinHeight="260" MaxHeight="560"
+                                  PreviewMouseWheel="DataGrid_PreviewMouseWheel"
                                   VerticalScrollBarVisibility="Auto">
                             <DataGrid.Columns>
                                 <DataGridTextColumn Header="Date &amp; Time" Binding="{Binding LogDate, StringFormat='{}{0:dd-MMM-yyyy hh:mm tt}'}" Width="150"/>
@@ -324,7 +340,9 @@
                                 <DataGridTemplateColumn Header="Action" Width="140">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
-                                            <StackPanel Orientation="Horizontal">
+                                            <StackPanel Orientation="Horizontal"
+                                                        Visibility="{Binding DataContext.CanManageOilDef, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource BoolToVisConverter}}"
+                                                        IsEnabled="{Binding DataContext.CanManageOilDef, RelativeSource={RelativeSource AncestorType=UserControl}}">
                                                 <Button Content="Edit" Style="{StaticResource MaterialDesignFlatButton}"
                                                         Command="{Binding DataContext.EditSaleLogCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                         CommandParameter="{Binding}"
@@ -353,10 +371,11 @@
                         <ColumnDefinition Width="6.8*"/>
                     </Grid.ColumnDefinitions>
 
-                    <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto" MaxHeight="600" Margin="0,0,16,0">
-                        <materialDesign:Card Padding="20"
-                                            UniformCornerRadius="10" materialDesign:ElevationAssist.Elevation="Dp1"
-                                            VerticalAlignment="Top">
+                    <materialDesign:Card Grid.Column="0" Padding="20" Margin="0,0,16,0"
+                                         UniformCornerRadius="10" materialDesign:ElevationAssist.Elevation="Dp1"
+                                         VerticalAlignment="Top"
+                                         Visibility="{Binding CanManageOilDef, Converter={StaticResource BoolToVisConverter}}"
+                                         IsEnabled="{Binding CanManageOilDef}">
                             <StackPanel>
                                 <StackPanel Orientation="Horizontal" Margin="0,0,0,18">
                                     <materialDesign:PackIcon Kind="Wrench" Width="22" Height="22" Foreground="#E65100" VerticalAlignment="Center" Margin="0,0,8,0"/>
@@ -395,8 +414,7 @@
                                             Height="44" Foreground="#D32F2F" Margin="10,0,0,0"/>
                                 </StackPanel>
                             </StackPanel>
-                        </materialDesign:Card>
-                    </ScrollViewer>
+                    </materialDesign:Card>
 
                     <!-- Right: Adjustment history from logs -->
                     <Grid Grid.Column="1">
@@ -411,6 +429,8 @@
                                   GridLinesVisibility="All"
                                   VerticalGridLinesBrush="#CFD8DC"
                                   HorizontalGridLinesBrush="#ECEFF1"
+                                  MinHeight="260" MaxHeight="560"
+                                  PreviewMouseWheel="DataGrid_PreviewMouseWheel"
                                   VerticalScrollBarVisibility="Auto">
                             <DataGrid.Columns>
                                 <DataGridTextColumn Header="Date &amp; Time" Binding="{Binding LogDate, StringFormat='{}{0:dd-MMM-yyyy hh:mm tt}'}" Width="145"/>
@@ -422,7 +442,9 @@
                                 <DataGridTemplateColumn Header="Action" Width="140">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
-                                            <StackPanel Orientation="Horizontal">
+                                            <StackPanel Orientation="Horizontal"
+                                                        Visibility="{Binding DataContext.CanManageOilDef, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource BoolToVisConverter}}"
+                                                        IsEnabled="{Binding DataContext.CanManageOilDef, RelativeSource={RelativeSource AncestorType=UserControl}}">
                                                 <Button Content="Edit" Style="{StaticResource MaterialDesignFlatButton}"
                                                         Command="{Binding DataContext.EditAdjustmentLogCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                         CommandParameter="{Binding}"
@@ -451,10 +473,11 @@
                         <ColumnDefinition Width="6.8*"/>
                     </Grid.ColumnDefinitions>
 
-                    <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto" MaxHeight="600" Margin="0,0,16,0">
-                        <materialDesign:Card Padding="20"
-                                            UniformCornerRadius="10" materialDesign:ElevationAssist.Elevation="Dp1"
-                                            VerticalAlignment="Top">
+                    <materialDesign:Card Grid.Column="0" Padding="20" Margin="0,0,16,0"
+                                         UniformCornerRadius="10" materialDesign:ElevationAssist.Elevation="Dp1"
+                                         VerticalAlignment="Top"
+                                         Visibility="{Binding CanManageOilDef, Converter={StaticResource BoolToVisConverter}}"
+                                         IsEnabled="{Binding CanManageOilDef}">
                             <StackPanel>
                                 <TextBlock Text="{Binding ProductFormTitle}" FontSize="16" FontWeight="Bold"
                                            Margin="0,0,0,16" Foreground="#4A148C"/>
@@ -485,8 +508,7 @@
                                             Height="44" Foreground="#D32F2F" Margin="10,0,0,0"/>
                                 </StackPanel>
                             </StackPanel>
-                        </materialDesign:Card>
-                    </ScrollViewer>
+                    </materialDesign:Card>
 
                     <!-- Catalog table -->
                     <Grid Grid.Column="1">
@@ -501,6 +523,8 @@
                                   GridLinesVisibility="All"
                                   VerticalGridLinesBrush="#CFD8DC"
                                   HorizontalGridLinesBrush="#ECEFF1"
+                                  MinHeight="260" MaxHeight="560"
+                                  PreviewMouseWheel="DataGrid_PreviewMouseWheel"
                                   VerticalScrollBarVisibility="Auto">
                             <DataGrid.Columns>
                                 <DataGridTextColumn Header="Product Name" Binding="{Binding ProductName}" Width="2.5*" MinWidth="190" FontWeight="Bold" Foreground="#4A148C"/>
@@ -511,7 +535,9 @@
                                 <DataGridTemplateColumn Header="Actions" Width="140">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
-                                            <StackPanel Orientation="Horizontal">
+                                            <StackPanel Orientation="Horizontal"
+                                                        Visibility="{Binding DataContext.CanManageOilDef, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource BoolToVisConverter}}"
+                                                        IsEnabled="{Binding DataContext.CanManageOilDef, RelativeSource={RelativeSource AncestorType=UserControl}}">
                                                 <Button Content="Edit" Style="{StaticResource MaterialDesignFlatButton}"
                                                         Command="{Binding DataContext.EditProductCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                         CommandParameter="{Binding}"
@@ -531,5 +557,6 @@
             </TabItem>
 
         </TabControl>
-    </Grid>
+        </Grid>
+    </ScrollViewer>
 </UserControl>

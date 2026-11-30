@@ -17,4 +17,6 @@ public partial class DsmDebtorRepaymentRow : ObservableObject
     partial void OnPaymentModeChanged(string value) => OnRowChanged?.Invoke();
     partial void OnAmountChanged(double? value) => OnRowChanged?.Invoke();
     partial void OnNotesChanged(string? value) => OnRowChanged?.Invoke();
+
+    public void NotifyDebtorNameChanged() => OnPropertyChanged(nameof(DebtorName));
 }

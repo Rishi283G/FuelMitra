@@ -37,13 +37,82 @@ public static class RepaymentIdentityHelper
 
     public static bool MatchesEntry(string? chequeNo, int entryId, int index)
     {
-        if (string.IsNullOrWhiteSpace(chequeNo)) return false;
+        if (string.IsNullOrWhiteSpace(chequeNo) || entryId <= 0) return false;
         string exact = $"[Entry:{entryId}:{index}]";
         if (chequeNo.IndexOf(exact, StringComparison.OrdinalIgnoreCase) >= 0) return true;
 
         // Fallback for entries saved with base entryId without index
         string baseTag = $"[Entry:{entryId}]";
         return index == 0 && chequeNo.IndexOf(baseTag, StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    public static bool MatchesEntryAnyIndex(string? chequeNo, int entryId)
+    {
+        if (string.IsNullOrWhiteSpace(chequeNo) || entryId <= 0) return false;
+        return chequeNo.IndexOf($"[Entry:{entryId}:", StringComparison.OrdinalIgnoreCase) >= 0
+            || chequeNo.IndexOf($"[Entry:{entryId}]", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    public static bool MatchesSubmissionAnyIndex(string? chequeNo, Guid submissionId)
+    {
+        if (string.IsNullOrWhiteSpace(chequeNo) || submissionId == Guid.Empty) return false;
+        return chequeNo.IndexOf($"[Sub:{submissionId:N}:", StringComparison.OrdinalIgnoreCase) >= 0
+            || chequeNo.IndexOf($"[Sub:{submissionId:N}]", StringComparison.OrdinalIgnoreCase) >= 0;
+    }
+
+    public static bool HasAnyOwnershipTag(string? chequeNo)
+    {
+        if (string.IsNullOrWhiteSpace(chequeNo)) return false;
+        return EntryTagRegex.IsMatch(chequeNo) || SubmissionTagRegex.IsMatch(chequeNo);
+    }
+
+    public static bool TryExtractSubmissionId(string? chequeNo, out Guid submissionId)
+    {
+        submissionId = Guid.Empty;
+        if (string.IsNullOrWhiteSpace(chequeNo)) return false;
+        var m = SubmissionTagRegex.Match(chequeNo);
+        return m.Success && Guid.TryParseExact(m.Groups[1].Value, "N", out submissionId);
+    }
+
+    public static int ExtractTagIndex(string? chequeNo)
+    {
+        if (string.IsNullOrWhiteSpace(chequeNo)) return int.MaxValue;
+        var entryMatch = EntryTagRegex.Match(chequeNo);
+        if (entryMatch.Success)
+        {
+            return entryMatch.Groups[2].Success && int.TryParse(entryMatch.Groups[2].Value, out var idx) ? idx : 0;
+        }
+        var subMatch = SubmissionTagRegex.Match(chequeNo);
+        if (subMatch.Success)
+        {
+            return subMatch.Groups[2].Success && int.TryParse(subMatch.Groups[2].Value, out var idx) ? idx : 0;
+        }
+        return int.MaxValue;
+    }
+
+    /// <summary>
+    /// Formats ChequeNo preserving user notes and normalizing ownership to [Entry:{entryId}:{index}]
+    /// while retaining [Sub:{submissionId}:{index}] traceability whenever length permits.
+    /// </summary>
+    public static string BuildNormalizedChequeNo(string? userNotes, string dsmName, int entryId, Guid? submissionId, int index)
+    {
+        string cleanDsm = !string.IsNullOrWhiteSpace(dsmName) ? dsmName.Trim() : "General";
+        string? entryTag = entryId > 0 ? BuildEntryTag(entryId, index) : null;
+        string? subTag = submissionId.HasValue && submissionId.Value != Guid.Empty
+            ? BuildSubmissionTag(submissionId.Value, index)
+            : null;
+
+        if (entryTag != null && subTag != null)
+        {
+            string combinedTag = $"{entryTag} {subTag}";
+            string minimalCombined = $"DSM: {cleanDsm} {combinedTag}";
+            if (minimalCombined.Length <= MaxChequeLength)
+            {
+                return FormatChequeNo(userNotes, cleanDsm, combinedTag);
+            }
+        }
+
+        return FormatChequeNo(userNotes, cleanDsm, entryTag ?? subTag);
     }
 
     /// <summary>

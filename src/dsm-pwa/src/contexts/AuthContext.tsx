@@ -2,7 +2,7 @@ import React, { createContext, useContext, useEffect, useState, useRef, useCallb
 import { supabase, type DsmUserProfile } from '../lib/supabase';
 import type { User } from '@supabase/supabase-js';
 import { resetStationData } from '../lib/stationReset';
-import { selectLatestActiveAssignment } from '../lib/dateUtils';
+import { resolveActiveAssignments } from '../lib/dateUtils';
 
 export function getScopedAuthEmail(inputEmailOrUsername: string, stationId: string): string {
   if (!inputEmailOrUsername) return '';
@@ -41,58 +41,100 @@ interface AuthContextType {
 
 const AuthContext = createContext<AuthContextType | null>(null);
 
+type FetchProfileOutcome =
+  | { status: 'found'; profile: DsmUserProfile }
+  | { status: 'not_found'; profile: null }
+  | { status: 'transient_error'; profile: null; error: string };
+
 export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<DsmUserProfile | null>(null);
   const [loading, setLoading] = useState(true);
   const [isResetting, setIsResetting] = useState(false);
 
-  async function fetchProfile(authUserId: string): Promise<DsmUserProfile | null> {
+  async function fetchProfileOutcome(authUserId: string): Promise<FetchProfileOutcome> {
     try {
-      const { data, error } = await supabase
+      const fullSelect =
+        'SyncGuid, EmployeeCode, FullName, MobileNumber, station_id, DsmPumpAssignments(PumpId, ConnectedPumpId, ConnectedPumpIdsJson, ShiftType, AssignedDate, IsActive, station_id, local_id, SyncGuid)';
+      const fallbackSelect =
+        'SyncGuid, EmployeeCode, FullName, MobileNumber, station_id, DsmPumpAssignments(PumpId, ConnectedPumpId, ShiftType, AssignedDate, IsActive, station_id, local_id, SyncGuid)';
+
+      let { data, error } = await supabase
         .from('DsmUsers')
-        .select('SyncGuid, EmployeeCode, FullName, MobileNumber, station_id, DsmPumpAssignments(PumpId, ConnectedPumpId, ConnectedPumpIdsJson, ShiftType, AssignedDate, IsActive, station_id, local_id, SyncGuid)')
+        .select(fullSelect)
         .eq('AuthUserId', authUserId)
-        .eq('IsActive', true)
-        .single();
+        .eq('IsActive', true);
 
-      if (error || !data) return null;
-
-      const rawAssignments = data.DsmPumpAssignments as any[];
-      const activeAssignment = selectLatestActiveAssignment(rawAssignments, data.station_id);
-
-      let connectedPumps: number[] = [];
-      if (activeAssignment?.ConnectedPumpIdsJson) {
-        try {
-          const parsed = typeof activeAssignment.ConnectedPumpIdsJson === 'string'
-            ? JSON.parse(activeAssignment.ConnectedPumpIdsJson)
-            : activeAssignment.ConnectedPumpIdsJson;
-          if (Array.isArray(parsed)) {
-            connectedPumps = parsed.filter((id: any) => typeof id === 'number' && id > 0 && id !== activeAssignment.PumpId);
-          }
-        } catch {}
+      if (error && (String(error.message || '').includes('ConnectedPumpIdsJson') || String(error.code || '') === 'PGRST204')) {
+        console.warn('[AUTH] ConnectedPumpIdsJson column missing in Supabase schema; retrying profile query without it.');
+        const retry = await supabase
+          .from('DsmUsers')
+          .select(fallbackSelect)
+          .eq('AuthUserId', authUserId)
+          .eq('IsActive', true);
+        data = retry.data as any;
+        error = retry.error;
       }
-      if (connectedPumps.length === 0 && activeAssignment?.ConnectedPumpId) {
-        if (activeAssignment.ConnectedPumpId !== activeAssignment.PumpId) {
-          connectedPumps = [activeAssignment.ConnectedPumpId];
+
+      if (error) {
+        console.warn('[AUTH] Transient profile fetch error:', error.message);
+        return { status: 'transient_error', profile: null, error: error.message };
+      }
+
+      const rows = Array.isArray(data) ? data : (data ? [data] : []);
+      if (rows.length === 0) {
+        return { status: 'not_found', profile: null };
+      }
+
+      if (rows.length > 1) {
+        console.warn('[AUTH] Multiple active DsmUsers rows detected for AuthUserId; pooling assignments safely.', {
+          authUserId,
+          count: rows.length,
+          stations: rows.map((r: any) => r.station_id),
+        });
+      }
+
+      const hintedStation = (localStorage.getItem('current_station_id') || localStorage.getItem('last_station_id') || '')
+        .trim()
+        .toLowerCase();
+      const stationMatchedRows = hintedStation
+        ? rows.filter((r: any) => (r.station_id || '').trim().toLowerCase() === hintedStation)
+        : [];
+      const primaryUser = (stationMatchedRows.length > 0 ? stationMatchedRows[0] : rows[0]) as any;
+      const targetStation = (primaryUser.station_id || '').trim().toLowerCase();
+      const sameStationUsers = rows.filter((r: any) => (r.station_id || '').trim().toLowerCase() === targetStation);
+
+      const pooledAssignments: any[] = [];
+      for (const u of sameStationUsers) {
+        const list = (u as any).DsmPumpAssignments;
+        if (Array.isArray(list)) {
+          pooledAssignments.push(...list);
         }
       }
 
+      const resolved = resolveActiveAssignments(pooledAssignments, primaryUser.station_id);
+      const activeAssignment = resolved?.primary ?? null;
+      const connectedPumps = resolved?.connectedPumps ?? [];
+
       return {
-        id: data.SyncGuid,
-        AuthUserId: authUserId,
-        EmployeeCode: data.EmployeeCode,
-        FullName: data.FullName,
-        MobileNumber: data.MobileNumber,
-        StationId: data.station_id,
-        AssignedPump: activeAssignment ? activeAssignment.PumpId : null,
-        ConnectedPump: connectedPumps.length > 0 ? connectedPumps[0] : (activeAssignment ? activeAssignment.ConnectedPumpId : null),
-        ConnectedPumps: connectedPumps,
-        AssignedShift: activeAssignment ? activeAssignment.ShiftType : null,
-        AssignedDate: activeAssignment ? activeAssignment.AssignedDate : null,
+        status: 'found',
+        profile: {
+          id: primaryUser.SyncGuid,
+          AuthUserId: authUserId,
+          EmployeeCode: primaryUser.EmployeeCode,
+          FullName: primaryUser.FullName,
+          MobileNumber: primaryUser.MobileNumber,
+          StationId: primaryUser.station_id,
+          AssignedPump: activeAssignment ? activeAssignment.PumpId : null,
+          ConnectedPump: connectedPumps.length > 0 ? connectedPumps[0] : (activeAssignment ? activeAssignment.ConnectedPumpId : null),
+          ConnectedPumps: connectedPumps,
+          AssignedShift: activeAssignment ? activeAssignment.ShiftType : null,
+          AssignedDate: activeAssignment ? activeAssignment.AssignedDate : null,
+        },
       };
-    } catch {
-      return null;
+    } catch (err: any) {
+      console.warn('[AUTH] Unexpected profile fetch failure:', err?.message || err);
+      return { status: 'transient_error', profile: null, error: String(err?.message || err || 'Unknown error') };
     }
   }
 
@@ -101,8 +143,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const u = session?.user ?? null;
       setUser(u);
       if (u) {
-        const p = await fetchProfile(u.id);
-        setProfile(p);
+        const res = await fetchProfileOutcome(u.id);
+        if (res.status === 'found') {
+          setProfile(res.profile);
+        } else if (res.status === 'not_found') {
+          setProfile(null);
+        }
       }
       setLoading(false);
     });
@@ -112,8 +158,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setUser(u);
       if (u) {
         if (event === 'SIGNED_IN' || event === 'USER_UPDATED') {
-          const p = await fetchProfile(u.id);
-          if (p) setProfile(p);
+          const res = await fetchProfileOutcome(u.id);
+          if (res.status === 'found') {
+            setProfile(res.profile);
+          } else if (res.status === 'not_found') {
+            setProfile(null);
+          }
         }
       } else {
         setProfile(null);
@@ -269,8 +319,12 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const refreshProfile = useCallback(async (): Promise<void> => {
     if (user) {
-      const p = await fetchProfile(user.id);
-      setProfile(p);
+      const res = await fetchProfileOutcome(user.id);
+      if (res.status === 'found') {
+        setProfile(res.profile);
+      } else if (res.status === 'not_found') {
+        setProfile(null);
+      }
     }
   }, [user?.id]);
 

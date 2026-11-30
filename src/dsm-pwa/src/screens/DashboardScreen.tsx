@@ -425,7 +425,13 @@ export default function DashboardScreen({ onNavigate }: DashboardProps) {
             <div className="pump-chips">
               <div className="pump-chip">
                 <Flame size={14} />
-                Pump {profile.AssignedPump} (Shift {profile.AssignedShift})
+                Pump {profile.AssignedPump}
+                {(() => {
+                  const cPumps = profile?.ConnectedPumps && profile.ConnectedPumps.length > 0
+                    ? profile.ConnectedPumps
+                    : (profile?.ConnectedPump ? [profile.ConnectedPump] : []);
+                  return cPumps.length > 0 ? ` + ${cPumps.map((p) => `Pump ${p}`).join(" + ")}` : "";
+                })()} (Shift {profile.AssignedShift})
               </div>
             </div>
           ) : (

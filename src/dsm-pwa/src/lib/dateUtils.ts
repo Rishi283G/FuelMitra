@@ -170,9 +170,11 @@ export function selectLatestActiveAssignment<T extends CandidateAssignment>(
     return null;
   }
 
+  const normalizedExpectedStation = expectedStationId?.trim().toLowerCase() || '';
   const activeCandidates = assignments.filter((a) => {
     if (!a || a.IsActive !== true) return false;
-    if (expectedStationId && a.station_id && a.station_id !== expectedStationId) {
+    const candidateStation = a.station_id?.trim().toLowerCase() || '';
+    if (normalizedExpectedStation && candidateStation && candidateStation !== normalizedExpectedStation) {
       return false;
     }
     return true;
@@ -213,3 +215,105 @@ export function selectLatestActiveAssignment<T extends CandidateAssignment>(
 
   return activeCandidates[0];
 }
+
+export function parseConnectedPumpIds(
+  rawJson: unknown,
+  primaryPumpId?: number | null,
+  legacyConnectedPumpId?: number | null
+): number[] {
+  const result: number[] = [];
+  const pushValid = (raw: unknown) => {
+    const n = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+    if (Number.isFinite(n) && n > 0 && n !== primaryPumpId && !result.includes(n)) {
+      result.push(n);
+    }
+  };
+
+  if (rawJson !== null && rawJson !== undefined && rawJson !== '') {
+    try {
+      const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+      if (Array.isArray(parsed)) {
+        parsed.forEach(pushValid);
+      } else if (typeof parsed === 'number' || typeof parsed === 'string') {
+        pushValid(parsed);
+      }
+    } catch {
+      if (typeof rawJson === 'string') {
+        rawJson.split(',').forEach(pushValid);
+      }
+    }
+  }
+
+  if (legacyConnectedPumpId) {
+    pushValid(legacyConnectedPumpId);
+  }
+
+  return result;
+}
+
+export interface ResolvedActiveAssignments<T extends CandidateAssignment> {
+  primary: T;
+  coActiveAssignments: T[];
+  connectedPumps: number[];
+}
+
+/**
+ * Resolves the active assignment bundle for a DSM. When multiple active rows exist for the same
+ * station, shift, and operational date as the latest active assignment (e.g., separate rows for
+ * Pump 5 and Pump 6 on the same shift), represents all co-active pumps together while strictly
+ * excluding stale assignments from earlier operational dates.
+ */
+export function resolveActiveAssignments<T extends CandidateAssignment>(
+  assignments: T[] | null | undefined,
+  expectedStationId?: string | null
+): ResolvedActiveAssignments<T> | null {
+  const primary = selectLatestActiveAssignment(assignments, expectedStationId);
+  if (!primary || !assignments) {
+    return null;
+  }
+
+  const normalizedExpectedStation = (expectedStationId ?? primary.station_id ?? '').trim().toLowerCase();
+  const primaryShift = (primary.ShiftType ?? '').trim().toUpperCase();
+  const primaryYmd = parseAssignmentDateToYMD(primary.AssignedDate);
+
+  const coActiveAssignments = assignments.filter((a) => {
+    if (!a || a.IsActive !== true) return false;
+    const candidateStation = (a.station_id ?? '').trim().toLowerCase();
+    if (normalizedExpectedStation && candidateStation && candidateStation !== normalizedExpectedStation) {
+      return false;
+    }
+    if ((a.ShiftType ?? '').trim().toUpperCase() !== primaryShift) {
+      return false;
+    }
+    const aYmd = parseAssignmentDateToYMD(a.AssignedDate);
+    if (primaryYmd !== null) {
+      return aYmd === primaryYmd;
+    }
+    return aYmd === null;
+  });
+
+  const primaryPumpId = typeof primary.PumpId === 'number' ? primary.PumpId : Number(primary.PumpId) || 0;
+  const connectedPumps: number[] = [];
+  const pushConnected = (id: number) => {
+    if (Number.isFinite(id) && id > 0 && id !== primaryPumpId && !connectedPumps.includes(id)) {
+      connectedPumps.push(id);
+    }
+  };
+
+  for (const row of [primary, ...coActiveAssignments.filter((a) => a !== primary)]) {
+    const rowPumpId = typeof row.PumpId === 'number' ? row.PumpId : Number(row.PumpId) || 0;
+    if (rowPumpId > 0 && rowPumpId !== primaryPumpId) {
+      pushConnected(rowPumpId);
+    }
+    const rowConnected = parseConnectedPumpIds(row.ConnectedPumpIdsJson, rowPumpId || primaryPumpId, row.ConnectedPumpId);
+    rowConnected.forEach(pushConnected);
+  }
+
+  return {
+    primary,
+    coActiveAssignments,
+    connectedPumps,
+  };
+}
+
+

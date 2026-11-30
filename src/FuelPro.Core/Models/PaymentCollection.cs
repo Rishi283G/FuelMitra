@@ -376,6 +376,155 @@ public class PaymentCollection
 
         return Enumerable.Empty<PaymentCollectionItem>();
     }
+
+    /// <summary>
+    /// Serializes dynamic payment items including stable transaction identity and synthetic summary markers.
+    /// </summary>
+    public static string? SerializeDynamicItemsJson(IEnumerable<PaymentCollectionItem>? items)
+    {
+        if (items == null) return null;
+        var list = items.ToList();
+        if (list.Count == 0) return null;
+
+        return Newtonsoft.Json.JsonConvert.SerializeObject(list.Select(i => new
+        {
+            i.TransactionId,
+            i.CollectionTypeCode,
+            i.Amount,
+            i.Tid,
+            i.Batch,
+            i.Slot,
+            i.Otp,
+            i.IsSyntheticSummary
+        }));
+    }
+
+    private static string NormalizeSlotForReconcile(string? slot) =>
+        string.IsNullOrWhiteSpace(slot) ? "General" : slot.Trim();
+
+    private static string BuildLegacyItemSignature(PaymentCollectionItem item) =>
+        string.Join("|",
+            NormalizeCollectionTypeCode(item.CollectionTypeCode),
+            NormalizeSlotForReconcile(item.Slot),
+            (item.Tid ?? string.Empty).Trim(),
+            (item.Batch ?? string.Empty).Trim(),
+            Math.Round(item.Amount, 2).ToString("F2", System.Globalization.CultureInfo.InvariantCulture),
+            (item.Otp ?? string.Empty).Trim());
+
+    /// <summary>
+    /// Reconciles incoming payment collection items against existing tracked rows non-destructively:
+    /// matches by TransactionId first, then 1-to-1 legacy field signature; updates only changed fields in place,
+    /// inserts genuinely new items, and removes deleted items without unnecessary delete/reinsert churn.
+    /// </summary>
+    public static void ReconcileItems(
+        IList<PaymentCollectionItem> existingItems,
+        IEnumerable<PaymentCollectionItem>? incomingItems,
+        int paymentId,
+        Action<PaymentCollectionItem> addItem,
+        Action<PaymentCollectionItem> removeItem)
+    {
+        var incomingList = incomingItems?.ToList() ?? new List<PaymentCollectionItem>();
+        if (incomingList.Count == 0)
+        {
+            foreach (var obsolete in existingItems.ToList())
+            {
+                removeItem(obsolete);
+            }
+            return;
+        }
+
+        var matchedExistingIndices = new HashSet<int>();
+        var txLookup = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (int i = 0; i < existingItems.Count; i++)
+        {
+            var existingTx = existingItems[i].TransactionId?.Trim();
+            if (!string.IsNullOrEmpty(existingTx) && !txLookup.ContainsKey(existingTx))
+            {
+                txLookup[existingTx] = i;
+            }
+        }
+
+        foreach (var incoming in incomingList)
+        {
+            var txId = string.IsNullOrWhiteSpace(incoming.TransactionId) ? null : incoming.TransactionId.Trim();
+            int matchIndex = -1;
+
+            if (txId != null && txLookup.TryGetValue(txId, out var byTxIdx) && !matchedExistingIndices.Contains(byTxIdx))
+            {
+                matchIndex = byTxIdx;
+            }
+            else
+            {
+                var incomingSig = BuildLegacyItemSignature(incoming);
+                for (int i = 0; i < existingItems.Count; i++)
+                {
+                    if (matchedExistingIndices.Contains(i)) continue;
+                    var existingTx = existingItems[i].TransactionId?.Trim();
+                    if (txId != null && !string.IsNullOrEmpty(existingTx)) continue;
+                    if (string.Equals(BuildLegacyItemSignature(existingItems[i]), incomingSig, StringComparison.OrdinalIgnoreCase))
+                    {
+                        matchIndex = i;
+                        break;
+                    }
+                }
+            }
+
+            var normType = string.IsNullOrWhiteSpace(incoming.CollectionTypeCode) ? "OTHERS" : incoming.CollectionTypeCode.Trim();
+            var normSlot = NormalizeSlotForReconcile(incoming.Slot);
+
+            if (matchIndex >= 0)
+            {
+                matchedExistingIndices.Add(matchIndex);
+                var target = existingItems[matchIndex];
+
+                if (!string.Equals(target.TransactionId, txId, StringComparison.Ordinal))
+                    target.TransactionId = txId;
+                if (!string.Equals(target.CollectionTypeCode, normType, StringComparison.Ordinal))
+                    target.CollectionTypeCode = normType;
+                if (Math.Abs(target.Amount - incoming.Amount) > 0.0001)
+                    target.Amount = incoming.Amount;
+                if (!string.Equals(target.Tid, incoming.Tid, StringComparison.Ordinal))
+                    target.Tid = incoming.Tid;
+                if (!string.Equals(target.Batch, incoming.Batch, StringComparison.Ordinal))
+                    target.Batch = incoming.Batch;
+                if (!string.Equals(target.Slot, normSlot, StringComparison.Ordinal))
+                    target.Slot = normSlot;
+                if (!string.Equals(target.Otp, incoming.Otp, StringComparison.Ordinal))
+                    target.Otp = incoming.Otp;
+                if (target.IsSyntheticSummary != incoming.IsSyntheticSummary)
+                    target.IsSyntheticSummary = incoming.IsSyntheticSummary;
+            }
+            else
+            {
+                addItem(new PaymentCollectionItem
+                {
+                    PaymentId = paymentId,
+                    TransactionId = txId,
+                    CollectionTypeCode = normType,
+                    Amount = incoming.Amount,
+                    Tid = incoming.Tid,
+                    Batch = incoming.Batch,
+                    Slot = normSlot,
+                    Otp = incoming.Otp,
+                    IsSyntheticSummary = incoming.IsSyntheticSummary
+                });
+            }
+        }
+
+        var removed = new List<PaymentCollectionItem>();
+        for (int i = 0; i < existingItems.Count; i++)
+        {
+            if (!matchedExistingIndices.Contains(i))
+            {
+                removed.Add(existingItems[i]);
+            }
+        }
+
+        foreach (var obsolete in removed)
+        {
+            removeItem(obsolete);
+        }
+    }
 }
 
 

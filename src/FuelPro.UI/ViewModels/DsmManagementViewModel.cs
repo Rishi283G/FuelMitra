@@ -38,6 +38,9 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
     private readonly DsmAuthAdminService _authAdminService;
     private readonly ILogger _logger = Log.ForContext<DsmManagementViewModel>();
     private readonly Action _profileChangedHandler;
+    private int _activeLoadSequence;
+    private int? _selectedDsmUserId;
+    private bool _isRefreshingDsmOptions;
     private bool _disposed;
 
     // DSM Accounts
@@ -98,6 +101,7 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
 
         _profileChangedHandler = () =>
         {
+            if (_disposed) return;
             var dispatcher = Application.Current?.Dispatcher;
             if (dispatcher != null && !dispatcher.CheckAccess())
             {
@@ -116,6 +120,7 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
 
     public void RefreshPumpAndFuelOptions()
     {
+        var preservedPumpId = SelectedPumpId;
         PumpOptions.Clear();
         var pumpKeys = PumpConfiguration.PumpNozzleMapping.Keys.OrderBy(k => k).ToList();
         if (pumpKeys.Count == 0)
@@ -125,6 +130,11 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
         else
         {
             foreach (var p in pumpKeys) PumpOptions.Add(p);
+        }
+
+        if (preservedPumpId.HasValue && PumpOptions.Contains(preservedPumpId.Value))
+        {
+            SelectedPumpId = preservedPumpId;
         }
 
         FuelTypeOptions.Clear();
@@ -147,7 +157,14 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedDsmUserChanged(DsmUser? value)
     {
-        UpdateConnectedPumpOptions(clearSelection: true);
+        if (_isRefreshingDsmOptions) return;
+
+        var previousId = _selectedDsmUserId;
+        _selectedDsmUserId = value?.DsmUserId;
+        if (previousId != _selectedDsmUserId)
+        {
+            UpdateConnectedPumpOptions(clearSelection: true);
+        }
     }
 
     partial void OnSelectedPumpIdChanged(int? value)
@@ -186,19 +203,15 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
 
     public async Task LoadDataAsync()
     {
+        if (_disposed) return;
+        int currentSeq = System.Threading.Interlocked.Increment(ref _activeLoadSequence);
+
         try
         {
             using var context = _serviceProvider.GetRequiredService<FuelProDbContext>();
 
             // Load DsmUsers
             var users = await context.DsmUsers.AsNoTracking().OrderBy(u => u.FullName).ToListAsync();
-            DsmUsers.Clear();
-            ActiveDsmOptions.Clear();
-            foreach (var u in users)
-            {
-                DsmUsers.Add(u);
-                if (u.IsActive) ActiveDsmOptions.Add(u);
-            }
 
             // Load Assignments
             var query = context.DsmPumpAssignments
@@ -215,17 +228,50 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
                 .OrderByDescending(a => a.AssignedDate)
                 .ToListAsync();
 
+            // Load Device Logs
+            var devices = await context.DsmDevices
+                .Include(d => d.DsmUser)
+                .OrderByDescending(d => d.LastSeen)
+                .ToListAsync();
+
+            if (_disposed || currentSeq != _activeLoadSequence) return;
+
+            int? preservedDsmUserId = SelectedDsmUser?.DsmUserId ?? _selectedDsmUserId;
+            var restoredUser = preservedDsmUserId.HasValue
+                ? users.FirstOrDefault(u => u.IsActive && u.DsmUserId == preservedDsmUserId.Value)
+                : null;
+
+            _isRefreshingDsmOptions = true;
+            try
+            {
+                DsmUsers.Clear();
+                ActiveDsmOptions.Clear();
+                foreach (var u in users)
+                {
+                    DsmUsers.Add(u);
+                    if (u.IsActive) ActiveDsmOptions.Add(u);
+                }
+
+                SelectedDsmUser = restoredUser;
+                _selectedDsmUserId = restoredUser?.DsmUserId;
+            }
+            finally
+            {
+                _isRefreshingDsmOptions = false;
+            }
+
+            if (preservedDsmUserId.HasValue && restoredUser == null)
+            {
+                // Selected DSM was deleted or deactivated; clear stale connected-pump options safely
+                UpdateConnectedPumpOptions(clearSelection: true);
+            }
+
             PumpAssignments.Clear();
             foreach (var a in assignments)
             {
                 PumpAssignments.Add(a);
             }
 
-            // Load Device Logs
-            var devices = await context.DsmDevices
-                .Include(d => d.DsmUser)
-                .OrderByDescending(d => d.LastSeen)
-                .ToListAsync();
             DsmDevices.Clear();
             foreach (var d in devices)
             {

@@ -606,20 +606,41 @@ public class FuelProDbContext : DbContext
         return list;
     }
 
+    private static long _syncMetadataEpoch;
+    private long _loadedSyncMetadataEpoch = -1;
     private string? _cachedStationId;
     private string? _cachedMachineId;
+
+    /// <summary>
+    /// Invalidates cached StationId/MachineId across active DbContext instances
+    /// after sync configuration updates or installation identity isolation.
+    /// </summary>
+    public static void InvalidateSyncMetadataCache()
+    {
+        Interlocked.Increment(ref _syncMetadataEpoch);
+    }
 
     private void PopulateStationAndMachine(SyncChangeLog log)
     {
         try
         {
-            if (string.IsNullOrEmpty(_cachedStationId))
+            var currentEpoch = Volatile.Read(ref _syncMetadataEpoch);
+            if (_loadedSyncMetadataEpoch != currentEpoch)
             {
                 _cachedStationId = AppMeta.AsNoTracking().FirstOrDefault(m => m.Key == "Sync.StationId")?.Value ?? "";
-            }
-            if (string.IsNullOrEmpty(_cachedMachineId))
-            {
                 _cachedMachineId = AppMeta.AsNoTracking().FirstOrDefault(m => m.Key == "Sync.MachineId")?.Value ?? "";
+                _loadedSyncMetadataEpoch = currentEpoch;
+            }
+            else
+            {
+                if (string.IsNullOrEmpty(_cachedStationId))
+                {
+                    _cachedStationId = AppMeta.AsNoTracking().FirstOrDefault(m => m.Key == "Sync.StationId")?.Value ?? "";
+                }
+                if (string.IsNullOrEmpty(_cachedMachineId))
+                {
+                    _cachedMachineId = AppMeta.AsNoTracking().FirstOrDefault(m => m.Key == "Sync.MachineId")?.Value ?? "";
+                }
             }
             log.StationId = string.IsNullOrEmpty(_cachedStationId) ? null : _cachedStationId;
             log.MachineId = string.IsNullOrEmpty(_cachedMachineId) ? null : _cachedMachineId;

@@ -299,6 +299,8 @@ public class StationPairingService
         currentSettings.SupabaseUrl = payload.supabase_url.Trim();
         currentSettings.SupabaseApiKey = payload.supabase_api_key.Trim();
         currentSettings.SyncEnabled = true;
+        currentSettings.RequiresReRegistration = false;
+        currentSettings.IdentityDiagnostic = null;
 
         await _configService.SaveSettingsAsync(currentSettings);
         _logger.Information("Machine {MachineId} successfully paired to station {StationId} as Secondary PC", currentSettings.MachineId, payload.station_id);

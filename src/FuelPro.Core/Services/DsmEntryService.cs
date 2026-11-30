@@ -118,10 +118,80 @@ public class DsmEntryService
         List<DsmPersonalDebtor>? personalDebtors = null,
         List<KhandharePetroleumEntry>? khandharePetroleumEntries = null,
         List<DsmQrPaymentEntry>? qrPayments = null,
-        IEnumerable<int>? connectedPumpIds = null)
+        IEnumerable<int>? connectedPumpIds = null,
+        bool suppressChangeNotification = false)
     {
+        var syncCoordinator = _serviceProvider.GetService<ISyncSaveCoordinator>();
+        IAsyncDisposable? saveScope = null;
         try
         {
+            if (syncCoordinator != null)
+            {
+                saveScope = await syncCoordinator.BeginSaveScopeAsync();
+            }
+
+            // Resolve a single compatible scoped DbContext so primary, child, recalculation,
+            // connected slave entries, and orphan cleanups commit atomically in one transaction.
+            using var txScope = _serviceProvider.CreateScope();
+            var atomicContext = ResolveAtomicDbContext(txScope.ServiceProvider);
+            if (atomicContext != null)
+            {
+                await using var tx = await atomicContext.Database.BeginTransactionAsync();
+                try
+                {
+                    var txResult = await SaveCompleteEntryWithContextAsync(
+                        atomicContext,
+                        date, shiftType, dsmName, pumpId,
+                        nozzleReadings, payment, debits, testingEntries, expenses, cashDenominations,
+                        connectedPumpId, existingEntryId, startTime, endTime,
+                        personalDebtors, khandharePetroleumEntries, qrPayments, connectedPumpIds);
+
+                    if (!txResult.Success || txResult.Data == null)
+                    {
+                        await tx.RollbackAsync();
+                        return txResult;
+                    }
+
+                    await tx.CommitAsync();
+
+                    var committedId = txResult.Data.DsmEntryId;
+                    var reloaded = await atomicContext.Set<DsmEntry>()
+                        .AsNoTracking()
+                        .Include(e => e.NozzleReadings)
+                        .Include(e => e.PaymentCollection)
+                            .ThenInclude(p => p!.Items)
+                        .Include(e => e.DebitEntries)
+                        .Include(e => e.TestingEntries)
+                        .Include(e => e.Expenses)
+                        .Include(e => e.CashDenominations)
+                        .Include(e => e.PersonalDebtors)
+                        .Include(e => e.KhandharePetroleumEntries)
+                        .Include(e => e.QrPayments)
+                        .Include(e => e.Shift)
+                        .FirstOrDefaultAsync(e => e.DsmEntryId == committedId);
+
+                    var committedEntry = reloaded ?? txResult.Data;
+                    if (committedEntry.TestingEntries == null)
+                    {
+                        committedEntry.TestingEntries = testingEntries;
+                    }
+
+                    _logger.Information("DSM entry saved atomically: DsmEntryId={Id}, DsmName={DsmName}, Pump={PumpId}",
+                        committedId, dsmName, pumpId);
+                    if (!suppressChangeNotification)
+                    {
+                        RaiseDsmEntryChanged();
+                    }
+                    return Result<DsmEntry>.Ok(committedEntry);
+                }
+                catch
+                {
+                    await tx.RollbackAsync();
+                    throw;
+                }
+            }
+
+            // Fallback path for repository-mocked unit tests without an EF DbContext
             // 1. Resolve effective connected pumps with backward-compatible fallback
             List<int> effectiveConnectedPumps;
             var resolvedFromInput = PumpConnectionConfiguration.ResolveEffectiveConnectedPumpIds(connectedPumpId, null, connectedPumpIds)
@@ -503,7 +573,10 @@ public class DsmEntryService
             }
 
             _logger.Information("DSM entry saved successfully: {DsmName} Pump {PumpId} with {SlaveCount} slaves", dsmName, pumpId, effectiveConnectedPumps.Count);
-            RaiseDsmEntryChanged();
+            if (!suppressChangeNotification)
+            {
+                RaiseDsmEntryChanged();
+            }
 
             var finalReload = await _dsmRepo.GetFullEntryAsync(savedEntry.DsmEntryId);
             var returnEntry = finalReload.Success && finalReload.Data != null ? finalReload.Data : savedEntry;
@@ -524,6 +597,26 @@ public class DsmEntryService
             _logger.Error(ex, "Failed to save complete DSM entry");
             return Result<DsmEntry>.Fail($"Failed to save DSM entry: {ex.Message}");
         }
+        finally
+        {
+            if (saveScope != null)
+            {
+                await saveScope.DisposeAsync();
+            }
+        }
+    }
+
+    private DbContext? ResolveAtomicDbContext(IServiceProvider scopedProvider)
+    {
+        var ctx = scopedProvider.GetService<DbContext>();
+        if (ctx != null) return ctx;
+
+        if (_dsmRepo is IDbContextAccessor accessor)
+        {
+            return scopedProvider.GetService(accessor.CurrentDbContext.GetType()) as DbContext;
+        }
+
+        return null;
     }
 
     /// <summary>
@@ -1014,25 +1107,37 @@ public class DsmEntryService
                 existingPayment.PetroCardBatchMorning = payment.PetroCardBatchMorning;
                 existingPayment.PetroCardTidNight = payment.PetroCardTidNight;
                 existingPayment.PetroCardBatchNight = payment.PetroCardBatchNight;
-                existingPayment.DynamicItemsJson = payment.DynamicItemsJson;
+                var serializedJson = payment.Items != null && payment.Items.Count > 0
+                    ? PaymentCollection.SerializeDynamicItemsJson(payment.Items)
+                    : (string.IsNullOrWhiteSpace(payment.DynamicItemsJson) ? null : payment.DynamicItemsJson);
+                existingPayment.DynamicItemsJson = serializedJson;
+                payment.DynamicItemsJson = serializedJson;
 
                 var existingItems = await context.Set<PaymentCollectionItem>()
                     .Where(i => i.PaymentId == existingPayment.PaymentId)
+                    .OrderBy(i => i.Id)
                     .ToListAsync();
-                context.Set<PaymentCollectionItem>().RemoveRange(existingItems);
-                if (payment.Items != null && payment.Items.Count > 0)
-                {
-                    foreach (var item in payment.Items)
+                PaymentCollection.ReconcileItems(
+                    existingItems,
+                    payment.Items,
+                    existingPayment.PaymentId,
+                    added =>
                     {
-                        item.PaymentId = existingPayment.PaymentId;
-                        item.PaymentCollection = existingPayment;
-                        context.Set<PaymentCollectionItem>().Add(item);
-                    }
-                }
+                        added.PaymentCollection = existingPayment;
+                        context.Set<PaymentCollectionItem>().Add(added);
+                    },
+                    removed =>
+                    {
+                        context.Set<PaymentCollectionItem>().Remove(removed);
+                    });
             }
             else
             {
                 payment.DsmEntryId = savedEntryId;
+                if (payment.Items != null && payment.Items.Count > 0)
+                {
+                    payment.DynamicItemsJson = PaymentCollection.SerializeDynamicItemsJson(payment.Items);
+                }
                 context.Set<PaymentCollection>().Add(payment);
             }
 
@@ -1374,7 +1479,6 @@ public class DsmEntryService
             await PropagateNozzleReadingsWithContextAsync(context, date, shiftType);
 
             _logger.Information("DSM entry saved successfully via transaction context: {DsmName} Pump {PumpId} with {SlaveCount} slaves", dsmName, pumpId, effectiveConnectedPumps.Count);
-            RaiseDsmEntryChanged();
             return Result<DsmEntry>.Ok(entry);
         }
         catch (DbUpdateException)

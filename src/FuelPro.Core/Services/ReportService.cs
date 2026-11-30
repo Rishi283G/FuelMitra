@@ -260,25 +260,18 @@ public class ReportService : IReportService
         dto.PetroCardNight = petroCardNight;
 
         double shiftPetroTotal = summaryRows.Sum(r => r.PetroCardTotal);
-        if (petroCard == 0 && shiftPetroTotal > 0)
+        if (shiftPetroTotal > 0)
         {
             petroCard = shiftPetroTotal;
-            dto.PetroCardMorning = summaryRows.Sum(r => r.PetroCardMorning);
+            dto.PetroCardMorning = summaryRows.Sum(r => r.PetroCardMorning + r.PetroCardDay);
             dto.PetroCardNight = summaryRows.Sum(r => r.PetroCardNight);
         }
 
         // Debtor repayments excluded from operational sales totals per client specification
-        double finalCashDeposit = dto.Cash1.GrandTotal;
-        double finalCashInHand = dto.Cash2.GrandTotal;
-        if (finalCashInHand == 0)
-        {
-            double summaryCashInHand = summaryRows.Sum(r => r.CashInHand);
-            if (summaryCashInHand > 0)
-            {
-                finalCashInHand = summaryCashInHand;
-                dto.Cash2.GrandTotal = finalCashInHand;
-            }
-        }
+        double finalCashDeposit = ResolveEffectiveCash1Total(entriesList, dto.Cash1.GrandTotal);
+        dto.Cash1.GrandTotal = finalCashDeposit;
+        double finalCashInHand = ResolveEffectiveCash2Total(entriesList, summaryRows, dto.Cash2.GrandTotal);
+        dto.Cash2.GrandTotal = finalCashInHand;
         double finalPhonePeMorning = phonePeMorning;
         double finalPhonePeNight = phonePeNight;
         double finalCreditCardMorning = creditCardMorning;
@@ -456,8 +449,8 @@ public class ReportService : IReportService
             }
         }
 
-        double shiftPineLabs = summaryRows.Sum(r => r.PineLabsCard);
-        if (shiftPineLabs > 0 && !allColTypes.Any(t => t.IsActive && (t.Code?.Contains("PINELAB", StringComparison.OrdinalIgnoreCase) == true || t.DisplayName?.Contains("Pine", StringComparison.OrdinalIgnoreCase) == true)))
+        double shiftPineLabs = ReportReconciliationHelper.ComputeDsmPineLabTotal(summaryRows);
+        if (shiftPineLabs > 0 && !allColTypes.Any(t => t.IsActive && ReportReconciliationHelper.IsPineLabCollectionType(t)))
         {
             breakdownList.Add(new CollectionCategoryDto
             {
@@ -509,15 +502,16 @@ public class ReportService : IReportService
         foreach (var t in dynamicActiveTypes)
         {
             var cleanTCode = t.Code?.Replace("_", "")?.Replace(" ", "") ?? "";
+            bool isPineLabType = ReportReconciliationHelper.IsPineLabCollectionType(t);
             double sum = entryDynamicItems
                 .Where(i => string.Equals(i.CollectionTypeCode, t.Code, StringComparison.OrdinalIgnoreCase) ||
                             string.Equals(i.CollectionTypeCode?.Replace("_", "")?.Replace(" ", ""), cleanTCode, StringComparison.OrdinalIgnoreCase) ||
-                            (cleanTCode.Contains("PINELAB") && (PaymentCollection.NormalizeCollectionTypeCode(i.CollectionTypeCode) == "PINELABS_CARD" || (i.CollectionTypeCode?.ToUpperInvariant().Replace("_", "").Replace(" ", "").Contains("PINELAB") ?? false))))
+                            (isPineLabType && (PaymentCollection.NormalizeCollectionTypeCode(i.CollectionTypeCode) == "PINELABS_CARD" || ReportReconciliationHelper.IsPineLabCodeOrName(i.CollectionTypeCode))))
                 .Sum(x => x.Amount);
 
-            if (cleanTCode.Contains("PINELAB"))
+            if (isPineLabType)
             {
-                double summaryPine = summaryRows.Sum(r => r.PineLabsCard);
+                double summaryPine = ReportReconciliationHelper.ComputeDsmPineLabTotal(summaryRows);
                 bool hasCompleteSummary = summaryRows.Count >= entriesList.Count && summaryRows.Count > 0;
 
                 if (summaryPine > 0)
@@ -640,14 +634,7 @@ public class ReportService : IReportService
         dto.CollectionBreakdown = breakdownList;
         dto.CollectionTypes = allColTypes;
 
-
-        dto.GrandTotalSaleAmount = dto.DsrTotalFuelAmount + dto.OilDefSalesTotal;
-        dto.ActualCollection = dto.CollectionBreakdown.Where(c => c.Category != "DSM Short" && !c.IsInformational && !c.Category.EndsWith("Testing", StringComparison.OrdinalIgnoreCase) && !string.Equals(c.Category, "Others", StringComparison.OrdinalIgnoreCase) && !string.Equals(c.Category, "Other", StringComparison.OrdinalIgnoreCase)).Sum(c => c.Amount);
-        dto.ExpectedCollection = dto.DsrTotalFuelAmount + dto.OilDefSalesTotal;
-        double rawDiff = dto.ActualCollection - dto.ExpectedCollection;
-        dto.Difference = Math.Abs(rawDiff) < 0.005 ? 0 : rawDiff;
-        dto.IsBalanced = Math.Abs(dto.Difference) < 0.01;
-        dto.BalancedStatus = dto.IsBalanced ? "Balanced" : (dto.Difference < 0 ? "Short" : "Excess");
+        ReportReconciliationHelper.EnsureShiftReportReconciliationParity(dto);
 
         var personalDebtorsList = new List<DsmPersonalDebtorPrintDto>();
         foreach (var e in entriesList)
@@ -778,12 +765,9 @@ public class ReportService : IReportService
 
         // 3. Cash Summary (Table B)
         dto.Cash1 = _aggregation.AggregateCash(todayEntries, "Cash1");
+        dto.Cash1.GrandTotal = ResolveEffectiveCash1Total(todayEntries, dto.Cash1.GrandTotal);
         dto.Cash2 = _aggregation.AggregateCash(todayEntries, "Cash2");
-        double dayCashInHand = summaryRows.Sum(r => r.CashInHand);
-        if (dto.Cash2.GrandTotal == 0 && dayCashInHand > 0)
-        {
-            dto.Cash2.GrandTotal = dayCashInHand;
-        }
+        dto.Cash2.GrandTotal = ResolveEffectiveCash2Total(todayEntries, summaryRows, dto.Cash2.GrandTotal);
         dto.Cash3 = _aggregation.AggregateCash(todayEntries, "Cash3");
 
         // 4. Debtors (Table C)
@@ -942,7 +926,7 @@ public class ReportService : IReportService
         double finalCreditCardNight = creditCardNight;
         double finalPetroCard = petroCardMorning + petroCardDay + petroCardNight;
         double dayPetroTotal = summaryRows.Sum(r => r.PetroCardTotal);
-        if (finalPetroCard == 0 && dayPetroTotal > 0)
+        if (dayPetroTotal > 0)
         {
             finalPetroCard = dayPetroTotal;
             petroCardMorning = summaryRows.Sum(r => r.PetroCardMorning);
@@ -1096,8 +1080,8 @@ public class ReportService : IReportService
             }
         }
 
-        double dayPineLabs = summaryRows.Sum(r => r.PineLabsCard);
-        if (dayPineLabs > 0 && !allColTypes.Any(t => t.IsActive && (t.Code?.Contains("PINELAB", StringComparison.OrdinalIgnoreCase) == true || t.DisplayName?.Contains("Pine", StringComparison.OrdinalIgnoreCase) == true)))
+        double dayPineLabs = ReportReconciliationHelper.ComputeDsmPineLabTotal(summaryRows);
+        if (dayPineLabs > 0 && !allColTypes.Any(t => t.IsActive && ReportReconciliationHelper.IsPineLabCollectionType(t)))
         {
             dayBreakdown.Add(new CollectionCategoryDto
             {
@@ -1109,10 +1093,9 @@ public class ReportService : IReportService
 
         if (pcActive)
         {
-            double pcTotal = dto.PetroCardMorning + dto.PetroCardNight;
-            if (pcTotal == 0) pcTotal = summaryRows.Sum(r => r.PetroCardTotal);
-            double basePc = petroCardMorning + petroCardDay + petroCardNight;
-            if (basePc == 0) basePc = pcTotal;
+            double pcTotal = summaryRows.Sum(r => r.PetroCardTotal);
+            if (pcTotal == 0) pcTotal = dto.PetroCardMorning + dto.PetroCardNight;
+            double basePc = pcTotal > 0 ? pcTotal : (petroCardMorning + petroCardDay + petroCardNight);
             if (pcTotal > 0 || dto.PetroCardRepayments > 0 || pcType != null)
             {
                 dayBreakdown.Add(new() { Category = pcName, Amount = pcTotal, BaseAmount = basePc, RecoveryAmount = dto.PetroCardRepayments });
@@ -1147,15 +1130,16 @@ public class ReportService : IReportService
         foreach (var t in dynamicActiveTypesDay)
         {
             var cleanTCode = t.Code?.Replace("_", "")?.Replace(" ", "") ?? "";
+            bool isPineLabType = ReportReconciliationHelper.IsPineLabCollectionType(t);
             double sum = todayDynamicItems
                 .Where(i => string.Equals(i.CollectionTypeCode, t.Code, StringComparison.OrdinalIgnoreCase) ||
                             string.Equals(i.CollectionTypeCode?.Replace("_", "")?.Replace(" ", ""), cleanTCode, StringComparison.OrdinalIgnoreCase) ||
-                            (cleanTCode.Contains("PINELAB") && (PaymentCollection.NormalizeCollectionTypeCode(i.CollectionTypeCode) == "PINELABS_CARD" || (i.CollectionTypeCode?.ToUpperInvariant().Replace("_", "").Replace(" ", "").Contains("PINELAB") ?? false))))
+                            (isPineLabType && (PaymentCollection.NormalizeCollectionTypeCode(i.CollectionTypeCode) == "PINELABS_CARD" || ReportReconciliationHelper.IsPineLabCodeOrName(i.CollectionTypeCode))))
                 .Sum(x => x.Amount);
 
-            if (cleanTCode.Contains("PINELAB"))
+            if (isPineLabType)
             {
-                double summaryPine = summaryRows.Sum(r => r.PineLabsCard);
+                double summaryPine = ReportReconciliationHelper.ComputeDsmPineLabTotal(summaryRows);
                 bool hasCompleteSummary = summaryRows.Count >= todayEntries.Count && summaryRows.Count > 0;
 
                 if (summaryPine > 0)
@@ -1280,13 +1264,7 @@ public class ReportService : IReportService
         dto.CollectionTypes = allColTypes;
 
         // 12. Final Reconciliation
-        dto.GrandTotalSaleAmount = dto.DsrTotalFuelAmount + dto.OilDefSalesTotal;
-        dto.ActualCollection = dto.CollectionBreakdown.Where(c => c.Category != "DSM Short" && !c.IsInformational && !c.Category.EndsWith("Testing", StringComparison.OrdinalIgnoreCase) && !string.Equals(c.Category, "Others", StringComparison.OrdinalIgnoreCase) && !string.Equals(c.Category, "Other", StringComparison.OrdinalIgnoreCase)).Sum(c => c.Amount);
-        dto.ExpectedCollection = dto.DsrTotalFuelAmount + dto.OilDefSalesTotal;
-        double rawDiff = dto.ActualCollection - dto.ExpectedCollection;
-        dto.Difference = Math.Abs(rawDiff) < 0.005 ? 0 : rawDiff;
-        dto.IsBalanced = Math.Abs(dto.Difference) < 0.01;
-        dto.BalancedStatus = dto.IsBalanced ? "Balanced" : (dto.Difference < 0 ? "Short" : "Excess");
+        ReportReconciliationHelper.EnsureDayReportReconciliationParity(dto);
 
         var dayPersonalDebtorsList = new List<DsmPersonalDebtorPrintDto>();
         foreach (var e in todayEntries)
@@ -1465,29 +1443,110 @@ public class ReportService : IReportService
             || string.Equals(mode, "Petro Card", StringComparison.OrdinalIgnoreCase);
     }
 
+    private static double ResolveEffectiveCash1Total(List<DsmEntry> entries, double aggregateCash1GrandTotal)
+    {
+        if (entries == null || entries.Count == 0) return aggregateCash1GrandTotal;
+        double perEntryTotal = entries.Sum(e =>
+        {
+            double entryDenom = e.CashDenominations?
+                .Where(c => c.CashType == "Cash1")
+                .Sum(c => c.TotalAmount) ?? 0;
+            return entryDenom > 0 ? entryDenom : (e.PaymentCollection?.CashDeposit ?? 0);
+        });
+        return Math.Max(aggregateCash1GrandTotal, perEntryTotal);
+    }
+
+    private static double ResolveEffectiveCash2Total(List<DsmEntry> entries, List<DsmSummaryRowDto> summaryRows, double aggregateCash2GrandTotal)
+    {
+        if (entries == null || entries.Count == 0) return aggregateCash2GrandTotal;
+        var remainingRows = summaryRows != null ? new List<DsmSummaryRowDto>(summaryRows) : new List<DsmSummaryRowDto>();
+        double total = 0;
+
+        foreach (var entry in entries)
+        {
+            double entryDenom = entry.CashDenominations?
+                .Where(c => c.CashType == "Cash2")
+                .Sum(c => c.TotalAmount) ?? 0;
+
+            DsmSummaryRowDto? matchedRow = null;
+            if (!entry.ReconciledToPumpId.HasValue)
+            {
+                int idx = remainingRows.FindIndex(r =>
+                    string.Equals((r.DsmName ?? "").Trim(), (entry.DsmName ?? "").Trim(), StringComparison.OrdinalIgnoreCase) &&
+                    r.PumpId == entry.PumpId &&
+                    (!r.ShiftDate.HasValue || entry.Shift == null || r.ShiftDate.Value.Date == entry.Shift.ShiftDate.Date));
+                if (idx >= 0)
+                {
+                    matchedRow = remainingRows[idx];
+                    remainingRows.RemoveAt(idx);
+                }
+            }
+
+            if (entryDenom > 0)
+            {
+                total += entryDenom;
+            }
+            else if (matchedRow != null && matchedRow.CashInHand > 0)
+            {
+                total += matchedRow.CashInHand;
+            }
+        }
+
+        if (total > 0)
+        {
+            return Math.Max(aggregateCash2GrandTotal, total);
+        }
+
+        return aggregateCash2GrandTotal > 0
+            ? aggregateCash2GrandTotal
+            : (summaryRows?.Sum(r => r.CashInHand) ?? 0);
+    }
+
     public static List<DsmEntry> MergeConnectedPumpEntries(List<DsmEntry> entries)
     {
         if (entries == null || entries.Count == 0) return new List<DsmEntry>();
 
         var primaryEntries = entries.Where(e => !e.ReconciledToPumpId.HasValue).OrderBy(e => e.DsmEntryId).ToList();
         var slaveEntries = entries.Where(e => e.ReconciledToPumpId.HasValue).ToList();
-        var allPrimaryIds = new HashSet<int>(primaryEntries.Select(p => p.DsmEntryId));
         var usedSlaveIds = new HashSet<int>();
         var mergedEntries = new List<DsmEntry>();
+
+        static bool IsOperatorCompatible(string? a, string? b) =>
+            string.IsNullOrWhiteSpace(a) || string.IsNullOrWhiteSpace(b)
+            || string.Equals(a.Trim(), b.Trim(), StringComparison.OrdinalIgnoreCase);
 
         foreach (var primary in primaryEntries)
         {
             var primaryConnectedPumps = primary.GetEffectiveConnectedPumpIds();
+
+            bool IsClaimedByDifferentPrimary(DsmEntry slave)
+            {
+                if (!slave.ReconciledToPumpId.HasValue) return false;
+                int reconId = slave.ReconciledToPumpId.Value;
+                if (reconId == primary.DsmEntryId || reconId == primary.PumpId) return false;
+
+                return primaryEntries.Any(other =>
+                    other.DsmEntryId != primary.DsmEntryId
+                    && (other.ShiftId == slave.ShiftId || other.ShiftId == 0 || slave.ShiftId == 0)
+                    && IsOperatorCompatible(slave.DsmName, other.DsmName)
+                    && (other.DsmEntryId == reconId || other.PumpId == reconId));
+            }
+
             var connectedSlaves = slaveEntries
                 .Where(s => !usedSlaveIds.Contains(s.DsmEntryId)
                     && (s.ShiftId == primary.ShiftId || primary.ShiftId == 0 || s.ShiftId == 0)
+                    && !IsClaimedByDifferentPrimary(s)
                     && (s.ReconciledToPumpId == primary.DsmEntryId
-                        || (!allPrimaryIds.Contains(s.ReconciledToPumpId!.Value)
-                            && string.Equals((s.DsmName ?? "").Trim(), (primary.DsmName ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
+                        || (IsOperatorCompatible(s.DsmName, primary.DsmName)
                             && (primaryConnectedPumps.Contains(s.PumpId)
                                 || (primary.ConnectedPumpId.HasValue && s.PumpId == primary.ConnectedPumpId.Value)
-                                || (s.ReconciledToPumpId == primary.PumpId)))))
-                .OrderBy(s => s.ReconciledToPumpId == primary.DsmEntryId ? 0 : 1)
+                                || s.ReconciledToPumpId == primary.PumpId))))
+                .OrderBy(s =>
+                {
+                    if (s.ReconciledToPumpId == primary.DsmEntryId) return 0;
+                    if (s.ReconciledToPumpId == primary.PumpId) return 1;
+                    return 2;
+                })
                 .ThenBy(s => s.DsmEntryId)
                 .ToList();
 

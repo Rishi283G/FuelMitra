@@ -23,12 +23,18 @@ namespace FuelPro.Tests;
 public class ReleasePackageSmokeTests : IDisposable
 {
     private readonly List<string> _tempFiles = new();
+    private readonly List<string> _tempDirs = new();
 
     public void Dispose()
     {
         foreach (var file in _tempFiles)
         {
             try { if (File.Exists(file)) File.Delete(file); } catch { }
+        }
+
+        foreach (var dir in _tempDirs)
+        {
+            try { if (Directory.Exists(dir)) Directory.Delete(dir, recursive: true); } catch { }
         }
     }
 
@@ -82,6 +88,8 @@ public class ReleasePackageSmokeTests : IDisposable
 
         string[] allowedVersions =
         [
+            "1.3.75.0",
+            "1.3.74.0",
             "1.3.73.0",
             "1.3.72.0",
             "1.3.71.0",
@@ -376,18 +384,37 @@ public class ReleasePackageSmokeTests : IDisposable
     [Fact]
     public void StartupDI_Resolves_StationPairingService_And_SupabaseHttpClient()
     {
-        var services = new ServiceCollection();
-        typeof(FuelPro.UI.App).GetProperty("DbPath", BindingFlags.Public | BindingFlags.Static)!.SetValue(null, "DataSource=:memory:");
-        FuelPro.UI.App.ConfigureServices(services);
-        using var sp = services.BuildServiceProvider(new ServiceProviderOptions { ValidateOnBuild = true });
+        var tempAppDataDir = Path.Combine(Path.GetTempPath(), $"pyrosync_di_smoke_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempAppDataDir);
+        _tempDirs.Add(tempAppDataDir);
 
-        var httpClient = sp.GetRequiredService<FuelPro.Sync.SupabaseHttpClient>();
-        Assert.NotNull(httpClient);
+        var dbPathProperty = typeof(FuelPro.UI.App).GetProperty("DbPath", BindingFlags.Public | BindingFlags.Static)!;
+        var originalDbPath = dbPathProperty.GetValue(null);
 
-        var pairingService = sp.GetRequiredService<FuelPro.Sync.StationPairingService>();
-        Assert.NotNull(pairingService);
+        try
+        {
+            var services = new ServiceCollection();
+            dbPathProperty.SetValue(null, Path.Combine(tempAppDataDir, "fuelPro.db"));
+            FuelPro.UI.App.ConfigureServices(services);
+            using var sp = services.BuildServiceProvider(new ServiceProviderOptions { ValidateOnBuild = true });
 
-        var syncEngine = sp.GetRequiredService<FuelPro.Sync.SyncEngine>();
-        Assert.NotNull(syncEngine);
+            var identityProvider = sp.GetRequiredService<FuelPro.Sync.Security.IInstallationIdentityProvider>();
+            Assert.NotNull(identityProvider);
+
+            var httpClient = sp.GetRequiredService<FuelPro.Sync.SupabaseHttpClient>();
+            Assert.NotNull(httpClient);
+
+            var pairingService = sp.GetRequiredService<FuelPro.Sync.StationPairingService>();
+            Assert.NotNull(pairingService);
+
+            var syncEngine = sp.GetRequiredService<FuelPro.Sync.SyncEngine>();
+            Assert.NotNull(syncEngine);
+        }
+        finally
+        {
+            dbPathProperty.SetValue(null, originalDbPath);
+        }
+
+        Assert.Equal(originalDbPath, dbPathProperty.GetValue(null));
     }
 }

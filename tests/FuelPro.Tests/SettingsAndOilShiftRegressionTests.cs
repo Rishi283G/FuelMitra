@@ -46,7 +46,30 @@ public class SettingsAndOilShiftRegressionTests : IDisposable
         var finCalc = new FinancialCalculationService(context);
         var shiftRepo = new ShiftRepository(context);
         var shiftCycle = new ShiftCycleService();
-        return new OilDefDailyLogViewModel(context, finCalc, shiftRepo, shiftCycle);
+
+        if (!context.Users.Any(u => u.Username == "test_manager"))
+        {
+            context.Users.Add(new User
+            {
+                Username = "test_manager",
+                Role = "Manager",
+                PinHash = BCrypt.Net.BCrypt.HashPassword("1234"),
+                IsActive = true
+            });
+            context.SaveChanges();
+        }
+
+        var authService = new AuthService(new UserRepository(context));
+        authService.LoginAsync("test_manager", "1234").GetAwaiter().GetResult();
+
+        return new OilDefDailyLogViewModel(
+            context,
+            finCalc,
+            shiftRepo,
+            shiftCycle,
+            authService,
+            new OilDefManagementService(authService),
+            autoInit: false);
     }
 
     [Fact]

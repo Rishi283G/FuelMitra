@@ -4,6 +4,7 @@ import {
   getTodayYMD,
   formatYMDForDisplay,
   parseAssignmentTimestamp,
+  resolveActiveAssignments,
   selectLatestActiveAssignment,
   type CandidateAssignment,
 } from './dateUtils';
@@ -221,6 +222,42 @@ describe('dateUtils — PyroSync DSM PWA Date Hardening', () => {
       const selected = selectLatestActiveAssignment(assignments, 'RASHTRA-74A837');
       expect(selected?.SyncGuid).toBe('target-station-guid');
       expect(selected?.station_id).toBe('RASHTRA-74A837');
+    });
+
+    it('resolves multiple co-active pump rows for same shift & date and stringified ConnectedPumpIdsJson', () => {
+      const assignments: CandidateAssignment[] = [
+        {
+          SyncGuid: 'stale-day-pump-2',
+          station_id: 'MITALI-1',
+          AssignedDate: '2026-11-26T08:00:00',
+          ShiftType: 'A',
+          IsActive: true,
+          PumpId: 2,
+        },
+        {
+          SyncGuid: 'nirjala-pump-5',
+          station_id: ' mitali-1 ',
+          AssignedDate: '2026-11-28T09:00:00',
+          ShiftType: 'A',
+          IsActive: true,
+          PumpId: 5,
+          ConnectedPumpIdsJson: '["6"]',
+        },
+        {
+          SyncGuid: 'nirjala-pump-6-separate-row',
+          station_id: 'MITALI-1',
+          AssignedDate: '2026-11-28T08:55:00',
+          ShiftType: 'A',
+          IsActive: true,
+          PumpId: 6,
+        },
+      ];
+
+      const resolved = resolveActiveAssignments(assignments, 'MITALI-1');
+      expect(resolved).not.toBeNull();
+      expect(resolved?.primary.PumpId).toBe(5);
+      expect(resolved?.connectedPumps).toEqual([6]);
+      expect(resolved?.coActiveAssignments.map((a) => a.SyncGuid)).not.toContain('stale-day-pump-2');
     });
   });
 });

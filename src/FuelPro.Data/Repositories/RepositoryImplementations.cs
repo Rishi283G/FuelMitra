@@ -328,12 +328,14 @@ public class ShiftRepository : IShiftRepository
     }
 }
 
-public class DsmEntryRepository : IDsmEntryRepository
+public class DsmEntryRepository : IDsmEntryRepository, FuelPro.Core.Services.IDbContextAccessor
 {
     private readonly FuelProDbContext _context;
     private readonly ILogger _logger = Log.ForContext<DsmEntryRepository>();
 
     public DsmEntryRepository(FuelProDbContext context) => _context = context;
+
+    DbContext FuelPro.Core.Services.IDbContextAccessor.CurrentDbContext => _context;
 
     public async Task<Result<DsmEntry>> GetByIdAsync(int dsmEntryId)
     {
@@ -426,7 +428,11 @@ public class DsmEntryRepository : IDsmEntryRepository
                 var existing = await _context.DsmEntries.FindAsync(entry.DsmEntryId);
                 if (existing != null)
                 {
+                    var originalCreatedAt = existing.CreatedAt;
+                    var originalIsReconciled = existing.IsReconciled;
                     _context.Entry(existing).CurrentValues.SetValues(entry);
+                    existing.CreatedAt = originalCreatedAt;
+                    existing.IsReconciled = originalIsReconciled;
                     entry = existing;
                 }
                 else
@@ -850,6 +856,26 @@ public class PaymentRepository : IPaymentRepository
         try
         {
             payment.DsmEntry = null;
+
+            // Detach any stale tracked PaymentCollection / PaymentCollectionItem entities for this DSM entry
+            // so concurrent background sync updates in SQLite cannot raise DbUpdateConcurrencyException.
+            var staleCollections = _context.ChangeTracker.Entries<PaymentCollection>()
+                .Where(e => e.Entity.DsmEntryId == payment.DsmEntryId)
+                .ToList();
+            var trackedPaymentIds = staleCollections.Select(e => e.Entity.PaymentId).Where(id => id > 0).ToHashSet();
+            if (payment.PaymentId > 0) trackedPaymentIds.Add(payment.PaymentId);
+
+            foreach (var staleItemEntry in _context.ChangeTracker.Entries<PaymentCollectionItem>()
+                         .Where(e => trackedPaymentIds.Contains(e.Entity.PaymentId) || staleCollections.Any(c => ReferenceEquals(e.Entity.PaymentCollection, c.Entity)))
+                         .ToList())
+            {
+                staleItemEntry.State = EntityState.Detached;
+            }
+            foreach (var staleCollEntry in staleCollections)
+            {
+                staleCollEntry.State = EntityState.Detached;
+            }
+
             var existing = await _context.PaymentCollections
                 .Include(p => p.Items)
                 .FirstOrDefaultAsync(p => p.DsmEntryId == payment.DsmEntryId);
@@ -897,54 +923,33 @@ public class PaymentRepository : IPaymentRepository
                 existing.PhonePeTidNight = payment.PhonePeTidNight;
                 existing.PhonePeBatchNight = payment.PhonePeBatchNight;
 
-                // Synchronize dynamic collection items & DynamicItemsJson
-                if (payment.Items != null && payment.Items.Count > 0)
-                {
-                    var json = Newtonsoft.Json.JsonConvert.SerializeObject(payment.Items.Select(i => new
-                    {
-                        i.CollectionTypeCode,
-                        i.Amount,
-                        i.Tid,
-                        i.Batch,
-                        i.Slot,
-                        i.Otp
-                    }));
-                    existing.DynamicItemsJson = json;
-                    payment.DynamicItemsJson = json;
-                }
-                else
-                {
-                    existing.DynamicItemsJson = null;
-                }
+                // Synchronize dynamic collection items & DynamicItemsJson preserving TransactionId + IsSyntheticSummary
+                var serializedJson = payment.Items != null && payment.Items.Count > 0
+                    ? PaymentCollection.SerializeDynamicItemsJson(payment.Items)
+                    : (string.IsNullOrWhiteSpace(payment.DynamicItemsJson) ? null : payment.DynamicItemsJson);
+                existing.DynamicItemsJson = serializedJson;
+                payment.DynamicItemsJson = serializedJson;
 
-                if (existing.Items != null && existing.Items.Count > 0)
-                {
-                    _context.PaymentCollectionItems.RemoveRange(existing.Items);
-                    existing.Items.Clear();
-                }
-                if (payment.Items != null && payment.Items.Count > 0)
-                {
-                    foreach (var item in payment.Items)
+                var existingItemsSnapshot = existing.Items?.ToList() ?? new List<PaymentCollectionItem>();
+                PaymentCollection.ReconcileItems(
+                    existingItemsSnapshot,
+                    payment.Items,
+                    existing.PaymentId,
+                    added =>
                     {
-                        item.PaymentId = existing.PaymentId;
-                        item.PaymentCollection = existing;
-                        existing.Items.Add(item);
-                    }
-                }
+                        added.PaymentCollection = existing;
+                        _context.PaymentCollectionItems.Add(added);
+                    },
+                    removed =>
+                    {
+                        _context.PaymentCollectionItems.Remove(removed);
+                    });
             }
             else
             {
-                if (payment.Items != null && payment.Items.Count > 0 && string.IsNullOrEmpty(payment.DynamicItemsJson))
+                if (payment.Items != null && payment.Items.Count > 0)
                 {
-                    payment.DynamicItemsJson = Newtonsoft.Json.JsonConvert.SerializeObject(payment.Items.Select(i => new
-                    {
-                        i.CollectionTypeCode,
-                        i.Amount,
-                        i.Tid,
-                        i.Batch,
-                        i.Slot,
-                        i.Otp
-                    }));
+                    payment.DynamicItemsJson = PaymentCollection.SerializeDynamicItemsJson(payment.Items);
                 }
                 _context.PaymentCollections.Add(payment);
             }

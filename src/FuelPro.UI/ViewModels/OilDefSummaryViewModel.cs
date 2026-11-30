@@ -4,6 +4,7 @@ using FuelPro.Core.Models;
 using FuelPro.Core.Services;
 using FuelPro.Core.DTOs;
 using FuelPro.Data;
+using FuelPro.Data.Services;
 using FuelPro.UI.Printing;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
@@ -26,8 +27,16 @@ public partial class OilDefSummaryViewModel : ObservableObject, IDisposable
     private readonly IFinancialCalculationService _financialCalcService;
     private readonly PrintService _printService;
     private readonly ExcelExportService _excelExportService;
+    private readonly AuthService? _authService;
+    private readonly IOilDefManagementService _managementService;
     private readonly System.Threading.SemaphoreSlim _dbLock = new(1, 1);
     private bool _isApplyingPreset;
+
+    /// <summary>
+    /// True only for authenticated Admin/Manager/Developer users. Owners and unauthenticated sessions are strictly read-only.
+    /// </summary>
+    public bool CanManageOilDef => _authService?.CanManageOilDef ?? false;
+    public bool IsReadOnlyMode => !CanManageOilDef;
 
     [ObservableProperty] private DateTime _startDate = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
     [ObservableProperty] private DateTime _endDate = DateTime.Today;
@@ -71,34 +80,63 @@ public partial class OilDefSummaryViewModel : ObservableObject, IDisposable
     public ObservableCollection<OilDefPurchase> RecentPurchases { get; } = new();
 
     public OilDefSummaryViewModel()
+        : this(
+            App.Services.GetRequiredService<FuelProDbContext>(),
+            App.Services.GetRequiredService<IFinancialCalculationService>(),
+            App.Services.GetRequiredService<ExcelExportService>(),
+            App.Services.GetService<AuthService>(),
+            App.Services.GetService<IOilDefManagementService>(),
+            App.Services.GetService<FuelPro.Sync.SyncEngine>(),
+            autoLoad: true)
     {
-        _dbContext = App.Services.GetRequiredService<FuelProDbContext>();
-        _financialCalcService = App.Services.GetRequiredService<IFinancialCalculationService>();
-        _excelExportService = App.Services.GetRequiredService<ExcelExportService>();
+    }
+
+    [ActivatorUtilitiesConstructor]
+    public OilDefSummaryViewModel(
+        FuelProDbContext dbContext,
+        IFinancialCalculationService financialCalcService,
+        ExcelExportService excelExportService,
+        AuthService? authService = null,
+        IOilDefManagementService? managementService = null,
+        FuelPro.Sync.SyncEngine? syncEngine = null,
+        bool autoLoad = true)
+    {
+        _dbContext = dbContext;
+        _financialCalcService = financialCalcService;
+        _excelExportService = excelExportService;
+        _authService = authService;
+        _managementService = managementService ?? new OilDefManagementService(_authService);
         _printService = new PrintService();
 
-        // Wire Sync Status to trigger auto-reload
-        var syncEngine = App.Services.GetRequiredService<FuelPro.Sync.SyncEngine>();
-        syncEngine.SyncStatusChanged += (status) =>
+        if (syncEngine != null)
         {
-            System.Windows.Application.Current.Dispatcher.Invoke(async () =>
+            syncEngine.SyncStatusChanged += (status) =>
             {
                 if (status.StatusMessage == "Synced")
                 {
-                    await LoadSummaryAsync();
+                    if (Application.Current?.Dispatcher != null)
+                        Application.Current.Dispatcher.InvokeAsync(async () => await LoadSummaryAsync());
+                    else
+                        _ = LoadSummaryAsync();
                 }
-            });
-        };
+            };
+        }
 
         DsmEntryService.InventoryChanged += OnDataChanged;
         DsmEntryService.DsmEntryChanged += OnDataChanged;
 
-        _ = SetPresetAsync(SelectedPreset);
+        if (autoLoad)
+        {
+            _ = SetPresetAsync(SelectedPreset);
+        }
     }
 
     private void OnDataChanged()
     {
-        System.Windows.Application.Current.Dispatcher.InvokeAsync(async () => await LoadSummaryAsync());
+        if (Application.Current?.Dispatcher != null)
+            Application.Current.Dispatcher.InvokeAsync(async () => await LoadSummaryAsync());
+        else
+            _ = LoadSummaryAsync();
     }
 
     public void Dispose()
@@ -262,9 +300,11 @@ public partial class OilDefSummaryViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task DeleteAdjustmentAsync(AdjustmentSummaryRow row)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Delete Oil & DEF adjustment");
         if (row == null) return;
 
         var result = MessageBox.Show($"Are you sure you want to delete this stock adjustment of {row.AdjustmentQty:N2} unit(s) for '{row.ProductName}'?",
@@ -297,9 +337,11 @@ public partial class OilDefSummaryViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task EditAdjustmentAsync(AdjustmentSummaryRow row)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Edit Oil & DEF adjustment");
         if (row == null) return;
 
         var editWindow = new FuelPro.UI.Views.EditStockAdjustmentWindow(row.ProductName, row.Date, row.AdjustmentQty, row.Type, row.Remarks);
@@ -416,9 +458,11 @@ public partial class OilDefSummaryViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task DeleteSaleLogAsync(OilDefDailyLog log)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Delete Oil & DEF sale");
         if (log == null) return;
 
         var prodName = log.Product?.ProductName ?? log.ProductType;
@@ -463,9 +507,11 @@ public partial class OilDefSummaryViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task EditSaleLogAsync(OilDefDailyLog log)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Edit Oil & DEF sale");
         if (log == null) return;
 
         var prodName = log.Product?.ProductName ?? log.ProductType;
@@ -545,9 +591,11 @@ public partial class OilDefSummaryViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task DeletePurchaseAsync(OilDefPurchase purchase)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Delete Oil & DEF purchase");
         if (purchase == null) return;
 
         var prodName = purchase.Product?.ProductName ?? purchase.ProductType;
@@ -605,9 +653,11 @@ public partial class OilDefSummaryViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task EditPurchaseAsync(OilDefPurchase purchase)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Edit Oil & DEF purchase");
         if (purchase == null) return;
 
         var prodName = purchase.Product?.ProductName ?? purchase.ProductType;

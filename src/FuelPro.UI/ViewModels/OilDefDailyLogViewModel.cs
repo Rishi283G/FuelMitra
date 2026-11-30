@@ -23,6 +23,12 @@ public partial class OilDefDailyLogViewModel : ObservableObject
     private readonly IFinancialCalculationService _financialCalcService;
     private readonly IShiftRepository _shiftRepository;
     private readonly IShiftCycleService _shiftCycleService;
+    private readonly AuthService? _authService;
+    private readonly IOilDefManagementService _managementService;
+    private readonly ISyncSaveCoordinator? _syncSaveCoordinator;
+
+    public bool CanManageOilDef => _authService?.CanManageOilDef ?? false;
+    public bool IsReadOnlyMode => !CanManageOilDef;
     private readonly PrintService _printService;
     private readonly System.Threading.SemaphoreSlim _dbLock = new(1, 1);
     private bool _isApplyingPreset;
@@ -137,15 +143,31 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         FuelProDbContext dbContext,
         IFinancialCalculationService financialCalcService,
         IShiftRepository shiftRepository,
-        IShiftCycleService shiftCycleService)
+        IShiftCycleService shiftCycleService,
+        AuthService? authService = null,
+        IOilDefManagementService? managementService = null,
+        bool autoInit = true,
+        ISyncSaveCoordinator? syncSaveCoordinator = null)
     {
         _dbContext = dbContext;
         _financialCalcService = financialCalcService;
         _shiftRepository = shiftRepository;
         _shiftCycleService = shiftCycleService;
+        _authService = authService;
+        _managementService = managementService ?? new OilDefManagementService(_authService);
+        _syncSaveCoordinator = syncSaveCoordinator ?? App.Services?.GetService<ISyncSaveCoordinator>();
         _printService = new PrintService();
 
-        _ = InitAsync();
+        if (autoInit)
+        {
+            _ = InitAsync();
+        }
+    }
+
+    private async Task<IAsyncDisposable?> TryBeginSaveScopeAsync()
+    {
+        var coordinator = _syncSaveCoordinator ?? App.Services?.GetService<ISyncSaveCoordinator>();
+        return coordinator != null ? await coordinator.BeginSaveScopeAsync() : null;
     }
 
     private async Task InitAsync()
@@ -323,9 +345,19 @@ public partial class OilDefDailyLogViewModel : ObservableObject
     /// Persists the DefaultSaleRate values from the top rate card back to ProductMaster.
     /// Called when manager clicks "Save Rates".
     /// </summary>
-    [RelayCommand]
+    private static void ShowUiMessage(string message, string caption, MessageBoxButton button = MessageBoxButton.OK, MessageBoxImage image = MessageBoxImage.Information)
+    {
+        if (Environment.GetEnvironmentVariable("FUELPRO_ENV") != "TEST" && Application.Current != null)
+        {
+            MessageBox.Show(message, caption, button, image);
+        }
+    }
+
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task SaveProductRatesAsync()
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Save Oil & DEF product rates");
         try
         {
             foreach (var product in ActiveProducts)
@@ -338,12 +370,12 @@ public partial class OilDefDailyLogViewModel : ObservableObject
                 }
             }
             await _dbContext.SaveChangesAsync();
-            MessageBox.Show("Sale rates saved successfully.", "PyroSync — Rates Updated", MessageBoxButton.OK, MessageBoxImage.Information);
+            ShowUiMessage("Sale rates saved successfully.", "PyroSync — Rates Updated", MessageBoxButton.OK, MessageBoxImage.Information);
         }
         catch (Exception ex)
         {
             Serilog.Log.Error(ex, "Failed to save product rates");
-            MessageBox.Show($"Error saving rates: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowUiMessage($"Error saving rates: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -584,9 +616,11 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private void EditPurchase(OilDefPurchase purchase)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Edit Oil & DEF purchase");
         if (purchase == null) return;
         EditingPurchase = purchase;
         PurchaseDate = purchase.PurchaseDate;
@@ -608,9 +642,11 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         PurchaseUnitPrice = 0;
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task DeletePurchaseAsync(OilDefPurchase purchase)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Delete Oil & DEF purchase");
         if (purchase == null) return;
 
         var prodName = purchase.Product?.ProductName ?? purchase.ProductType;
@@ -621,38 +657,41 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         IsLoading = true;
         try
         {
-            var entity = await _dbContext.OilDefPurchases.FindAsync(purchase.Id);
-            if (entity != null)
+            await using (await TryBeginSaveScopeAsync())
             {
-                var prodId = entity.ProductId;
-                var purchaseDate = entity.PurchaseDate.Date;
-
-                _dbContext.OilDefPurchases.Remove(entity);
-                await _dbContext.SaveChangesAsync();
-
-                // Recalculate day's AddedQuantity on OilDefDailyLog
-                var dayPurchasesSum = await _dbContext.OilDefPurchases
-                    .Where(p => p.ProductId == prodId && p.PurchaseDate.Date == purchaseDate)
-                    .SumAsync(p => p.Quantity);
-
-                var dailyLog = await _dbContext.OilDefDailyLogs
-                    .FirstOrDefaultAsync(l => l.ProductId == prodId && l.LogDate.Date == purchaseDate && l.AddedQuantity > 0);
-
-                if (dailyLog != null)
+                var entity = await _dbContext.OilDefPurchases.FindAsync(purchase.Id);
+                if (entity != null)
                 {
-                    dailyLog.AddedQuantity = dayPurchasesSum;
-                    if (dailyLog.AddedQuantity == 0 && dailyLog.SoldQuantity == 0 && dailyLog.AdjustmentQuantity == 0)
-                    {
-                        _dbContext.OilDefDailyLogs.Remove(dailyLog);
-                    }
-                    else
-                    {
-                        _dbContext.Entry(dailyLog).State = EntityState.Modified;
-                    }
-                    await _dbContext.SaveChangesAsync();
-                }
+                    var prodId = entity.ProductId;
+                    var purchaseDate = entity.PurchaseDate.Date;
 
-                await RecalculateRunningBalancesAsync(prodId, purchaseDate);
+                    _dbContext.OilDefPurchases.Remove(entity);
+                    await _dbContext.SaveChangesAsync();
+
+                    // Recalculate day's AddedQuantity on OilDefDailyLog
+                    var dayPurchasesSum = await _dbContext.OilDefPurchases
+                        .Where(p => p.ProductId == prodId && p.PurchaseDate.Date == purchaseDate)
+                        .SumAsync(p => p.Quantity);
+
+                    var dailyLog = await _dbContext.OilDefDailyLogs
+                        .FirstOrDefaultAsync(l => l.ProductId == prodId && l.LogDate.Date == purchaseDate && l.AddedQuantity > 0);
+
+                    if (dailyLog != null)
+                    {
+                        dailyLog.AddedQuantity = dayPurchasesSum;
+                        if (dailyLog.AddedQuantity == 0 && dailyLog.SoldQuantity == 0 && dailyLog.AdjustmentQuantity == 0)
+                        {
+                            _dbContext.OilDefDailyLogs.Remove(dailyLog);
+                        }
+                        else
+                        {
+                            _dbContext.Entry(dailyLog).State = EntityState.Modified;
+                        }
+                        await _dbContext.SaveChangesAsync();
+                    }
+
+                    await RecalculateRunningBalancesAsync(prodId, purchaseDate);
+                }
             }
 
             if (EditingPurchase?.Id == purchase.Id)
@@ -675,9 +714,11 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task EditSaleLogAsync(OilDefDailyLog log)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Edit Oil & DEF sale");
         if (log == null) return;
         _isApplyingEdit = true;
         try
@@ -708,9 +749,11 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task DeleteSaleLogAsync(OilDefDailyLog log)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Delete Oil & DEF sale");
         if (log == null) return;
 
         var result = System.Windows.MessageBox.Show($"Are you sure you want to delete this sale entry of {log.SoldQuantity} unit(s) for {log.Product?.ProductName ?? log.ProductType}?", "Confirm Delete", System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Question);
@@ -718,23 +761,26 @@ public partial class OilDefDailyLogViewModel : ObservableObject
 
         try
         {
-            var entity = await _dbContext.OilDefDailyLogs.FindAsync(log.Id);
-            if (entity != null)
+            await using (await TryBeginSaveScopeAsync())
             {
-                var prodId = entity.ProductId;
-                var logDate = entity.LogDate.Date;
-                if (entity.AddedQuantity == 0 && entity.AdjustmentQuantity == 0)
+                var entity = await _dbContext.OilDefDailyLogs.FindAsync(log.Id);
+                if (entity != null)
                 {
-                    _dbContext.OilDefDailyLogs.Remove(entity);
+                    var prodId = entity.ProductId;
+                    var logDate = entity.LogDate.Date;
+                    if (entity.AddedQuantity == 0 && entity.AdjustmentQuantity == 0)
+                    {
+                        _dbContext.OilDefDailyLogs.Remove(entity);
+                    }
+                    else
+                    {
+                        entity.SoldQuantity = 0;
+                        entity.OverrideSaleRate = null;
+                        _dbContext.Entry(entity).State = EntityState.Modified;
+                    }
+                    await _dbContext.SaveChangesAsync();
+                    await RecalculateRunningBalancesAsync(prodId, logDate);
                 }
-                else
-                {
-                    entity.SoldQuantity = 0;
-                    entity.OverrideSaleRate = null;
-                    _dbContext.Entry(entity).State = EntityState.Modified;
-                }
-                await _dbContext.SaveChangesAsync();
-                await RecalculateRunningBalancesAsync(prodId, logDate);
             }
 
             if (EditingSaleLog?.Id == log.Id)
@@ -753,9 +799,11 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task DeleteAdjustmentLogAsync(OilDefDailyLog log)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Delete Oil & DEF adjustment");
         if (log == null) return;
 
         var result = System.Windows.MessageBox.Show($"Are you sure you want to delete this stock adjustment of {log.AdjustmentQuantity} unit(s) for {log.Product?.ProductName ?? log.ProductType}?", "Confirm Delete", System.Windows.MessageBoxButton.YesNo, System.Windows.MessageBoxImage.Question);
@@ -763,24 +811,27 @@ public partial class OilDefDailyLogViewModel : ObservableObject
 
         try
         {
-            var entity = await _dbContext.OilDefDailyLogs.FindAsync(log.Id);
-            if (entity != null)
+            await using (await TryBeginSaveScopeAsync())
             {
-                var prodId = entity.ProductId;
-                var logDate = entity.LogDate.Date;
-                if (entity.SoldQuantity == 0 && entity.AddedQuantity == 0)
+                var entity = await _dbContext.OilDefDailyLogs.FindAsync(log.Id);
+                if (entity != null)
                 {
-                    _dbContext.OilDefDailyLogs.Remove(entity);
+                    var prodId = entity.ProductId;
+                    var logDate = entity.LogDate.Date;
+                    if (entity.SoldQuantity == 0 && entity.AddedQuantity == 0)
+                    {
+                        _dbContext.OilDefDailyLogs.Remove(entity);
+                    }
+                    else
+                    {
+                        entity.AdjustmentQuantity = 0;
+                        entity.AdjustmentType = null;
+                        entity.Remarks = null;
+                        _dbContext.Entry(entity).State = EntityState.Modified;
+                    }
+                    await _dbContext.SaveChangesAsync();
+                    await RecalculateRunningBalancesAsync(prodId, logDate);
                 }
-                else
-                {
-                    entity.AdjustmentQuantity = 0;
-                    entity.AdjustmentType = null;
-                    entity.Remarks = null;
-                    _dbContext.Entry(entity).State = EntityState.Modified;
-                }
-                await _dbContext.SaveChangesAsync();
-                await RecalculateRunningBalancesAsync(prodId, logDate);
             }
 
             if (EditingAdjustmentLog?.Id == log.Id)
@@ -799,9 +850,11 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private void EditAdjustmentLog(OilDefDailyLog log)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Edit Oil & DEF adjustment");
         if (log == null) return;
         EditingAdjustmentLog = log;
         AdjustmentDate = log.LogDate;
@@ -821,81 +874,86 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         AdjustmentRemarks = string.Empty;
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task SaveSaleAsync()
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Record Oil & DEF sale");
         if (SelectedProduct == null)
         {
-            MessageBox.Show("Please select a product to log sales.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowUiMessage("Please select a product to log sales.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         if (SaleQty <= 0)
         {
-            MessageBox.Show("Sales quantity must be greater than zero.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowUiMessage("Sales quantity must be greater than zero.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         if (EditingSaleLog == null && SelectedSaleShift == null)
         {
-            MessageBox.Show("Please select the originating shift for this sale.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowUiMessage("Please select the originating shift for this sale.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         if (SelectedSaleShift != null && SelectedSaleShift.ShiftDate.Date != SaleDate.Date)
         {
-            MessageBox.Show("The selected shift must belong to the sale date.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowUiMessage("The selected shift must belong to the sale date.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         IsLoading = true;
         try
         {
-            // If editing, validate same day edit restriction
-            if (EditingSaleLog != null)
+            await using (await TryBeginSaveScopeAsync())
             {
-                if (EditingSaleLog.LogDate.Date != DateTime.Today)
+                // If editing, validate same day edit restriction
+                if (EditingSaleLog != null)
                 {
-                    MessageBox.Show("Mistaken entries can only be edited on the same day.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
+                    if (EditingSaleLog.LogDate.Date != DateTime.Today)
+                    {
+                        ShowUiMessage("Mistaken entries can only be edited on the same day.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
 
-                var entity = await _dbContext.OilDefDailyLogs.FindAsync(EditingSaleLog.Id);
-                if (entity != null)
+                    var entity = await _dbContext.OilDefDailyLogs.FindAsync(EditingSaleLog.Id);
+                    if (entity != null)
+                    {
+                        var oldProductId = entity.ProductId;
+                        var oldDate = entity.LogDate.Date;
+                        var newDate = SaleDate.Date;
+                        await _managementService.SaveSaleAsync(
+                            _dbContext,
+                            newDate == DateTime.Today ? DateTime.Now : newDate,
+                            SelectedProduct,
+                            SaleQty,
+                            SaleRate,
+                            SelectedSaleShift?.ShiftId,
+                            entity);
+
+                        if (oldProductId != SelectedProduct.Id || oldDate != newDate)
+                        {
+                            await RecalculateRunningBalancesAsync(oldProductId, oldDate);
+                        }
+                        await RecalculateRunningBalancesAsync(SelectedProduct.Id, newDate);
+
+                        ShowUiMessage("Sale entry updated and stock recalculated successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
+                    }
+                }
+                else
                 {
-                    var oldProductId = entity.ProductId;
-                    var oldDate = entity.LogDate.Date;
-                    var newDate = SaleDate.Date;
-                    await OilDefAdminSalePersistence.SaveAsync(
+                    await _managementService.SaveSaleAsync(
                         _dbContext,
-                        newDate == DateTime.Today ? DateTime.Now : newDate,
+                        SaleDate.Date == DateTime.Today ? DateTime.Now : SaleDate.Date,
                         SelectedProduct,
                         SaleQty,
                         SaleRate,
-                        SelectedSaleShift?.ShiftId,
-                        entity);
+                        SelectedSaleShift!.ShiftId);
+                    await RecalculateRunningBalancesAsync(SelectedProduct.Id, SaleDate.Date);
 
-                    if (oldProductId != SelectedProduct.Id || oldDate != newDate)
-                    {
-                        await RecalculateRunningBalancesAsync(oldProductId, oldDate);
-                    }
-                    await RecalculateRunningBalancesAsync(SelectedProduct.Id, newDate);
-
-                    MessageBox.Show("Sale entry updated and stock recalculated successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
+                    ShowUiMessage("Sales logged and stock recalculated successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
                 }
-            }
-            else
-            {
-                await OilDefAdminSalePersistence.SaveAsync(
-                    _dbContext,
-                    SaleDate.Date == DateTime.Today ? DateTime.Now : SaleDate.Date,
-                    SelectedProduct,
-                    SaleQty,
-                    SaleRate,
-                    SelectedSaleShift!.ShiftId);
-                await RecalculateRunningBalancesAsync(SelectedProduct.Id, SaleDate.Date);
-
-                MessageBox.Show("Sales logged and stock recalculated successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             
             // Reset
@@ -911,14 +969,16 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         catch (Exception ex)
         {
             Serilog.Log.Error(ex, "Failed to save sale");
-            MessageBox.Show($"Error saving sale: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowUiMessage($"Error saving sale: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally { IsLoading = false; }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task SavePurchaseAsync()
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Save Oil & DEF purchase");
         if (SelectedProductForPurchase == null)
         {
             MessageBox.Show("Please select a product.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -940,135 +1000,150 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         IsLoading = true;
         try
         {
-            if (EditingPurchase != null)
+            bool savedSuccessfully = false;
+            await using (await TryBeginSaveScopeAsync())
             {
-                // Validate same-day edit
-                if (EditingPurchase.PurchaseDate.Date != DateTime.Today)
+                if (EditingPurchase != null)
                 {
-                    MessageBox.Show("Mistaken entries can only be edited on the same day.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
-                }
-
-                var oldProductId = EditingPurchase.ProductId;
-                var oldPurchaseDate = EditingPurchase.PurchaseDate.Date;
-
-                // Load tracked purchase
-                var purchase = await _dbContext.OilDefPurchases.FindAsync(EditingPurchase.Id);
-                if (purchase != null)
-                {
-                    purchase.ProductId = SelectedProductForPurchase.Id;
-                    purchase.ProductType = SelectedProductForPurchase.Category;
-                    purchase.PurchaseDate = PurchaseDate.Date;
-                    purchase.SupplierName = PurchaseSupplierName;
-                    purchase.InvoiceNumber = PurchaseInvoiceNumber;
-                    purchase.Quantity = PurchaseQty;
-                    purchase.UnitPrice = PurchaseUnitPrice;
-                    purchase.TotalCost = Math.Round(PurchaseQty * PurchaseUnitPrice, 2);
-                    _dbContext.Entry(purchase).State = EntityState.Modified;
-                    await _dbContext.SaveChangesAsync();
-                }
-
-                // Recalculate old day/product if changed
-                if (oldProductId != SelectedProductForPurchase.Id || oldPurchaseDate != PurchaseDate.Date)
-                {
-                    var totalPurchasedOnOldDay = await _dbContext.OilDefPurchases
-                        .Where(p => p.ProductId == oldProductId && p.PurchaseDate.Date == oldPurchaseDate)
-                        .SumAsync(p => p.Quantity);
-
-                    var oldLog = await _dbContext.OilDefDailyLogs
-                        .FirstOrDefaultAsync(l => l.ProductId == oldProductId && l.LogDate.Date == oldPurchaseDate && l.AddedQuantity > 0);
-
-                    if (oldLog != null)
+                    // Validate same-day edit
+                    if (EditingPurchase.PurchaseDate.Date != DateTime.Today)
                     {
-                        oldLog.AddedQuantity = totalPurchasedOnOldDay;
-                        if (oldLog.AddedQuantity == 0 && oldLog.SoldQuantity == 0 && oldLog.AdjustmentQuantity == 0)
-                        {
-                            _dbContext.OilDefDailyLogs.Remove(oldLog);
-                        }
-                        else
-                        {
-                            _dbContext.Entry(oldLog).State = EntityState.Modified;
-                        }
+                        ShowUiMessage("Mistaken entries can only be edited on the same day.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
+
+                    var oldProductId = EditingPurchase.ProductId;
+                    var oldPurchaseDate = EditingPurchase.PurchaseDate.Date;
+
+                    // Load tracked purchase
+                    var purchase = await _dbContext.OilDefPurchases.FindAsync(EditingPurchase.Id);
+                    if (purchase != null)
+                    {
+                        purchase.ProductId = SelectedProductForPurchase.Id;
+                        purchase.ProductType = SelectedProductForPurchase.Category;
+                        purchase.PurchaseDate = PurchaseDate.Date;
+                        purchase.SupplierName = PurchaseSupplierName;
+                        purchase.InvoiceNumber = PurchaseInvoiceNumber;
+                        purchase.Quantity = PurchaseQty;
+                        purchase.UnitPrice = PurchaseUnitPrice;
+                        purchase.TotalCost = Math.Round(PurchaseQty * PurchaseUnitPrice, 2);
+                        _dbContext.Entry(purchase).State = EntityState.Modified;
                         await _dbContext.SaveChangesAsync();
                     }
-                    await RecalculateRunningBalancesAsync(oldProductId, oldPurchaseDate);
-                }
 
-                // Recalculate new day/product
-                var totalPurchasedOnDay = await _dbContext.OilDefPurchases
-                    .Where(p => p.ProductId == SelectedProductForPurchase.Id && p.PurchaseDate.Date == PurchaseDate.Date)
-                    .SumAsync(p => p.Quantity);
-
-                var log = await _dbContext.OilDefDailyLogs
-                    .FirstOrDefaultAsync(l => l.ProductId == SelectedProductForPurchase.Id && l.LogDate.Date == PurchaseDate.Date && l.AddedQuantity > 0);
-
-                if (log != null)
-                {
-                    log.AddedQuantity = totalPurchasedOnDay;
-                    _dbContext.Entry(log).State = EntityState.Modified;
-                }
-                else if (totalPurchasedOnDay > 0)
-                {
-                    log = new OilDefDailyLog
+                    // Recalculate old day/product if changed
+                    if (oldProductId != SelectedProductForPurchase.Id || oldPurchaseDate != PurchaseDate.Date)
                     {
-                        LogDate = PurchaseDate.Date,
-                        ProductId = SelectedProductForPurchase.Id,
-                        ProductType = SelectedProductForPurchase.Category,
-                        AddedQuantity = totalPurchasedOnDay
-                    };
-                    _dbContext.OilDefDailyLogs.Add(log);
-                }
+                        var totalPurchasedOnOldDay = await _dbContext.OilDefPurchases
+                            .Where(p => p.ProductId == oldProductId && p.PurchaseDate.Date == oldPurchaseDate)
+                            .SumAsync(p => p.Quantity);
 
-                await _dbContext.SaveChangesAsync();
-                await RecalculateRunningBalancesAsync(SelectedProductForPurchase.Id, PurchaseDate.Date);
+                        var oldLog = await _dbContext.OilDefDailyLogs
+                            .FirstOrDefaultAsync(l => l.ProductId == oldProductId && l.LogDate.Date == oldPurchaseDate && l.AddedQuantity > 0);
 
-                MessageBox.Show("Purchase invoice updated and stock recalculated!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
-            }
-            else
-            {
-                var newPurchase = new OilDefPurchase
-                {
-                    ProductId = SelectedProductForPurchase!.Id,
-                    ProductType = SelectedProductForPurchase.Category,
-                    PurchaseDate = PurchaseDate.Date,
-                    SupplierName = PurchaseSupplierName,
-                    InvoiceNumber = PurchaseInvoiceNumber,
-                    Quantity = PurchaseQty,
-                    UnitPrice = PurchaseUnitPrice,
-                    TotalCost = Math.Round(PurchaseQty * PurchaseUnitPrice, 2)
-                };
-                _dbContext.OilDefPurchases.Add(newPurchase);
-                await _dbContext.SaveChangesAsync();
+                        if (oldLog != null)
+                        {
+                            oldLog.AddedQuantity = totalPurchasedOnOldDay;
+                            if (oldLog.AddedQuantity == 0 && oldLog.SoldQuantity == 0 && oldLog.AdjustmentQuantity == 0)
+                            {
+                                _dbContext.OilDefDailyLogs.Remove(oldLog);
+                            }
+                            else
+                            {
+                                _dbContext.Entry(oldLog).State = EntityState.Modified;
+                            }
+                            await _dbContext.SaveChangesAsync();
+                        }
+                        await RecalculateRunningBalancesAsync(oldProductId, oldPurchaseDate);
+                    }
 
-                // Aggregate total purchases of this product on this day to update AddedQuantity in log
-                var totalPurchasedOnDay = await _dbContext.OilDefPurchases
-                    .Where(p => p.ProductId == SelectedProductForPurchase.Id && p.PurchaseDate.Date == PurchaseDate.Date)
-                    .SumAsync(p => p.Quantity);
+                    // Recalculate new day/product
+                    var totalPurchasedOnDay = await _dbContext.OilDefPurchases
+                        .Where(p => p.ProductId == SelectedProductForPurchase.Id && p.PurchaseDate.Date == PurchaseDate.Date)
+                        .SumAsync(p => p.Quantity);
 
-                var log = await _dbContext.OilDefDailyLogs
-                    .FirstOrDefaultAsync(l => l.ProductId == SelectedProductForPurchase.Id && l.LogDate.Date == PurchaseDate.Date && l.AddedQuantity > 0);
+                    var log = await _dbContext.OilDefDailyLogs
+                        .FirstOrDefaultAsync(l => l.ProductId == SelectedProductForPurchase.Id && l.LogDate.Date == PurchaseDate.Date && l.AddedQuantity > 0);
 
-                if (log != null)
-                {
-                    log.AddedQuantity = totalPurchasedOnDay;
-                    _dbContext.Entry(log).State = EntityState.Modified;
+                    if (log != null)
+                    {
+                        log.AddedQuantity = totalPurchasedOnDay;
+                        _dbContext.Entry(log).State = EntityState.Modified;
+                    }
+                    else if (totalPurchasedOnDay > 0)
+                    {
+                        log = new OilDefDailyLog
+                        {
+                            LogDate = PurchaseDate.Date,
+                            ProductId = SelectedProductForPurchase.Id,
+                            ProductType = SelectedProductForPurchase.Category,
+                            AddedQuantity = totalPurchasedOnDay
+                        };
+                        _dbContext.OilDefDailyLogs.Add(log);
+                    }
+
+                    await _dbContext.SaveChangesAsync();
+                    await RecalculateRunningBalancesAsync(SelectedProductForPurchase.Id, PurchaseDate.Date);
+
+                    savedSuccessfully = true;
                 }
                 else
                 {
-                    log = new OilDefDailyLog
+                    var newPurchase = new OilDefPurchase
                     {
-                        LogDate = PurchaseDate.Date,
-                        ProductId = SelectedProductForPurchase.Id,
+                        ProductId = SelectedProductForPurchase!.Id,
                         ProductType = SelectedProductForPurchase.Category,
-                        AddedQuantity = totalPurchasedOnDay
+                        PurchaseDate = PurchaseDate.Date,
+                        SupplierName = PurchaseSupplierName,
+                        InvoiceNumber = PurchaseInvoiceNumber,
+                        Quantity = PurchaseQty,
+                        UnitPrice = PurchaseUnitPrice,
+                        TotalCost = Math.Round(PurchaseQty * PurchaseUnitPrice, 2)
                     };
-                    _dbContext.OilDefDailyLogs.Add(log);
+                    _dbContext.OilDefPurchases.Add(newPurchase);
+                    await _dbContext.SaveChangesAsync();
+
+                    // Aggregate total purchases of this product on this day to update AddedQuantity in log
+                    var totalPurchasedOnDay = await _dbContext.OilDefPurchases
+                        .Where(p => p.ProductId == SelectedProductForPurchase.Id && p.PurchaseDate.Date == PurchaseDate.Date)
+                        .SumAsync(p => p.Quantity);
+
+                    var log = await _dbContext.OilDefDailyLogs
+                        .FirstOrDefaultAsync(l => l.ProductId == SelectedProductForPurchase.Id && l.LogDate.Date == PurchaseDate.Date && l.AddedQuantity > 0);
+
+                    if (log != null)
+                    {
+                        log.AddedQuantity = totalPurchasedOnDay;
+                        _dbContext.Entry(log).State = EntityState.Modified;
+                    }
+                    else
+                    {
+                        log = new OilDefDailyLog
+                        {
+                            LogDate = PurchaseDate.Date,
+                            ProductId = SelectedProductForPurchase.Id,
+                            ProductType = SelectedProductForPurchase.Category,
+                            AddedQuantity = totalPurchasedOnDay
+                        };
+                        _dbContext.OilDefDailyLogs.Add(log);
+                    }
+
+                    await _dbContext.SaveChangesAsync();
+                    await RecalculateRunningBalancesAsync(SelectedProductForPurchase.Id, PurchaseDate.Date);
+
+                    savedSuccessfully = true;
                 }
+            }
 
-                await _dbContext.SaveChangesAsync();
-                await RecalculateRunningBalancesAsync(SelectedProductForPurchase.Id, PurchaseDate.Date);
-
-                MessageBox.Show("Purchase invoice logged and stock updated!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
+            if (savedSuccessfully)
+            {
+                ShowUiMessage(
+                    EditingPurchase != null
+                        ? "Purchase invoice updated and stock recalculated!"
+                        : "Purchase invoice logged and stock updated!",
+                    "PyroSync — Success",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Information);
             }
 
             // Reset
@@ -1090,9 +1165,11 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         finally { IsLoading = false; }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task SaveAdjustmentAsync()
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Save Oil & DEF stock adjustment");
         if (SelectedProduct == null)
         {
             MessageBox.Show("Please select a product.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
@@ -1117,47 +1194,50 @@ public partial class OilDefDailyLogViewModel : ObservableObject
                 effectiveQty = -Math.Abs(AdjustmentQty);
             }
 
-            // If editing, validate same day edit restriction
-            if (EditingAdjustmentLog != null)
+            await using (await TryBeginSaveScopeAsync())
             {
-                if (EditingAdjustmentLog.LogDate.Date != DateTime.Today)
+                // If editing, validate same day edit restriction
+                if (EditingAdjustmentLog != null)
                 {
-                    MessageBox.Show("Mistaken entries can only be edited on the same day.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
-                    return;
+                    if (EditingAdjustmentLog.LogDate.Date != DateTime.Today)
+                    {
+                        ShowUiMessage("Mistaken entries can only be edited on the same day.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
+                        return;
+                    }
+
+                    var logToEdit = await _dbContext.OilDefDailyLogs.FindAsync(EditingAdjustmentLog.Id);
+                    if (logToEdit != null)
+                    {
+                        logToEdit.ProductId = SelectedProduct.Id;
+                        logToEdit.ProductType = SelectedProduct.Category;
+                        logToEdit.AdjustmentQuantity = effectiveQty;
+                        logToEdit.AdjustmentType = SelectedAdjustmentType;
+                        logToEdit.Remarks = AdjustmentRemarks;
+                        logToEdit.LogDate = AdjustmentDate.Date.Add(DateTime.Now.TimeOfDay);
+                        _dbContext.Entry(logToEdit).State = EntityState.Modified;
+                    }
+                }
+                else
+                {
+                    var newAdjustmentLog = new OilDefDailyLog
+                    {
+                        LogDate = AdjustmentDate.Date == DateTime.Today ? DateTime.Now : AdjustmentDate.Date,
+                        ProductId = SelectedProduct.Id,
+                        ProductType = SelectedProduct.Category,
+                        AdjustmentQuantity = effectiveQty,
+                        AdjustmentType = SelectedAdjustmentType,
+                        Remarks = AdjustmentRemarks,
+                        AddedQuantity = 0,
+                        SoldQuantity = 0
+                    };
+                    _dbContext.OilDefDailyLogs.Add(newAdjustmentLog);
                 }
 
-                var logToEdit = await _dbContext.OilDefDailyLogs.FindAsync(EditingAdjustmentLog.Id);
-                if (logToEdit != null)
-                {
-                    logToEdit.ProductId = SelectedProduct.Id;
-                    logToEdit.ProductType = SelectedProduct.Category;
-                    logToEdit.AdjustmentQuantity = effectiveQty;
-                    logToEdit.AdjustmentType = SelectedAdjustmentType;
-                    logToEdit.Remarks = AdjustmentRemarks;
-                    logToEdit.LogDate = AdjustmentDate.Date.Add(DateTime.Now.TimeOfDay);
-                    _dbContext.Entry(logToEdit).State = EntityState.Modified;
-                }
-            }
-            else
-            {
-                var newAdjustmentLog = new OilDefDailyLog
-                {
-                    LogDate = AdjustmentDate.Date == DateTime.Today ? DateTime.Now : AdjustmentDate.Date,
-                    ProductId = SelectedProduct.Id,
-                    ProductType = SelectedProduct.Category,
-                    AdjustmentQuantity = effectiveQty,
-                    AdjustmentType = SelectedAdjustmentType,
-                    Remarks = AdjustmentRemarks,
-                    AddedQuantity = 0,
-                    SoldQuantity = 0
-                };
-                _dbContext.OilDefDailyLogs.Add(newAdjustmentLog);
+                await _dbContext.SaveChangesAsync();
+                await RecalculateRunningBalancesAsync(SelectedProduct.Id, AdjustmentDate.Date);
             }
 
-            await _dbContext.SaveChangesAsync();
-            await RecalculateRunningBalancesAsync(SelectedProduct.Id, AdjustmentDate.Date);
-
-            MessageBox.Show("Stock adjustment applied successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
+            ShowUiMessage("Stock adjustment applied successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
 
             // Reset
             AdjustmentQty = 0;
@@ -1176,9 +1256,11 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         finally { IsLoading = false; }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private void EditProduct(ProductMaster product)
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Edit Oil & DEF product");
         EditingProduct = product;
         NewProductName = product.ProductName;
         NewProductCategory = product.Category;
@@ -1196,18 +1278,20 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         NewProductDefaultSaleRate = 0;
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task SaveProductMasterAsync()
     {
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Save Oil & DEF product catalog item");
         if (string.IsNullOrWhiteSpace(NewProductName))
         {
-            MessageBox.Show("Product Name is required.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowUiMessage("Product Name is required.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
         if (NewProductDefaultSaleRate <= 0)
         {
-            MessageBox.Show("Default Sale Rate must be greater than zero.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
+            ShowUiMessage("Default Sale Rate must be greater than zero.", "PyroSync — Warning", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -1225,7 +1309,7 @@ public partial class OilDefDailyLogViewModel : ObservableObject
                     tracked.DefaultSaleRate = NewProductDefaultSaleRate;
                     _dbContext.Entry(tracked).State = EntityState.Modified;
                     await _dbContext.SaveChangesAsync();
-                    MessageBox.Show("Product updated successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
+                    ShowUiMessage("Product updated successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
                 }
             }
             else
@@ -1234,7 +1318,7 @@ public partial class OilDefDailyLogViewModel : ObservableObject
                     .AnyAsync(p => p.ProductName.ToLower() == NewProductName.Trim().ToLower());
                 if (exists)
                 {
-                    MessageBox.Show($"Product '{NewProductName.Trim()}' already exists in the catalog.", "Duplicate Product", MessageBoxButton.OK, MessageBoxImage.Warning);
+                    ShowUiMessage($"Product '{NewProductName.Trim()}' already exists in the catalog.", "Duplicate Product", MessageBoxButton.OK, MessageBoxImage.Warning);
                     return;
                 }
 
@@ -1248,7 +1332,7 @@ public partial class OilDefDailyLogViewModel : ObservableObject
                 };
                 _dbContext.ProductMasters.Add(product);
                 await _dbContext.SaveChangesAsync();
-                MessageBox.Show("Product added to catalog successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
+                ShowUiMessage("Product added to catalog successfully!", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
             }
 
             // Reset
@@ -1258,17 +1342,22 @@ public partial class OilDefDailyLogViewModel : ObservableObject
         catch (Exception ex)
         {
             Serilog.Log.Error(ex, "Failed to save product master");
-            MessageBox.Show($"Error saving product: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowUiMessage($"Error saving product: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally { IsLoading = false; }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanManageOilDef))]
     private async Task DeleteProductAsync(ProductMaster product)
     {
-        var confirm = MessageBox.Show($"Are you sure you want to delete '{product.ProductName}'? This will deactivate the product but preserve historical records.", 
-            "Confirm Deactivate", MessageBoxButton.YesNo, MessageBoxImage.Warning);
-        if (confirm != MessageBoxResult.Yes) return;
+        if (!CanManageOilDef) return;
+        _managementService.EnsureAuthorized("Deactivate Oil & DEF product catalog item");
+        if (Environment.GetEnvironmentVariable("FUELPRO_ENV") != "TEST")
+        {
+            var confirm = MessageBox.Show($"Are you sure you want to delete '{product.ProductName}'? This will deactivate the product but preserve historical records.", 
+                "Confirm Deactivate", MessageBoxButton.YesNo, MessageBoxImage.Warning);
+            if (confirm != MessageBoxResult.Yes) return;
+        }
 
         IsLoading = true;
         try
@@ -1279,14 +1368,14 @@ public partial class OilDefDailyLogViewModel : ObservableObject
                 tracked.IsActive = false;
                 _dbContext.Entry(tracked).State = EntityState.Modified;
                 await _dbContext.SaveChangesAsync();
-                MessageBox.Show("Product deactivated successfully.", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
+                ShowUiMessage("Product deactivated successfully.", "PyroSync — Success", MessageBoxButton.OK, MessageBoxImage.Information);
             }
             await LoadProductsAsync();
         }
         catch (Exception ex)
         {
             Serilog.Log.Error(ex, "Failed to deactivate product");
-            MessageBox.Show($"Error deactivating product: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
+            ShowUiMessage($"Error deactivating product: {ex.Message}", "PyroSync — Error", MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally { IsLoading = false; }
     }

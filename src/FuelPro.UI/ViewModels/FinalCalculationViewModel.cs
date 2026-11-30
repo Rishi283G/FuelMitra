@@ -285,13 +285,22 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
         catch { }
     }
 
+    private int _pendingReloadQueued;
+
     private void OnDataChanged()
     {
         if (_shiftRepo == null) return;
         var dispatcher = System.Windows.Application.Current?.Dispatcher;
         if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished && dispatcher.Thread.IsAlive)
         {
-            dispatcher.InvokeAsync(async () => await LoadShiftDataAsync());
+            if (System.Threading.Interlocked.Exchange(ref _pendingReloadQueued, 1) == 0)
+            {
+                dispatcher.InvokeAsync(async () =>
+                {
+                    System.Threading.Interlocked.Exchange(ref _pendingReloadQueued, 0);
+                    await LoadShiftDataAsync();
+                });
+            }
         }
         else
         {
@@ -348,9 +357,9 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
             var pdRepaymentsTask = _personalDebtorRepo.GetRepaymentsByDateAsync(SelectedDate.Date);
 
             var shiftResult = await shiftTask;
+            if (currentSeq != _activeLoadSequence) return;
             if (!shiftResult.Success || shiftResult.Data == null)
             {
-                if (currentSeq != _activeLoadSequence) return;
                 LoadingState = ReportLoadingState.Empty;
                 StatusMessage = "No DSM entries found for this date and shift.";
                 ClearAll();
@@ -358,25 +367,25 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
             }
 
             var shift = shiftResult.Data;
-            ShiftId = shift.ShiftId;
-            IsShiftLocked = shift.IsLocked;
 
             // Fetch shift-dependent entries and expenses in parallel
             var entriesTask = _dsmRepo.GetEntriesForShiftAsync(shift.ShiftId);
             var shiftExpensesTask = _expenseRepo.GetByShiftIdAsync(shift.ShiftId);
 
             await Task.WhenAll(entriesTask, shiftExpensesTask, rateOverridesTask, settingsTask, otherCashTask, tidSheetTodayTask, tidSheetTomorrowTask, repaymentsTask, pdRepaymentsTask);
+            if (currentSeq != _activeLoadSequence) return;
 
             var entriesResult = await entriesTask;
             if (!entriesResult.Success || entriesResult.Data == null || entriesResult.Data.Count == 0)
             {
-                if (currentSeq != _activeLoadSequence) return;
                 LoadingState = ReportLoadingState.Empty;
                 StatusMessage = "No DSM entries found for this date and shift.";
                 ClearAll();
                 return;
             }
 
+            ShiftId = shift.ShiftId;
+            IsShiftLocked = shift.IsLocked;
             _loadedEntries = entriesResult.Data;
 
             var rateOverrides = await rateOverridesTask;
@@ -457,6 +466,7 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
                 tidSheetToday, tidSheetTomorrow,
                 stationName);
 
+            ReportReconciliationHelper.EnsureShiftReportReconciliationParity(report);
             CurrentReport = report;
 
             if (settings.Success && settings.Data != null)
@@ -522,7 +532,9 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
                              string.Equals(f.FuelType, "Petrol", StringComparison.OrdinalIgnoreCase) ||
                              (f.Description != null && (f.Description.Contains("MS", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("Petrol", StringComparison.OrdinalIgnoreCase))))
                             && !string.Equals(f.FuelType, "SPEED", StringComparison.OrdinalIgnoreCase)
-                            && !(f.Description != null && (f.Description.Contains("SPEED", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("20KL II", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("XP", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("Power", StringComparison.OrdinalIgnoreCase))))
+                            && !string.Equals(f.FuelType, "MS-II", StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(f.FuelType, "MS-2", StringComparison.OrdinalIgnoreCase)
+                            && !(f.Description != null && (f.Description.Contains("SPEED", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("MS-II", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("MS II", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("20KL II", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("XP", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("Power", StringComparison.OrdinalIgnoreCase))))
                 .ToList();
             MsILitres = msISales.Sum(f => f.Litres);
             MsIAmount = msISales.Sum(f => f.Amount);
@@ -553,47 +565,16 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
             MsTotalLitres = MsILitres + MsIILitres;
             MsTotalAmount = MsIAmount + MsIIAmount;
 
-            FuelSaleRows = new ObservableCollection<FuelSaleRowDto>(dsrSource);
-            TotalLitres = report.DsrFuelSales != null ? report.DsrTotalFuelLitres : report.TotalFuelLitres;
-            TotalFuelSaleAmount = report.DsrFuelSales != null ? report.DsrTotalFuelAmount : report.TotalFuelAmount;
-            OtherCashTotal = report.OtherCashTotal;
-            GrandTotalSaleAmount = report.GrandTotalSaleAmount;
-
-            // Reconciliation rows — use audit description with breakdown
-            var reconRows = new List<ReconciliationRowDto>();
-            foreach (var category in report.CollectionBreakdown)
-            {
-                reconRows.Add(new ReconciliationRowDto { Description = category.DescriptionWithBreakdown, Amount = category.Amount });
-            }
-            ReconciliationRows = new ObservableCollection<ReconciliationRowDto>(reconRows);
-            ReconciliationTotal = report.ActualCollection;
-            GrossSaleTotal = report.GrandTotalSaleAmount;
-            TotalDsmShort = report.TotalDsmShort;
-            PersonalDebtorRows = new ObservableCollection<DsmPersonalDebtorPrintDto>(report.PersonalDebtors ?? new());
-            TotalDsmLoss = PersonalDebtorRows.Sum(p => p.Amount);
-            Difference = report.Difference;
-            IsBalanced = report.IsBalanced;
-            IsBalanced = Math.Abs(Difference) < 0.01;
-
-            // Bind repayment breakdown for debtor recovery section
-            RepaymentBreakdown = new ObservableCollection<RepaymentBreakdownDto>(report.RepaymentBreakdown);
-            CollectionBreakdown = new ObservableCollection<CollectionCategoryDto>(report.CollectionBreakdown);
-
-            TestingSummaryRows.Clear();
-            if (report.TestingSummaryItems != null)
-            {
-                foreach (var t in report.TestingSummaryItems)
-                {
-                    TestingSummaryRows.Add(t);
-                }
-            }
+            ApplyShiftReportReconciliationBindings(report);
 
             await UpdateCollectionHeadersAsync();
+            if (currentSeq != _activeLoadSequence) return;
 
             // Load AGS Nozzle Readings
             try
             {
                 var nozzleGroupsList = await _inventoryService.BuildNozzleGroupsAsync(SelectedDate, SelectedShift, _loadedEntries);
+                if (currentSeq != _activeLoadSequence) return;
                 NozzleGroups = new ObservableCollection<NozzleGroupDto>(nozzleGroupsList);
                 report.NozzleGroups = nozzleGroupsList;
             }
@@ -613,11 +594,14 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
             {
                 LoadingState = ReportLoadingState.Error;
                 LoadingErrorMessage = ex.Message;
+                StatusMessage = $"Error loading data: {ex.Message}";
             }
             _logger.Error(ex, "Failed to load shift data");
-            StatusMessage = $"Error loading data: {ex.Message}";
         }
-        finally { IsLoading = false; }
+        finally
+        {
+            if (currentSeq == _activeLoadSequence) IsLoading = false;
+        }
     }
 
     private void RecalcReconciliation()
@@ -628,6 +612,7 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
     private async Task RecalcReconciliationAsync()
     {
         if (_loadedEntries == null || _loadedEntries.Count == 0) return;
+        int currentSeq = _activeLoadSequence;
 
         var settingsTask = _settingsRepo.GetSettingsAsync();
         var rateOverridesTask = _fuelRateRepo.GetByShiftAsync(SelectedDate, SelectedShift);
@@ -664,6 +649,7 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
 
         var tidSheetToday = await tidSheetTodayTask;
         var tidSheetTomorrow = await tidSheetTomorrowTask;
+        if (currentSeq != _activeLoadSequence) return;
 
         var report = _reportService.CalculateShiftReport(
             SelectedDate,
@@ -676,12 +662,26 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
             tidSheetToday, tidSheetTomorrow,
             stationName);
 
+        ApplyShiftReportReconciliationBindings(report);
+    }
+
+    private void ApplyShiftReportReconciliationBindings(ShiftReportDto report)
+    {
+        ReportReconciliationHelper.EnsureShiftReportReconciliationParity(report);
         CurrentReport = report;
 
-        // Re-bind reconciliation
+        var dsrSource = report.DsrFuelSales ?? report.FuelSales;
+        FuelSaleRows = new ObservableCollection<FuelSaleRowDto>(dsrSource);
+        TotalLitres = report.DsrFuelSales != null ? report.DsrTotalFuelLitres : report.TotalFuelLitres;
+        TotalFuelSaleAmount = report.DsrFuelSales != null ? report.DsrTotalFuelAmount : report.TotalFuelAmount;
+        OtherCashTotal = report.OtherCashTotal;
+        GrandTotalSaleAmount = report.GrandTotalSaleAmount;
+
+        // Reconciliation rows — exclude informational recovery rows so UI matches printed reconciliation table
         var reconRows = new List<ReconciliationRowDto>();
-        foreach (var category in report.CollectionBreakdown)
+        foreach (var category in report.CollectionBreakdown ?? Enumerable.Empty<CollectionCategoryDto>())
         {
+            if (ReportReconciliationHelper.IsInformationalRecoveryRow(category)) continue;
             reconRows.Add(new ReconciliationRowDto { Description = category.DescriptionWithBreakdown, Amount = category.Amount });
         }
         ReconciliationRows = new ObservableCollection<ReconciliationRowDto>(reconRows);
@@ -691,18 +691,36 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
         PersonalDebtorRows = new ObservableCollection<DsmPersonalDebtorPrintDto>(report.PersonalDebtors ?? new());
         TotalDsmLoss = PersonalDebtorRows.Sum(p => p.Amount);
         Difference = report.Difference;
-        IsBalanced = report.IsBalanced;
-        IsBalanced = Math.Abs(Difference) < 0.01;
+        IsBalanced = Math.Abs(Difference) < ReportReconciliationHelper.ReconciliationTolerance;
+
+        // Bind repayment breakdown and collection breakdown consistently
+        RepaymentBreakdown = new ObservableCollection<RepaymentBreakdownDto>(report.RepaymentBreakdown ?? new List<RepaymentBreakdownDto>());
+        CollectionBreakdown = new ObservableCollection<CollectionCategoryDto>(report.CollectionBreakdown ?? new List<CollectionCategoryDto>());
+
+        TestingSummaryRows.Clear();
+        if (report.TestingSummaryItems != null)
+        {
+            foreach (var t in report.TestingSummaryItems)
+            {
+                TestingSummaryRows.Add(t);
+            }
+        }
     }
 
     private void ClearAll()
     {
+        ShiftId = 0;
         CurrentReport = null;
+        LoadingErrorMessage = "";
         _loadedEntries.Clear();
         DsmSummaryRows.Clear();
         DsmSummaryTotals = null;
         DsmShiftTotals.Clear();
         CollectionBreakdown.Clear();
+        FuelSaleRows.Clear();
+        TestingSummaryRows.Clear();
+        RepaymentBreakdown.Clear();
+        NozzleGroups.Clear();
         Cash1Rows.Clear(); Cash1Total = 0;
         Cash2Rows.Clear(); Cash2Total = 0;
         Cash3Rows.Clear(); Cash3Total = 0;

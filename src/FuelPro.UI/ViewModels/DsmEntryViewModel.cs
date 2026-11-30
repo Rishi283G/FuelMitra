@@ -120,6 +120,12 @@ public partial class DebitRow : ObservableObject
     partial void OnChequeNoChanged(string? value) => OnRowChanged?.Invoke();
     partial void OnVehicleNumberChanged(string? value) => OnRowChanged?.Invoke();
     partial void OnPaymentMethodChanged(string value) => OnRowChanged?.Invoke();
+
+    public void NotifyDebtorAndVehicleChanged()
+    {
+        OnPropertyChanged(nameof(DebtorName));
+        OnPropertyChanged(nameof(VehicleNumber));
+    }
 }
 
 public partial class ExpenseRow : ObservableObject
@@ -3158,6 +3164,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
         IsSaving = true;
         StatusMessage = "Saving...";
+        IAsyncDisposable? outerSaveScope = null;
         try
         {
             var validationErrors = ValidateBeforeSave();
@@ -3393,6 +3400,12 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 });
             }
 
+            var syncCoordinator = App.Services?.GetService<FuelPro.Core.Services.ISyncSaveCoordinator>();
+            if (syncCoordinator != null)
+            {
+                outerSaveScope = await syncCoordinator.BeginSaveScopeAsync();
+            }
+
             var result = await _dsmService.SaveCompleteEntryAsync(
                 SelectedDate, SelectedShift, DsmName, SelectedPump.PumpId,
                 nozzleModels, payment, debitModels, testingModels, expenseModels, cashModels,
@@ -3403,7 +3416,8 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 null,
                 kpModels,
                 qrModels,
-                connectedPumpIds: ActiveConnectedPumpIds);
+                connectedPumpIds: ActiveConnectedPumpIds,
+                suppressChangeNotification: true);
 
             if (result.Success)
             {
@@ -3432,105 +3446,11 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 }
 
                 // Process Debtor Repayments received directly by DSM into CreditorRepayments table
-                if (DebtorRepayments.Count > 0)
-                {
-                    using var db = App.Services.GetRequiredService<FuelPro.Data.FuelProDbContext>();
-                    var shiftDate = SelectedDate.Date;
-                    var shiftNum = SelectedShift;
-                    var dsmName = DsmName;
-                    var dsmTag = $"DSM: {dsmName}";
-                    int entryId = EditingEntryId ?? result.Data?.DsmEntryId ?? 0;
-
-                    var existingReps = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
-                        db.CreditorRepayments
-                            .Where(r => (entryId > 0 && r.ChequeNo != null && r.ChequeNo.Contains($"[Entry:{entryId}"))
-                                     || (r.RepaymentDate.Date == shiftDate && r.ShiftNumber == shiftNum && (r.ChequeNo != null && r.ChequeNo.Contains(dsmTag)))));
-
-                    var existingRepMap = existingReps.ToDictionary(r => r.CreditorRepaymentId);
-                    var claimedIds = new HashSet<int>();
-                    bool dbChanged = false;
-
-                    for (int i = 0; i < DebtorRepayments.Count; i++)
-                    {
-                        var rep = DebtorRepayments[i];
-                        if (rep.Amount.HasValue && rep.Amount.Value > 0 && !string.IsNullOrWhiteSpace(rep.DebtorName))
-                        {
-                            string? entryTag = entryId > 0 ? RepaymentIdentityHelper.BuildEntryTag(entryId, i) : null;
-                            string expectedCheque = RepaymentIdentityHelper.FormatChequeNo(rep.Notes, dsmName, entryTag);
-
-                            CreditorRepayment? targetEntity = null;
-
-                            // 1. Primary: match by CreditorRepaymentId
-                            if (rep.CreditorRepaymentId > 0 && existingRepMap.TryGetValue(rep.CreditorRepaymentId, out var byId))
-                            {
-                                targetEntity = byId;
-                            }
-
-                            // 2. Secondary: match by entry identity tag
-                            if (targetEntity == null && entryId > 0)
-                            {
-                                targetEntity = existingReps.FirstOrDefault(r => 
-                                    !claimedIds.Contains(r.CreditorRepaymentId)
-                                    && RepaymentIdentityHelper.MatchesEntry(r.ChequeNo, entryId, i));
-                            }
-
-                            // 3. Fallback: match by unlinked row without stealing another row's record
-                            if (targetEntity == null)
-                            {
-                                targetEntity = existingReps.FirstOrDefault(r =>
-                                    !claimedIds.Contains(r.CreditorRepaymentId)
-                                    && !DebtorRepayments.Any(d => d.CreditorRepaymentId == r.CreditorRepaymentId)
-                                    && string.Equals(r.CreditorName, rep.DebtorName.Trim(), StringComparison.OrdinalIgnoreCase)
-                                    && Math.Abs(r.Amount - rep.Amount.Value) < 0.01
-                                    && string.Equals(r.PaymentMode ?? "Cash", string.IsNullOrWhiteSpace(rep.PaymentMode) ? "Cash" : rep.PaymentMode, StringComparison.OrdinalIgnoreCase));
-                            }
-
-                            if (targetEntity != null)
-                            {
-                                // Update existing record idempotently
-                                targetEntity.CreditorName = rep.DebtorName.Trim();
-                                targetEntity.Amount = rep.Amount.Value;
-                                targetEntity.PaymentMode = string.IsNullOrWhiteSpace(rep.PaymentMode) ? "Cash" : rep.PaymentMode;
-                                targetEntity.RepaymentDate = shiftDate;
-                                targetEntity.ShiftNumber = shiftNum;
-                                targetEntity.ChequeNo = expectedCheque;
-
-                                rep.CreditorRepaymentId = targetEntity.CreditorRepaymentId;
-                                claimedIds.Add(targetEntity.CreditorRepaymentId);
-                                dbChanged = true;
-                            }
-                            else
-                            {
-                                // Insert new record
-                                var newEntity = new CreditorRepayment
-                                {
-                                    CreditorName = rep.DebtorName.Trim(),
-                                    Amount = rep.Amount.Value,
-                                    PaymentMode = string.IsNullOrWhiteSpace(rep.PaymentMode) ? "Cash" : rep.PaymentMode,
-                                    RepaymentDate = shiftDate,
-                                    ShiftNumber = shiftNum,
-                                    ChequeNo = expectedCheque
-                                };
-                                await db.CreditorRepayments.AddAsync(newEntity);
-                                await db.SaveChangesAsync();
-
-                                rep.CreditorRepaymentId = newEntity.CreditorRepaymentId;
-                                claimedIds.Add(newEntity.CreditorRepaymentId);
-                                existingReps.Add(newEntity);
-                                existingRepMap[newEntity.CreditorRepaymentId] = newEntity;
-                                dbChanged = true;
-                            }
-                        }
-                    }
-                    if (dbChanged)
-                    {
-                        await db.SaveChangesAsync();
-                    }
-                    FuelPro.Core.Services.DsmEntryService.RaiseDebtorChanged();
-                }
+                int entryId = EditingEntryId ?? result.Data?.DsmEntryId ?? 0;
+                bool repDbChanged = await PersistEntryRepaymentsAsync(entryId, SelectedDate.Date, SelectedShift, DsmName);
 
                 StatusMessage = "✅ DSM Entry saved successfully!";
-                _draftService.ClearDraft();
+                _draftService?.ClearDraft();
                 await LoadShiftEntriesAsync();
 
                 IsSaveOutcomeUncertain = false;
@@ -3540,8 +3460,22 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(CanSaveCurrentEntry));
                 SaveEntryCommand.NotifyCanExecuteChanged();
 
+                // Raise change notifications strictly AFTER all database persistence (entry + repayments) has succeeded
+                FuelPro.Core.Services.DsmEntryService.RaiseDsmEntryChanged();
+                if (repDbChanged)
+                {
+                    FuelPro.Core.Services.DsmEntryService.RaiseDebtorChanged();
+                }
+
+                // Release save coordination scope strictly BEFORE triggering post-save background sync
+                if (outerSaveScope != null)
+                {
+                    await outerSaveScope.DisposeAsync();
+                    outerSaveScope = null;
+                }
+
                 // Trigger background sync now that transaction is fully committed
-                var syncEngine = App.Services.GetService<FuelPro.Sync.SyncEngine>();
+                var syncEngine = (_serviceProvider ?? App.Services)?.GetService<FuelPro.Sync.SyncEngine>();
                 _ = syncEngine?.ForceSyncAsync();
             }
             else
@@ -3558,10 +3492,183 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         }
         finally
         {
+            if (outerSaveScope != null)
+            {
+                await outerSaveScope.DisposeAsync();
+            }
             IsSaving = false;
             OnPropertyChanged(nameof(CanSaveCurrentEntry));
             SaveEntryCommand.NotifyCanExecuteChanged();
         }
+    }
+
+    private async Task<bool> PersistEntryRepaymentsAsync(int entryId, DateTime shiftDate, string shiftNum, string dsmName)
+    {
+        var services = _serviceProvider ?? App.Services;
+        if (services == null) return false;
+        using var scope = services.CreateScope();
+        var db = scope.ServiceProvider.GetService<FuelPro.Data.FuelProDbContext>();
+        if (db == null) return false;
+
+        var dsmTag = $"DSM: {dsmName}";
+        DsmApprovalAudit? linkedAudit = entryId > 0
+            ? await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+                db.DsmApprovalAudits
+                    .Where(a => a.ApprovedDataJson.Contains($"\"DsmEntryId\":{entryId}")
+                             || a.ApprovedDataJson.Contains($"\"DsmEntryId\": {entryId}")))
+            : null;
+        Guid? linkedSubId = linkedAudit?.SubmissionId;
+
+        if (DebtorRepayments.Count == 0 && entryId <= 0)
+        {
+            return false;
+        }
+
+        var existingReps = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
+            db.CreditorRepayments
+                .Where(r => (entryId > 0 && r.ChequeNo != null && (r.ChequeNo.Contains($"[Entry:{entryId}:") || r.ChequeNo.Contains($"[Entry:{entryId}]")))
+                         || (linkedSubId.HasValue && r.ChequeNo != null && (r.ChequeNo.Contains($"[Sub:{linkedSubId.Value:N}:") || r.ChequeNo.Contains($"[Sub:{linkedSubId.Value:N}]")))
+                         || (r.RepaymentDate.Date == shiftDate && r.ShiftNumber == shiftNum && r.ChequeNo != null && r.ChequeNo.Contains(dsmTag))));
+
+        var existingRepMap = existingReps.ToDictionary(r => r.CreditorRepaymentId);
+        var claimedIds = new HashSet<int>();
+        bool dbChanged = false;
+
+        for (int i = 0; i < DebtorRepayments.Count; i++)
+        {
+            var rep = DebtorRepayments[i];
+            if (!rep.Amount.HasValue || rep.Amount.Value <= 0 || string.IsNullOrWhiteSpace(rep.DebtorName))
+            {
+                continue;
+            }
+
+            CreditorRepayment? targetEntity = null;
+
+            // 1. Primary: match by CreditorRepaymentId
+            if (rep.CreditorRepaymentId > 0
+                && existingRepMap.TryGetValue(rep.CreditorRepaymentId, out var byId)
+                && !claimedIds.Contains(byId.CreditorRepaymentId))
+            {
+                targetEntity = byId;
+            }
+
+            // 2. Secondary: match by entry ownership tag
+            if (targetEntity == null && entryId > 0)
+            {
+                targetEntity = existingReps.FirstOrDefault(r =>
+                    !claimedIds.Contains(r.CreditorRepaymentId)
+                    && RepaymentIdentityHelper.MatchesEntry(r.ChequeNo, entryId, i));
+            }
+
+            // 3. Tertiary: match by linked PWA submission ownership tag
+            if (targetEntity == null && linkedSubId.HasValue)
+            {
+                targetEntity = existingReps.FirstOrDefault(r =>
+                    !claimedIds.Contains(r.CreditorRepaymentId)
+                    && RepaymentIdentityHelper.MatchesSubmission(r.ChequeNo, linkedSubId.Value, i));
+            }
+
+            // 4. Fallback: match untagged row only (never steal another entry/submission's tagged record)
+            if (targetEntity == null)
+            {
+                targetEntity = existingReps.FirstOrDefault(r =>
+                    !claimedIds.Contains(r.CreditorRepaymentId)
+                    && !DebtorRepayments.Any(d => d.CreditorRepaymentId == r.CreditorRepaymentId)
+                    && !RepaymentIdentityHelper.HasAnyOwnershipTag(r.ChequeNo)
+                    && string.Equals(r.CreditorName, rep.DebtorName.Trim(), StringComparison.OrdinalIgnoreCase)
+                    && Math.Abs(r.Amount - rep.Amount.Value) < 0.01
+                    && string.Equals(r.PaymentMode ?? "Cash", string.IsNullOrWhiteSpace(rep.PaymentMode) ? "Cash" : rep.PaymentMode, StringComparison.OrdinalIgnoreCase));
+            }
+
+            Guid? rowSubId = RepaymentIdentityHelper.TryExtractSubmissionId(targetEntity?.ChequeNo, out var parsedSub)
+                ? parsedSub
+                : linkedSubId;
+            string expectedCheque = RepaymentIdentityHelper.BuildNormalizedChequeNo(
+                rep.Notes, dsmName, entryId, rowSubId, i);
+            string normalizedMode = string.IsNullOrWhiteSpace(rep.PaymentMode) ? "Cash" : rep.PaymentMode;
+            string trimmedDebtor = rep.DebtorName.Trim();
+
+            if (targetEntity != null)
+            {
+                bool rowModified = !string.Equals(targetEntity.CreditorName, trimmedDebtor, StringComparison.Ordinal)
+                    || Math.Abs(targetEntity.Amount - rep.Amount.Value) >= 0.001
+                    || !string.Equals(targetEntity.PaymentMode, normalizedMode, StringComparison.Ordinal)
+                    || targetEntity.RepaymentDate.Date != shiftDate.Date
+                    || !string.Equals(targetEntity.ShiftNumber, shiftNum, StringComparison.Ordinal)
+                    || !string.Equals(targetEntity.ChequeNo, expectedCheque, StringComparison.Ordinal);
+
+                targetEntity.CreditorName = trimmedDebtor;
+                targetEntity.Amount = rep.Amount.Value;
+                targetEntity.PaymentMode = normalizedMode;
+                targetEntity.RepaymentDate = shiftDate;
+                targetEntity.ShiftNumber = shiftNum;
+                targetEntity.ChequeNo = expectedCheque;
+
+                rep.CreditorRepaymentId = targetEntity.CreditorRepaymentId;
+                claimedIds.Add(targetEntity.CreditorRepaymentId);
+                if (rowModified) dbChanged = true;
+            }
+            else
+            {
+                var newEntity = new CreditorRepayment
+                {
+                    CreditorName = trimmedDebtor,
+                    Amount = rep.Amount.Value,
+                    PaymentMode = normalizedMode,
+                    RepaymentDate = shiftDate,
+                    ShiftNumber = shiftNum,
+                    ChequeNo = expectedCheque
+                };
+                await db.CreditorRepayments.AddAsync(newEntity);
+                await db.SaveChangesAsync();
+
+                rep.CreditorRepaymentId = newEntity.CreditorRepaymentId;
+                claimedIds.Add(newEntity.CreditorRepaymentId);
+                existingReps.Add(newEntity);
+                existingRepMap[newEntity.CreditorRepaymentId] = newEntity;
+                dbChanged = true;
+            }
+        }
+
+        // Strict ownership-verified cleanup for removed or replaced repayment rows
+        if (entryId > 0)
+        {
+            foreach (var unclaimed in existingReps.Where(r => !claimedIds.Contains(r.CreditorRepaymentId)).ToList())
+            {
+                bool ownedByEntry = RepaymentIdentityHelper.MatchesEntryAnyIndex(unclaimed.ChequeNo, entryId);
+                bool ownedByLinkedSubmission = linkedSubId.HasValue
+                    && RepaymentIdentityHelper.MatchesSubmissionAnyIndex(unclaimed.ChequeNo, linkedSubId.Value);
+
+                if (ownedByEntry || ownedByLinkedSubmission)
+                {
+                    db.CreditorRepayments.Remove(unclaimed);
+                    dbChanged = true;
+                }
+                else if (!RepaymentIdentityHelper.HasAnyOwnershipTag(unclaimed.ChequeNo))
+                {
+                    Serilog.Log.Warning(
+                        "Preserving unclaimed CreditorRepaymentId={Id} ({CreditorName}, {Amount}) during SaveEntry for DsmEntryId={EntryId} because ownership tag is missing or ambiguous.",
+                        unclaimed.CreditorRepaymentId, unclaimed.CreditorName, unclaimed.Amount, entryId);
+                }
+            }
+        }
+
+        if (linkedAudit != null && claimedIds.Count == 0 && dbChanged)
+        {
+            if (string.IsNullOrEmpty(linkedAudit.Remarks) || !linkedAudit.Remarks.Contains("[RepaymentsCleared]", StringComparison.Ordinal))
+            {
+                linkedAudit.Remarks = string.IsNullOrWhiteSpace(linkedAudit.Remarks)
+                    ? "[RepaymentsCleared]"
+                    : $"{linkedAudit.Remarks} | [RepaymentsCleared]";
+            }
+        }
+
+        if (dbChanged)
+        {
+            await db.SaveChangesAsync();
+        }
+
+        return dbChanged;
     }
 
 
@@ -4248,100 +4355,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             };
 
             // Populate Debtor Repayments
-            DebtorRepayments.Clear();
-            try
-            {
-                using var db = App.Services.GetRequiredService<FuelPro.Data.FuelProDbContext>();
-                var audit = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
-                    db.DsmApprovalAudits
-                        .Where(a => a.ApprovedDataJson.Contains($"\"DsmEntryId\":{entry.DsmEntryId}") 
-                                 || a.ApprovedDataJson.Contains($"\"DsmEntryId\": {entry.DsmEntryId}")));
-
-                var shiftDate = entry.Shift?.ShiftDate.Date ?? SelectedDate.Date;
-                var shiftNum = entry.Shift?.ShiftType ?? SelectedShift;
-                var dsmTag = $"DSM: {entry.DsmName}";
-                var existingDbReps = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
-                    db.CreditorRepayments
-                        .Where(r => (entry.DsmEntryId > 0 && r.ChequeNo != null && r.ChequeNo.Contains($"[Entry:{entry.DsmEntryId}"))
-                                 || (r.RepaymentDate.Date == shiftDate && r.ShiftNumber == shiftNum && (r.ChequeNo != null && r.ChequeNo.Contains(dsmTag)))));
-
-                if (audit != null && !string.IsNullOrEmpty(audit.OriginalDataJson))
-                {
-                    var parsed = JsonConvert.DeserializeObject<dynamic>(audit.OriginalDataJson);
-                    var repRawList = parsed?.debtorRepayments ?? parsed?.DebtorRepayments ?? parsed?.settlements;
-                    if (repRawList != null)
-                    {
-                        var matchedIds = new HashSet<int>();
-                        int auditRepIndex = 0;
-                        foreach (var rep in repRawList)
-                        {
-                            string debtorName = (rep.debtorName ?? rep.DebtorName ?? rep.customerName ?? rep.customer ?? string.Empty).ToString();
-                            double amount = System.Convert.ToDouble((object?)(rep.amount ?? rep.Amount ?? 0.0));
-                            string paymentMode = (rep.paymentMode ?? rep.PaymentMode ?? rep.mode ?? "Cash").ToString();
-                            string notes = (rep.notes ?? rep.Notes ?? string.Empty).ToString();
-
-                            if (amount > 0 && !string.IsNullOrWhiteSpace(debtorName))
-                            {
-                                var dbMatch = existingDbReps.FirstOrDefault(r => 
-                                    !matchedIds.Contains(r.CreditorRepaymentId)
-                                    && RepaymentIdentityHelper.MatchesEntry(r.ChequeNo, entry.DsmEntryId, auditRepIndex))
-                                    ?? existingDbReps.FirstOrDefault(r => 
-                                        !matchedIds.Contains(r.CreditorRepaymentId)
-                                        && string.Equals(r.CreditorName, debtorName.Trim(), StringComparison.OrdinalIgnoreCase)
-                                        && Math.Abs(r.Amount - amount) < 0.01);
-
-                                int repId = 0;
-                                if (dbMatch != null)
-                                {
-                                    repId = dbMatch.CreditorRepaymentId;
-                                    matchedIds.Add(repId);
-                                }
-
-                                DebtorRepayments.Add(new DsmDebtorRepaymentRow
-                                {
-                                    CreditorRepaymentId = repId,
-                                    DebtorName = debtorName,
-                                    Amount = amount,
-                                    PaymentMode = paymentMode,
-                                    Notes = !string.IsNullOrWhiteSpace(notes) ? notes : RepaymentIdentityHelper.ExtractUserNotes(dbMatch?.ChequeNo, dsmTag),
-                                    OnRowChanged = () =>
-                                    {
-                                        OnPropertyChanged(nameof(HasDebtorRepayments));
-                                        UpdateDirtyState();
-                                    }
-                                });
-                                auditRepIndex++;
-                            }
-                        }
-                    }
-                }
-
-                // If none from audit, check CreditorRepayments for this shift/DSM
-                if (DebtorRepayments.Count == 0 && existingDbReps.Count > 0)
-                {
-                    foreach (var r in existingDbReps)
-                    {
-                        DebtorRepayments.Add(new DsmDebtorRepaymentRow
-                        {
-                            CreditorRepaymentId = r.CreditorRepaymentId,
-                            DebtorName = r.CreditorName,
-                            Amount = r.Amount,
-                            PaymentMode = r.PaymentMode ?? "Cash",
-                            Notes = RepaymentIdentityHelper.ExtractUserNotes(r.ChequeNo, dsmTag),
-                            OnRowChanged = () =>
-                            {
-                                OnPropertyChanged(nameof(HasDebtorRepayments));
-                                UpdateDirtyState();
-                            }
-                        });
-                    }
-                }
-            }
-            catch (System.Exception ex)
-            {
-                Serilog.Log.Error(ex, "Failed to hydrate DebtorRepayments for DsmEntryId {Id}", entry.DsmEntryId);
-            }
-            OnPropertyChanged(nameof(HasDebtorRepayments));
+            await HydrateDebtorRepaymentsAsync(entry);
             OnPropertyChanged(nameof(IsCash3Enabled));
             OnPropertyChanged(nameof(IsCash1DenominationsEnabled));
             OnPropertyChanged(nameof(ShowCash1DenominationFields));
@@ -4613,32 +4627,41 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     public async Task LoadSuggestionsAsync()
     {
         var currentDsm = DsmName;
-        var result = await _dsmProfileRepo.GetAllAsync();
-        DsmOptions.Clear();
-
         var uniqueNames = new System.Collections.Generic.HashSet<string>(System.StringComparer.OrdinalIgnoreCase);
 
-        if (result.Success)
+        if (_dsmProfileRepo != null)
         {
-            foreach (var profile in result.Data!)
+            var result = await _dsmProfileRepo.GetAllAsync();
+            if (result.Success && result.Data != null)
             {
-                if (!string.IsNullOrWhiteSpace(profile.DsmName))
+                foreach (var profile in result.Data)
                 {
-                    uniqueNames.Add(profile.DsmName);
+                    if (!string.IsNullOrWhiteSpace(profile.DsmName))
+                    {
+                        uniqueNames.Add(profile.DsmName);
+                    }
                 }
             }
         }
 
         try
         {
-            using var dbContext = App.Services.GetRequiredService<FuelPro.Data.FuelProDbContext>();
-            var users = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
-                Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(dbContext.DsmUsers));
-            foreach (var user in users)
+            var services = _serviceProvider ?? App.Services;
+            if (services != null)
             {
-                if (!string.IsNullOrWhiteSpace(user.FullName))
+                using var scope = services.CreateScope();
+                var dbContext = scope.ServiceProvider.GetService<FuelPro.Data.FuelProDbContext>();
+                if (dbContext != null)
                 {
-                    uniqueNames.Add(user.FullName);
+                    var users = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
+                        Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(dbContext.DsmUsers));
+                    foreach (var user in users)
+                    {
+                        if (!string.IsNullOrWhiteSpace(user.FullName))
+                        {
+                            uniqueNames.Add(user.FullName);
+                        }
+                    }
                 }
             }
         }
@@ -4647,23 +4670,238 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             Serilog.Log.Error(ex, "Failed to load DsmUsers for manual entry suggestions");
         }
 
-        foreach (var name in uniqueNames.OrderBy(n => n))
+        var orderedDsmNames = uniqueNames.OrderBy(n => n).ToList();
+        bool dsmOptionsChanged = DsmOptions.Count != orderedDsmNames.Count
+            || !DsmOptions.SequenceEqual(orderedDsmNames, StringComparer.Ordinal);
+
+        if (dsmOptionsChanged)
         {
-            DsmOptions.Add(name);
+            bool prevHydrating = _isHydratingEntry;
+            _isHydratingEntry = true;
+            try
+            {
+                DsmOptions.Clear();
+                foreach (var name in orderedDsmNames)
+                {
+                    DsmOptions.Add(name);
+                }
+
+                if (!string.IsNullOrEmpty(currentDsm))
+                {
+                    DsmName = currentDsm;
+                }
+            }
+            finally
+            {
+                _isHydratingEntry = prevHydrating;
+            }
         }
 
-        if (!string.IsNullOrEmpty(currentDsm))
+        if (_creditorRepo != null)
         {
-            DsmName = currentDsm;
-        }
+            var creditorsResult = await _creditorRepo.GetAllActiveWithVehiclesAsync();
+            if (creditorsResult.Success && creditorsResult.Data != null)
+            {
+                var incomingCreditors = creditorsResult.Data;
+                if (!CreditorsListMatches(Creditors, incomingCreditors))
+                {
+                    // Snapshot all row debtor names (and vehicle selections) before touching Creditors so
+                    // editable ComboBox ItemsSource resets cannot erase DebtorName or dirty a saved form.
+                    var repaymentSnapshots = DebtorRepayments
+                        .Select(r => (Row: r, r.DebtorName))
+                        .ToList();
+                    var debitSnapshots = Debits
+                        .Select(d => (Row: d, d.DebtorName, d.VehicleNumber))
+                        .ToList();
 
-        var creditorsResult = await _creditorRepo.GetAllActiveWithVehiclesAsync();
-        Creditors.Clear();
-        if (creditorsResult.Success)
-        {
-            foreach (var c in creditorsResult.Data!)
-                Creditors.Add(c);
+                    bool prevHydrating = _isHydratingEntry;
+                    _isHydratingEntry = true;
+                    try
+                    {
+                        Creditors.Clear();
+                        foreach (var c in incomingCreditors)
+                        {
+                            Creditors.Add(c);
+                        }
+
+                        foreach (var snap in repaymentSnapshots)
+                        {
+                            snap.Row.DebtorName = snap.DebtorName;
+                            snap.Row.NotifyDebtorNameChanged();
+                        }
+
+                        foreach (var snap in debitSnapshots)
+                        {
+                            snap.Row.DebtorName = snap.DebtorName;
+                            snap.Row.VehicleNumber = snap.VehicleNumber;
+                            snap.Row.NotifyDebtorAndVehicleChanged();
+                        }
+                    }
+                    finally
+                    {
+                        _isHydratingEntry = prevHydrating;
+                    }
+                }
+            }
         }
+    }
+
+    private static bool CreditorsListMatches(IList<Creditor> existing, IList<Creditor> incoming)
+    {
+        if (existing.Count != incoming.Count) return false;
+        for (int i = 0; i < existing.Count; i++)
+        {
+            var a = existing[i];
+            var b = incoming[i];
+            if (a.CreditorId != b.CreditorId
+                || !string.Equals(a.Name, b.Name, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            var aVeh = a.Vehicles?.Where(v => v.IsActive).Select(v => v.VehicleNumber).ToList();
+            var bVeh = b.Vehicles?.Where(v => v.IsActive).Select(v => v.VehicleNumber).ToList();
+            if ((aVeh?.Count ?? 0) != (bVeh?.Count ?? 0)) return false;
+            if (aVeh != null && bVeh != null && !aVeh.SequenceEqual(bVeh, StringComparer.Ordinal))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private async Task HydrateDebtorRepaymentsAsync(DsmEntry entry)
+    {
+        DebtorRepayments.Clear();
+        try
+        {
+            var services = _serviceProvider ?? App.Services;
+            if (services == null)
+            {
+                OnPropertyChanged(nameof(HasDebtorRepayments));
+                return;
+            }
+            using var scope = services.CreateScope();
+            var db = scope.ServiceProvider.GetService<FuelPro.Data.FuelProDbContext>();
+            if (db == null)
+            {
+                OnPropertyChanged(nameof(HasDebtorRepayments));
+                return;
+            }
+
+            var audit = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+                db.DsmApprovalAudits
+                    .Where(a => a.ApprovedDataJson.Contains($"\"DsmEntryId\":{entry.DsmEntryId}")
+                             || a.ApprovedDataJson.Contains($"\"DsmEntryId\": {entry.DsmEntryId}")));
+
+            Guid? linkedSubId = audit?.SubmissionId;
+            var shiftDate = entry.Shift?.ShiftDate.Date ?? SelectedDate.Date;
+            var shiftNum = entry.Shift?.ShiftType ?? SelectedShift;
+            var dsmTag = $"DSM: {entry.DsmName}";
+
+            var existingDbReps = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
+                db.CreditorRepayments
+                    .Where(r => (entry.DsmEntryId > 0 && r.ChequeNo != null && (r.ChequeNo.Contains($"[Entry:{entry.DsmEntryId}:") || r.ChequeNo.Contains($"[Entry:{entry.DsmEntryId}]")))
+                             || (linkedSubId.HasValue && r.ChequeNo != null && (r.ChequeNo.Contains($"[Sub:{linkedSubId.Value:N}:") || r.ChequeNo.Contains($"[Sub:{linkedSubId.Value:N}]")))
+                             || (r.RepaymentDate.Date == shiftDate && r.ShiftNumber == shiftNum && r.ChequeNo != null && r.ChequeNo.Contains(dsmTag))));
+
+            var taggedDbReps = existingDbReps
+                .Where(r => RepaymentIdentityHelper.MatchesEntryAnyIndex(r.ChequeNo, entry.DsmEntryId)
+                         || (linkedSubId.HasValue && RepaymentIdentityHelper.MatchesSubmissionAnyIndex(r.ChequeNo, linkedSubId.Value)))
+                .OrderBy(r => RepaymentIdentityHelper.ExtractTagIndex(r.ChequeNo))
+                .ThenBy(r => r.CreditorRepaymentId)
+                .ToList();
+
+            if (taggedDbReps.Count > 0)
+            {
+                foreach (var r in taggedDbReps)
+                {
+                    AddHydratedRepaymentRow(
+                        r.CreditorRepaymentId,
+                        r.CreditorName,
+                        r.Amount,
+                        r.PaymentMode ?? "Cash",
+                        RepaymentIdentityHelper.ExtractUserNotes(r.ChequeNo, dsmTag));
+                }
+            }
+            else if (audit != null
+                  && !string.IsNullOrEmpty(audit.OriginalDataJson)
+                  && !(audit.Remarks?.Contains("[RepaymentsCleared]", StringComparison.Ordinal) ?? false))
+            {
+                var parsed = JsonConvert.DeserializeObject<dynamic>(audit.OriginalDataJson);
+                var repRawList = parsed?.debtorRepayments ?? parsed?.DebtorRepayments ?? parsed?.settlements;
+                if (repRawList != null)
+                {
+                    var matchedIds = new HashSet<int>();
+                    foreach (var rep in repRawList)
+                    {
+                        string auditDebtorName = (rep.debtorName ?? rep.DebtorName ?? rep.customerName ?? rep.customer ?? string.Empty).ToString();
+                        double auditAmount = System.Convert.ToDouble((object?)(rep.amount ?? rep.Amount ?? 0.0));
+                        string auditPaymentMode = (rep.paymentMode ?? rep.PaymentMode ?? rep.mode ?? "Cash").ToString();
+                        string auditNotes = (rep.notes ?? rep.Notes ?? string.Empty).ToString();
+
+                        if (auditAmount > 0 && !string.IsNullOrWhiteSpace(auditDebtorName))
+                        {
+                            var dbMatch = existingDbReps.FirstOrDefault(r =>
+                                !matchedIds.Contains(r.CreditorRepaymentId)
+                                && !RepaymentIdentityHelper.HasAnyOwnershipTag(r.ChequeNo)
+                                && string.Equals(r.CreditorName, auditDebtorName.Trim(), StringComparison.OrdinalIgnoreCase)
+                                && Math.Abs(r.Amount - auditAmount) < 0.01);
+
+                            if (dbMatch != null)
+                            {
+                                matchedIds.Add(dbMatch.CreditorRepaymentId);
+                                AddHydratedRepaymentRow(
+                                    dbMatch.CreditorRepaymentId,
+                                    dbMatch.CreditorName,
+                                    dbMatch.Amount,
+                                    dbMatch.PaymentMode ?? auditPaymentMode,
+                                    !string.IsNullOrWhiteSpace(auditNotes) ? auditNotes : RepaymentIdentityHelper.ExtractUserNotes(dbMatch.ChequeNo, dsmTag));
+                            }
+                            else if (existingDbReps.Count == 0)
+                            {
+                                AddHydratedRepaymentRow(0, auditDebtorName, auditAmount, auditPaymentMode, auditNotes);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (DebtorRepayments.Count == 0 && existingDbReps.Count > 0)
+            {
+                foreach (var r in existingDbReps.Where(r => !RepaymentIdentityHelper.HasAnyOwnershipTag(r.ChequeNo)))
+                {
+                    AddHydratedRepaymentRow(
+                        r.CreditorRepaymentId,
+                        r.CreditorName,
+                        r.Amount,
+                        r.PaymentMode ?? "Cash",
+                        RepaymentIdentityHelper.ExtractUserNotes(r.ChequeNo, dsmTag));
+                }
+            }
+        }
+        catch (System.Exception ex)
+        {
+            Serilog.Log.Error(ex, "Failed to hydrate DebtorRepayments for DsmEntryId {Id}", entry.DsmEntryId);
+        }
+        OnPropertyChanged(nameof(HasDebtorRepayments));
+    }
+
+    private void AddHydratedRepaymentRow(int id, string debtorName, double amount, string paymentMode, string? notes)
+    {
+        DebtorRepayments.Add(new DsmDebtorRepaymentRow
+        {
+            CreditorRepaymentId = id,
+            DebtorName = debtorName,
+            Amount = amount,
+            PaymentMode = paymentMode,
+            Notes = notes,
+            OnRowChanged = () =>
+            {
+                OnPropertyChanged(nameof(HasDebtorRepayments));
+                UpdateDirtyState();
+            }
+        });
     }
 
     public void Dispose()

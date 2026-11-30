@@ -830,16 +830,21 @@
                                         </StackPanel>
                                         <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
                                             <Button Content="+ Add Sale" Command="{Binding AddOilDefSaleCommand}"
+                                                    Visibility="{Binding CanEditPendingOilDef, Converter={StaticResource BoolToVis}}"
+                                                    IsEnabled="{Binding CanEditPendingOilDef}"
                                                     Style="{StaticResource MaterialDesignRaisedButton}" Background="#00796B" BorderBrush="#00796B"
                                                     Height="28" Padding="10,0" Margin="0,0,6,0" FontSize="11"/>
                                             <Button Content="Catalog" Command="{Binding ToggleProductCatalogPanelCommand}"
+                                                    Visibility="{Binding CanManageOilDef, Converter={StaticResource BoolToVis}}"
+                                                    IsEnabled="{Binding CanManageOilDef}"
                                                     Style="{StaticResource MaterialDesignOutlinedButton}"
                                                     Height="28" Padding="10,0" FontSize="11"/>
                                         </StackPanel>
                                     </DockPanel>
 
-                                    <!-- Master Product Catalog Management Drawer (Expandable) -->
+                                    <!-- Master Product Catalog Management Drawer (Expandable, Admin-only) -->
                                     <materialDesign:Card Margin="0,0,0,10" Padding="12" UniformCornerRadius="8" Background="#F5F5F5"
+                                                         IsEnabled="{Binding CanManageOilDef}"
                                                          Visibility="{Binding ShowProductCatalogPanel, Converter={StaticResource BoolToVis}}">
                                         <StackPanel>
                                             <TextBlock Text="Master Product Catalog" FontSize="13" FontWeight="Bold" Foreground="#004D40" Margin="0,0,0,8"/>
@@ -898,6 +903,7 @@
                                                                   DisplayMemberPath="ProductName" SelectedValuePath="Id"
                                                                   SelectedValue="{Binding ProductId, UpdateSourceTrigger=PropertyChanged}"
                                                                   Text="{Binding ProductName, UpdateSourceTrigger=PropertyChanged}"
+                                                                  IsEnabled="{Binding DataContext.CanEditPendingOilDef, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                                   IsEditable="True" Height="32"/>
                                                     </DataTemplate>
                                                 </DataGridTemplateColumn.CellTemplate>
@@ -905,7 +911,9 @@
                                             <DataGridTemplateColumn Header="Qty Sold" Width="*">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
-                                                        <TextBox Text="{Binding Quantity, UpdateSourceTrigger=PropertyChanged, StringFormat={}{0:F2}}" Height="32" FontWeight="SemiBold"/>
+                                                        <TextBox Text="{Binding Quantity, UpdateSourceTrigger=PropertyChanged, StringFormat={}{0:F2}}"
+                                                                 IsReadOnly="{Binding DataContext.IsPendingOilDefReadOnly, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                                 Height="32" FontWeight="SemiBold"/>
                                                     </DataTemplate>
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
@@ -913,7 +921,9 @@
                                             <DataGridTemplateColumn Header="Price (&#x20B9;)" Width="*">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
-                                                        <TextBox Text="{Binding Price, UpdateSourceTrigger=PropertyChanged, StringFormat={}{0:F2}}" Height="32"/>
+                                                        <TextBox Text="{Binding Price, UpdateSourceTrigger=PropertyChanged, StringFormat={}{0:F2}}"
+                                                                 IsReadOnly="{Binding DataContext.IsPendingOilDefReadOnly, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                                 Height="32"/>
                                                     </DataTemplate>
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
@@ -922,6 +932,8 @@
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
                                                         <Button Style="{StaticResource MaterialDesignIconButton}" Height="24" Width="24" Foreground="#D32F2F" ToolTip="Remove Entry"
+                                                                Visibility="{Binding DataContext.CanEditPendingOilDef, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource BoolToVis}}"
+                                                                IsEnabled="{Binding DataContext.CanEditPendingOilDef, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                                 Command="{Binding DataContext.DeleteOilDefSaleCommand, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                                 CommandParameter="{Binding}">
                                                             <materialDesign:PackIcon Kind="TrashCan" Width="16" Height="16"/>

@@ -5,6 +5,7 @@
              xmlns:converters="clr-namespace:FuelPro.UI.Converters">
     <UserControl.Resources>
         <converters:IndianCurrencyConverter x:Key="CurrencyConverter"/>
+        <BooleanToVisibilityConverter x:Key="BoolToVisConverter"/>
         <Style x:Key="MaterialDesignTextBlockCenter" TargetType="TextBlock">
             <Setter Property="TextAlignment" Value="Center"/>
             <Setter Property="HorizontalAlignment" Value="Center"/>
@@ -73,12 +74,15 @@
                                     </StackPanel>
                                     
                                     <TextBox Text="{Binding OilOpeningStock, UpdateSourceTrigger=PropertyChanged}" materialDesign:HintAssist.Hint="Opening Stock (Units/Litres)"
+                                             IsReadOnly="{Binding IsReadOnlyMode}"
                                              Style="{StaticResource MaterialDesignOutlinedTextBox}" Margin="0,0,0,16" Height="48" PreviewTextInput="NumberValidationTextBox"/>
 
                                     <TextBox Text="{Binding OilClosingStock, UpdateSourceTrigger=PropertyChanged}" materialDesign:HintAssist.Hint="Closing Stock (Units/Litres)"
+                                             IsReadOnly="{Binding IsReadOnlyMode}"
                                              Style="{StaticResource MaterialDesignOutlinedTextBox}" Margin="0,0,0,16" Height="48" PreviewTextInput="NumberValidationTextBox"/>
 
                                     <TextBox Text="{Binding OilSalePrice, UpdateSourceTrigger=PropertyChanged}" materialDesign:HintAssist.Hint="Sale Price per Unit (₹)"
+                                             IsReadOnly="{Binding IsReadOnlyMode}"
                                              Style="{StaticResource MaterialDesignOutlinedTextBox}" Margin="0,0,0,8" Height="48" PreviewTextInput="NumberValidationTextBox"/>
                                     
                                     <TextBlock Text="* Litres / units sold will be calculated as: Opening + Purchases - Closing" FontSize="11" Opacity="0.6" Margin="4,4,0,0" TextWrapping="Wrap"/>
@@ -94,14 +98,17 @@
                                     </StackPanel>
                                     
                                     <TextBox Text="{Binding DefOpeningStock, UpdateSourceTrigger=PropertyChanged}" materialDesign:HintAssist.Hint="Opening Stock (Litres)"
+                                             IsReadOnly="{Binding IsReadOnlyMode}"
                                              Style="{StaticResource MaterialDesignOutlinedTextBox}" Margin="0,0,0,16" Height="48" PreviewTextInput="NumberValidationTextBox"/>
 
                                     <TextBox Text="{Binding DefClosingStock, UpdateSourceTrigger=PropertyChanged}" materialDesign:HintAssist.Hint="Closing Stock (Litres)"
+                                             IsReadOnly="{Binding IsReadOnlyMode}"
                                              Style="{StaticResource MaterialDesignOutlinedTextBox}" Margin="0,0,0,16" Height="48" PreviewTextInput="NumberValidationTextBox"/>
 
                                     <TextBox Text="{Binding DefSalePrice, UpdateSourceTrigger=PropertyChanged}" materialDesign:HintAssist.Hint="Sale Price per Litre (₹)"
+                                             IsReadOnly="{Binding IsReadOnlyMode}"
                                              Style="{StaticResource MaterialDesignOutlinedTextBox}" Margin="0,0,0,8" Height="48" PreviewTextInput="NumberValidationTextBox"/>
-
+                                    
                                     <TextBlock Text="* Litres sold will be calculated as: Opening + Purchases - Closing" FontSize="11" Opacity="0.6" Margin="4,4,0,0" TextWrapping="Wrap"/>
                                 </StackPanel>
                             </materialDesign:Card>
@@ -109,7 +116,8 @@
                     </ScrollViewer>
 
                     <!-- Save Button Row -->
-                    <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0">
+                    <StackPanel Grid.Row="2" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,16,0,0"
+                                Visibility="{Binding CanManageOilDef, Converter={StaticResource BoolToVisConverter}}">
                         <Button Content="Save Stock Take" Style="{StaticResource MaterialDesignRaisedButton}"
                                 Command="{Binding SaveStockTakeCommand}" Width="200" Height="40" Background="#2E7D32" BorderBrush="#2E7D32"/>
                     </StackPanel>
@@ -127,7 +135,7 @@
                     <!-- Left: Invoices Grid -->
                     <StackPanel Grid.Column="0" Margin="0,0,16,0">
                         <TextBlock Text="Monthly Invoices Log" FontSize="16" FontWeight="Bold" Margin="0,0,0,12" Foreground="{DynamicResource MaterialDesign.Brush.Primary}"/>
-                        <DataGrid ItemsSource="{Binding Purchases}" AutoGenerateColumns="False" IsReadOnly="True"
+                        <DataGrid ItemsSource="{Binding Purchases}" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False" CanUserDeleteRows="False"
                                   materialDesign:DataGridAssist.CellPadding="10 8" Height="480"
                                   GridLinesVisibility="All"
                                   VerticalGridLinesBrush="#CFD8DC"
@@ -144,7 +152,9 @@
                                 <DataGridTemplateColumn Header="Action" Width="75">
                                     <DataGridTemplateColumn.CellTemplate>
                                         <DataTemplate>
-                                            <Button Style="{StaticResource MaterialDesignIconButton}" 
+                                            <Button Style="{StaticResource MaterialDesignIconButton}"
+                                                    Visibility="{Binding DataContext.CanManageOilDef, RelativeSource={RelativeSource AncestorType=UserControl}, Converter={StaticResource BoolToVisConverter}}"
+                                                    IsEnabled="{Binding DataContext.CanManageOilDef, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                     Command="{Binding DataContext.DeletePurchaseCommand, RelativeSource={RelativeSource AncestorType=UserControl}}" 
                                                     CommandParameter="{Binding}" Height="30" Width="30" Foreground="#C62828">
                                                 <materialDesign:PackIcon Kind="Delete" Width="16" Height="16"/>
@@ -156,8 +166,10 @@
                         </DataGrid>
                     </StackPanel>
 
-                    <!-- Right: Add Purchase Card -->
-                    <materialDesign:Card Grid.Column="1" Padding="16" UniformCornerRadius="8" materialDesign:ElevationAssist.Elevation="Dp1" Height="480" VerticalAlignment="Top">
+                    <!-- Right: Add Purchase Card (Admin-only) -->
+                    <materialDesign:Card Grid.Column="1" Padding="16" UniformCornerRadius="8" materialDesign:ElevationAssist.Elevation="Dp1" Height="480" VerticalAlignment="Top"
+                                         Visibility="{Binding CanManageOilDef, Converter={StaticResource BoolToVisConverter}}"
+                                         IsEnabled="{Binding CanManageOilDef}">
                         <StackPanel>
                             <TextBlock Text="Log Purchase Invoice" FontSize="16" FontWeight="Bold" Margin="0,0,0,16" Foreground="{DynamicResource MaterialDesign.Brush.Primary}"/>
 

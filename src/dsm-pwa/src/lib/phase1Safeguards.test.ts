@@ -285,6 +285,8 @@ describe('Phase 1 Critical Safeguards Verification', () => {
             } else if (table === 'OilDefDailyLogs') {
               // Remote returns empty array for daily logs (no logs for today yet)
               resolve({ data: [], error: null });
+            } else {
+              resolve({ data: [], error: null });
             }
           },
         };

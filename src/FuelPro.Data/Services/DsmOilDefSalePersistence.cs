@@ -5,6 +5,38 @@ namespace FuelPro.Data.Services;
 
 public static class DsmOilDefSalePersistence
 {
+    public static async Task<(OilDefDailyLog Log, bool WasAlreadyMapped)> AddOrAccumulateForSubmissionAsync(
+        FuelProDbContext context,
+        string? remoteSyncGuid,
+        int shiftId,
+        DateTime shiftDate,
+        ProductMaster product,
+        double quantity,
+        double saleRate,
+        CancellationToken cancellationToken = default)
+    {
+        if (!string.IsNullOrWhiteSpace(remoteSyncGuid))
+        {
+            var existingMapping = await context.SyncIdMappings
+                .AsNoTracking()
+                .FirstOrDefaultAsync(
+                    m => m.TableName == "OilDefDailyLogs" && m.RemoteGuid == remoteSyncGuid,
+                    cancellationToken);
+
+            if (existingMapping != null)
+            {
+                var mappedLog = await context.OilDefDailyLogs.FindAsync(new object[] { existingMapping.LocalId }, cancellationToken);
+                if (mappedLog != null)
+                {
+                    return (mappedLog, true);
+                }
+            }
+        }
+
+        var log = await AddOrAccumulateAsync(context, shiftId, shiftDate, product, quantity, saleRate, cancellationToken);
+        return (log, false);
+    }
+
     public static async Task<OilDefDailyLog> AddOrAccumulateAsync(
         FuelProDbContext context,
         int shiftId,

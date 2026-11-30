@@ -105,6 +105,10 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
     private int _activeLoadSequence = 0;
     [ObservableProperty] private double _oilDefSalesTotal;
     public bool HasOilDefSales => OilDefSalesTotal > 0.005;
+    [ObservableProperty] private double _personalLedgerTotal;
+    public bool HasPersonalLedger => PersonalLedgerTotal > 0.005;
+    [ObservableProperty] private double _collectionReductionTotal;
+    public bool HasCollectionReduction => Math.Abs(CollectionReductionTotal) > 0.005;
     [ObservableProperty] private ObservableCollection<DsmPersonalDebtorPrintDto> _personalDebtorRows = new();
     [ObservableProperty] private double _totalDsmLoss;
     [ObservableProperty] private ObservableCollection<CreditorRepayment> _debtorRepayments = new();
@@ -226,13 +230,22 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
         catch { }
     }
 
+    private int _pendingReloadQueued;
+
     private void OnDataChanged()
     {
         if (_shiftRepo == null) return;
         var dispatcher = System.Windows.Application.Current?.Dispatcher;
         if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished && dispatcher.Thread.IsAlive)
         {
-            dispatcher.InvokeAsync(async () => await LoadDayDataAsync());
+            if (System.Threading.Interlocked.Exchange(ref _pendingReloadQueued, 1) == 0)
+            {
+                dispatcher.InvokeAsync(async () =>
+                {
+                    System.Threading.Interlocked.Exchange(ref _pendingReloadQueued, 0);
+                    await LoadDayDataAsync();
+                });
+            }
         }
         else
         {
@@ -361,8 +374,6 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
         LoadingErrorMessage = "";
         try
         {
-            DsmPrintRows = new List<(string Shift, DsmSummaryRowDto Row)>();
-
             // Run independent queries in parallel
             var entriesTask = _dsmRepo.GetEntriesForDateRangeAsync(StartDate.Date, EndDate.Date.AddDays(1));
             var shiftsTask = _shiftRepo.GetShiftsByDateRangeAsync(StartDate.Date, EndDate.Date.AddDays(1));
@@ -371,6 +382,7 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             var settingsTask = _settingsRepo.GetSettingsAsync();
 
             var shiftsResult = await shiftsTask;
+            if (currentSeq != _activeLoadSequence) return;
             var shifts = shiftsResult.Success && shiftsResult.Data != null ? shiftsResult.Data : new List<Shift>();
             var todayShifts = shifts.Where(s => s.ShiftDate.Date >= StartDate.Date && s.ShiftDate.Date <= EndDate.Date).ToList();
             var todayShiftIds = todayShifts.Select(s => s.ShiftId).ToList();
@@ -378,22 +390,24 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             var expTask = _expenseRepo.GetExpensesByShiftIdsAsync(todayShiftIds);
 
             await Task.WhenAll(entriesTask, expTask, repaymentsTask, pdRepaymentsTask, settingsTask);
+            if (currentSeq != _activeLoadSequence) return;
 
             var entriesResult = await entriesTask;
             var allEntries = entriesResult.Success && entriesResult.Data != null ? entriesResult.Data : new List<DsmEntry>();
-            _allEntries = allEntries;
 
             var expResult = await expTask;
             var allExpenses = expResult.Success && expResult.Data != null ? expResult.Data : new List<Expense>();
 
             if (allEntries.Where(e => e.Shift != null && e.Shift.ShiftDate.Date >= StartDate.Date && e.Shift.ShiftDate.Date <= EndDate.Date).Count() == 0)
             {
-                if (currentSeq != _activeLoadSequence) return;
                 LoadingState = ReportLoadingState.Empty;
                 StatusMessage = "No entries found for this date range.";
                 ClearAll();
                 return;
             }
+
+            _allEntries = allEntries;
+            DsmPrintRows = new List<(string Shift, DsmSummaryRowDto Row)>();
 
             // Load repayments for today + 1 day
             DebtorRepayments.Clear();
@@ -452,6 +466,8 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
                 defaultHsd, defaultMsI, defaultMsII, defaultCng,
                 stationName);
 
+            ReportReconciliationHelper.EnsureDayReportReconciliationParity(report);
+
             // Populate DsmPrintRows from report
             foreach (var r in report.DsmSummaryRows)
             {
@@ -507,7 +523,9 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
                              string.Equals(f.FuelType, "Petrol", StringComparison.OrdinalIgnoreCase) ||
                              (f.Description != null && (f.Description.Contains("MS", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("Petrol", StringComparison.OrdinalIgnoreCase))))
                             && !string.Equals(f.FuelType, "SPEED", StringComparison.OrdinalIgnoreCase)
-                            && !(f.Description != null && (f.Description.Contains("SPEED", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("20KL II", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("XP", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("Power", StringComparison.OrdinalIgnoreCase))))
+                            && !string.Equals(f.FuelType, "MS-II", StringComparison.OrdinalIgnoreCase)
+                            && !string.Equals(f.FuelType, "MS-2", StringComparison.OrdinalIgnoreCase)
+                            && !(f.Description != null && (f.Description.Contains("SPEED", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("MS-II", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("MS II", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("20KL II", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("XP", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("Power", StringComparison.OrdinalIgnoreCase))))
                 .Sum(f => f.Litres);
 
             TotalMsIILitres = dsrSource
@@ -540,17 +558,32 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             CollectionRows.Clear();
             double digitalTotal = 0;
             double cashTotal = 0;
+            double personalLedgerTotal = 0;
+            double collectionReductionTotal = 0;
 
             foreach (var c in breakdown)
             {
                 string cat = c.Category;
+                if (cat.Contains("Kandhare", StringComparison.OrdinalIgnoreCase) ||
+                    cat.Contains("Personal Ledger", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(cat, PersonalLedgerTitle, StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!c.IsInformational) personalLedgerTotal += c.Amount;
+                    continue;
+                }
+
+                if (string.Equals(cat, "Collection Reduction", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!c.IsInformational) collectionReductionTotal += c.Amount;
+                    continue;
+                }
+
                 if (cat.Contains("Testing", StringComparison.OrdinalIgnoreCase) ||
                     cat.Equals("Debtors", StringComparison.OrdinalIgnoreCase) ||
                     cat.Equals("Expenses", StringComparison.OrdinalIgnoreCase) ||
                     cat.Contains("DSM Short", StringComparison.OrdinalIgnoreCase) ||
-                    cat.Contains("Kandhare", StringComparison.OrdinalIgnoreCase) ||
-                    cat.Contains("Personal Ledger", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(cat, PersonalLedgerTitle, StringComparison.OrdinalIgnoreCase))
+                    string.Equals(cat, "Oil & DEF Sales", StringComparison.OrdinalIgnoreCase) ||
+                    ReportReconciliationHelper.IsInformationalRecoveryRow(c))
                 {
                     continue;
                 }
@@ -599,7 +632,10 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             SplitCash = TotalCash;
             SplitPhonePe = PhonePeTotal;
             SplitUpi = PhonePeCardTotal;
-            SplitPineLabsCard = breakdown.FirstOrDefault(x => x.Category.Contains("Pine", StringComparison.OrdinalIgnoreCase))?.Amount ?? 0;
+            SplitPineLabsCard = breakdown
+                .Where(x => ReportReconciliationHelper.IsPineLabCodeOrName(x.Category) ||
+                            ReportReconciliationHelper.IsPineLabCodeOrName(x.DescriptionWithBreakdown))
+                .Sum(x => x.Amount);
             if (SplitPineLabsCard == 0 && CreditCardTotal > 0)
             {
                 SplitPineLabsCard = CreditCardTotal;
@@ -623,6 +659,10 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             GrossDaySaleTotal = report.GrandTotalSaleAmount;
             OilDefSalesTotal = report.OilDefSalesTotal;
             OnPropertyChanged(nameof(HasOilDefSales));
+            PersonalLedgerTotal = personalLedgerTotal;
+            OnPropertyChanged(nameof(HasPersonalLedger));
+            CollectionReductionTotal = collectionReductionTotal;
+            OnPropertyChanged(nameof(HasCollectionReduction));
             TotalDsmShort = report.TotalDsmShort;
             PersonalDebtorRows = new ObservableCollection<DsmPersonalDebtorPrintDto>(report.PersonalDebtors ?? new());
             TotalDsmLoss = PersonalDebtorRows.Sum(p => p.Amount);
@@ -635,6 +675,7 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             try
             {
                 var nozzleGroupsList = await _inventoryService.BuildNozzleGroupsForDateRangeAsync(StartDate, EndDate, todayEntriesForNozzles);
+                if (currentSeq != _activeLoadSequence) return;
                 NozzleGroups = new ObservableCollection<NozzleGroupDto>(nozzleGroupsList);
                 if (report != null)
                 {
@@ -645,6 +686,7 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             {
                 _logger.Warning(ex, "Failed to load AGS nozzle groups for day total");
                 var fallbackGroups = await _inventoryService.BuildNozzleGroupsForDateRangeAsync(StartDate, EndDate, todayEntriesForNozzles);
+                if (currentSeq != _activeLoadSequence) return;
                 NozzleGroups = new ObservableCollection<NozzleGroupDto>(fallbackGroups);
                 if (report != null)
                 {
@@ -662,13 +704,13 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             {
                 LoadingState = ReportLoadingState.Error;
                 LoadingErrorMessage = ex.Message;
+                StatusMessage = $"Error loading data: {ex.Message}";
             }
             _logger.Error(ex, "Failed to load day data");
-            StatusMessage = $"Error loading data: {ex.Message}";
         }
         finally
         {
-            IsLoading = false;
+            if (currentSeq == _activeLoadSequence) IsLoading = false;
         }
     }
 
@@ -722,7 +764,7 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
         NozzleSaleRows = new ObservableCollection<NozzleSummaryRowDto>(nozzleRows.OrderBy(r => r.PumpId).ThenBy(r => r.FuelType));
         TotalDayLitres = nozzleRows.Sum(r => r.NetSaleLitres);
         TotalHsdLitres = nozzleRows.Where(r => string.Equals(r.FuelType, "HSD", StringComparison.OrdinalIgnoreCase) || (r.FuelType != null && r.FuelType.Contains("HSD", StringComparison.OrdinalIgnoreCase))).Sum(r => r.NetSaleLitres);
-        TotalMsILitres = nozzleRows.Where(r => string.Equals(r.FuelType, "MS-I", StringComparison.OrdinalIgnoreCase) || (r.FuelType != null && (r.FuelType.Contains("MS-I", StringComparison.OrdinalIgnoreCase) || r.FuelType.Contains("MS- 20KL I", StringComparison.OrdinalIgnoreCase)))).Sum(r => r.NetSaleLitres);
+        TotalMsILitres = nozzleRows.Where(r => (string.Equals(r.FuelType, "MS-I", StringComparison.OrdinalIgnoreCase) || (r.FuelType != null && (r.FuelType.Contains("MS-I", StringComparison.OrdinalIgnoreCase) || r.FuelType.Contains("MS- 20KL I", StringComparison.OrdinalIgnoreCase)))) && !string.Equals(r.FuelType, "MS-II", StringComparison.OrdinalIgnoreCase) && !(r.FuelType != null && (r.FuelType.Contains("MS-II", StringComparison.OrdinalIgnoreCase) || r.FuelType.Contains("20KL II", StringComparison.OrdinalIgnoreCase)))).Sum(r => r.NetSaleLitres);
         TotalMsIILitres = nozzleRows.Where(r => string.Equals(r.FuelType, "MS-II", StringComparison.OrdinalIgnoreCase) || (r.FuelType != null && (r.FuelType.Contains("MS-II", StringComparison.OrdinalIgnoreCase) || r.FuelType.Contains("20KL II", StringComparison.OrdinalIgnoreCase)))).Sum(r => r.NetSaleLitres);
         TotalCngLitres = nozzleRows.Where(r => string.Equals(r.FuelType, "CNG", StringComparison.OrdinalIgnoreCase) || (r.FuelType != null && r.FuelType.Contains("CNG", StringComparison.OrdinalIgnoreCase))).Sum(r => r.NetSaleLitres);
         TotalMsLitres = TotalMsILitres + TotalMsIILitres;
@@ -732,18 +774,28 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
     private void ClearAll()
     {
         CurrentReport = null;
+        LoadingErrorMessage = "";
+        _allEntries.Clear();
+        DsmPrintRows.Clear();
+        CollectionRows.Clear();
+        TestingSummaryRows.Clear();
+        NozzleGroups.Clear();
         NozzleSaleRows.Clear();
         TotalDayLitres = 0;
         TotalHsdLitres = TotalMsILitres = TotalMsIILitres = TotalMsLitres = TotalCngLitres = 0;
         TotalDayFuelSaleAmount = 0;
+        TotalTesting = 0;
 
         PhonePeMorningTotal = PhonePeNightTotal = PhonePeTotal = PhonePeCardMorningTotal = PhonePeCardNightTotal = PhonePeCardTotal = CreditCardMorningTotal = CreditCardNightTotal = CreditCardTotal = PetroCardTotal = BankCashTotal = CashInHandTotal = TotalDigital = TotalCash = TotalDigitalAndCash = OthersTotal = 0;
+        SplitCash = SplitPhonePe = SplitUpi = SplitPineLabsCard = SplitCredit = SplitOther = 0;
         
         CreditorRows.Clear(); CreditorsTotal = 0;
         ExpenseRows.Clear(); ExpensesTotal = 0;
         
-        ReconciliationTotalAmount = GrossDaySaleTotal = Difference = TotalDsmShort = OilDefSalesTotal = 0;
+        ReconciliationTotalAmount = GrossDaySaleTotal = Difference = TotalDsmShort = OilDefSalesTotal = PersonalLedgerTotal = CollectionReductionTotal = 0;
         OnPropertyChanged(nameof(HasOilDefSales));
+        OnPropertyChanged(nameof(HasPersonalLedger));
+        OnPropertyChanged(nameof(HasCollectionReduction));
         PersonalDebtorRows.Clear(); TotalDsmLoss = 0;
         IsBalanced = false;
         DebtorRepayments.Clear();

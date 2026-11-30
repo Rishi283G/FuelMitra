@@ -1558,6 +1558,7 @@ public partial class App : Application
         services.AddTransient<ExcelExportService>();
         services.AddTransient<IAuditLogService, AuditLogService>();
         services.AddTransient<IDayLockService, DayLockService>();
+        services.AddTransient<IOilDefManagementService, OilDefManagementService>();
         // Dynamic Configuration Services
         services.AddSingleton<IFeatureToggleService, FeatureToggleService>();
         services.AddSingleton<ICollectionTypeService, CollectionTypeService>();
@@ -1565,10 +1566,13 @@ public partial class App : Application
         services.AddSingleton<IShiftCycleService, ShiftCycleService>();
 
         // Sync Services
+        services.AddSingleton<FuelPro.Sync.Security.IInstallationIdentityProvider>(_ =>
+            new FuelPro.Sync.Security.InstallationIdentityProvider(Path.GetDirectoryName(DbPath)!));
         services.AddSingleton<FuelPro.Sync.SupabaseHttpClient>();
         services.AddSingleton<FuelPro.Sync.SyncConfigService>();
         services.AddSingleton<FuelPro.Sync.StationPairingService>();
         services.AddSingleton<FuelPro.Sync.SyncEngine>();
+        services.AddSingleton<ISyncSaveCoordinator>(sp => sp.GetRequiredService<FuelPro.Sync.SyncEngine>());
         services.AddSingleton<FuelPro.Sync.DsmSubmissionPollingService>();
 
         // Views

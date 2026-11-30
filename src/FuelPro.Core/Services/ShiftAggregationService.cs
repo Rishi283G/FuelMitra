@@ -423,28 +423,44 @@ public class ShiftAggregationService : IShiftAggregationService
                 }
 
                 var petroCardItems = allItems.Where(IsPetroCardItem).ToList();
-                double petroItemsM = petroCardItems.Where(i => i.Slot == "Morning" || ((isShiftA || isUnassigned) && string.IsNullOrWhiteSpace(i.Slot))).Sum(i => i.Amount);
-                double petroItemsD = petroCardItems.Where(i => i.Slot == "Day" || (isDay && string.IsNullOrWhiteSpace(i.Slot))).Sum(i => i.Amount);
-                double petroItemsN = petroCardItems.Where(i => i.Slot == "Night" || (isShiftC && string.IsNullOrWhiteSpace(i.Slot))).Sum(i => i.Amount);
+                static bool IsBlankOrGeneralSlot(string? slot) =>
+                    string.IsNullOrWhiteSpace(slot) || string.Equals(slot.Trim(), "General", StringComparison.OrdinalIgnoreCase);
+
+                double petroItemsM = petroCardItems.Where(i => string.Equals(i.Slot, "Morning", StringComparison.OrdinalIgnoreCase) || ((isShiftA || isUnassigned) && IsBlankOrGeneralSlot(i.Slot))).Sum(i => i.Amount);
+                double petroItemsD = petroCardItems.Where(i => string.Equals(i.Slot, "Day", StringComparison.OrdinalIgnoreCase) || (isDay && IsBlankOrGeneralSlot(i.Slot))).Sum(i => i.Amount);
+                double petroItemsN = petroCardItems.Where(i => string.Equals(i.Slot, "Night", StringComparison.OrdinalIgnoreCase) || (isShiftC && IsBlankOrGeneralSlot(i.Slot))).Sum(i => i.Amount);
                 double petroItemsTotal = petroCardItems.Sum(i => i.Amount);
 
                 if (petroItemsTotal > 0)
                 {
-                    finalPetroM = (petroM > 0 && Math.Abs(petroM - petroItemsM) < 0.01) ? petroM : (petroM + petroItemsM);
-                    finalPetroD = (petroD > 0 && Math.Abs(petroD - petroItemsD) < 0.01) ? petroD : (petroD + petroItemsD);
-                    finalPetroN = (petroN > 0 && Math.Abs(petroN - petroItemsN) < 0.01) ? petroN : (petroN + petroItemsN);
-
-                    if (isDay)
+                    if (petro > 0 && Math.Abs(petro - petroItemsTotal) < 0.01)
                     {
-                        finalPetro = finalPetroD > 0 ? finalPetroD : (finalPetroM + finalPetroN);
-                    }
-                    else if (isShiftC)
-                    {
-                        finalPetro = finalPetroN > 0 ? finalPetroN : (finalPetroM + finalPetroD);
+                        // Identical total entered in both scalar and itemized form: keep scalar slots without double-counting
+                        finalPetro = petro;
                     }
                     else
                     {
-                        finalPetro = finalPetroM + finalPetroD + finalPetroN;
+                        finalPetroM = (petroM > 0 && Math.Abs(petroM - petroItemsM) < 0.01) ? petroM : (petroM + petroItemsM);
+                        finalPetroD = (petroD > 0 && Math.Abs(petroD - petroItemsD) < 0.01) ? petroD : (petroD + petroItemsD);
+                        finalPetroN = (petroN > 0 && Math.Abs(petroN - petroItemsN) < 0.01) ? petroN : (petroN + petroItemsN);
+
+                        // Include itemized PetroCard from any slot even on single-slot shifts (Shift B / Shift C)
+                        if (isDay)
+                        {
+                            double activeDay = petroD > 0 ? finalPetroD : (finalPetroM + finalPetroN);
+                            double otherSlotsItems = petroD > 0 ? (petroItemsM + petroItemsN) : 0;
+                            finalPetro = activeDay + otherSlotsItems;
+                        }
+                        else if (isShiftC)
+                        {
+                            double activeNight = petroN > 0 ? finalPetroN : (finalPetroM + finalPetroD);
+                            double otherSlotsItems = petroN > 0 ? (petroItemsM + petroItemsD) : 0;
+                            finalPetro = activeNight + otherSlotsItems;
+                        }
+                        else
+                        {
+                            finalPetro = finalPetroM + finalPetroD + finalPetroN;
+                        }
                     }
                 }
 
@@ -463,10 +479,10 @@ public class ShiftAggregationService : IShiftAggregationService
                 double dynTotal = dynamicOnlyItems.Sum(i => i.Amount);
 
                 var dynDict = dynamicOnlyItems
-                    .GroupBy(i => i.CollectionTypeCode, StringComparer.OrdinalIgnoreCase)
+                    .GroupBy(i => IsPineLabsCardItem(i) ? "PINELABS_CARD" : i.CollectionTypeCode, StringComparer.OrdinalIgnoreCase)
                     .ToDictionary(g => g.Key, g => g.Sum(x => x.Amount), StringComparer.OrdinalIgnoreCase);
 
-                if (!pineLabsIsMainCard && pineLabsTotal > 0 && !dynDict.ContainsKey("PINELABS_CARD"))
+                if (!pineLabsIsMainCard && pineLabsTotal > 0)
                 {
                     dynDict["PINELABS_CARD"] = pineLabsTotal;
                 }
@@ -702,11 +718,17 @@ public class ShiftAggregationService : IShiftAggregationService
 
             double physicalTotal = denoms.Sum(d => d.TotalAmount);
 
-            // For Cash1 (Bank Deposit), add the CashDeposit from each DSM's payment collection
+            // For Cash1 (Bank Deposit), resolve per-entry: physical denominations when entered (> 0), else scalar CashDeposit fallback
             if (cashType == "Cash1")
             {
                 dto.CashDepositTotal = entries.Sum(e => e.PaymentCollection?.CashDeposit ?? 0);
-                dto.GrandTotal = physicalTotal > 0 ? physicalTotal : dto.CashDepositTotal;
+                dto.GrandTotal = entries.Sum(e =>
+                {
+                    double entryPhysical = e.CashDenominations?
+                        .Where(c => c.CashType == "Cash1")
+                        .Sum(c => c.TotalAmount) ?? 0;
+                    return entryPhysical > 0 ? entryPhysical : (e.PaymentCollection?.CashDeposit ?? 0);
+                });
             }
             else
             {
