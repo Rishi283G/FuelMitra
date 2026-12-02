@@ -334,21 +334,36 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
 
         CurrentUser = _authService.CurrentUser?.Username ?? "Developer";
 
+        static string FormatSyncTimeDisplay(DateTime dt) =>
+            dt == DateTime.MinValue
+                ? "Never"
+                : (dt.Kind == DateTimeKind.Utc ? dt.ToLocalTime() : dt).ToString("dd MMM yyyy hh:mm tt");
+
         // Listen to sync engine
         _syncEngine.SyncStatusChanged += (status) =>
         {
-            System.Windows.Application.Current.Dispatcher.Invoke(() =>
+            void ApplyStatus()
             {
                 ConnectionStatus = status.IsConnected ? "Connected" : "Offline";
-                LastSyncTime = status.LastSyncTime.ToString("dd MMM yyyy hh:mm tt");
+                LastSyncTime = FormatSyncTimeDisplay(status.LastSyncTime);
                 PendingRecords = status.PendingRecords;
                 IsCloudConnected = status.IsConnected;
-            });
+            }
+
+            var dispatcher = System.Windows.Application.Current?.Dispatcher;
+            if (dispatcher != null && !dispatcher.CheckAccess())
+            {
+                _ = dispatcher.BeginInvoke(ApplyStatus);
+            }
+            else
+            {
+                ApplyStatus();
+            }
         };
 
         var currentStatus = _syncEngine.CurrentStatus;
         ConnectionStatus = currentStatus.IsConnected ? "Connected" : "Offline";
-        LastSyncTime = currentStatus.LastSyncTime.ToString("dd MMM yyyy hh:mm tt");
+        LastSyncTime = FormatSyncTimeDisplay(currentStatus.LastSyncTime);
         PendingRecords = currentStatus.PendingRecords;
         IsCloudConnected = currentStatus.IsConnected;
 

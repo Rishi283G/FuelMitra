@@ -25,9 +25,11 @@ public class DsmCalculationService : IDsmCalculationService
 
             // Canonical Option B: Testing is excluded from TotalCollection.
             // CollectionReduction is deducted exactly once from the canonical total collections.
+            // SettledDebtorRepayments are DSM-collected debtor repayments whose funds already reside inside payment collections
+            // (so they must neither reduce the payment-method amount nor be added again to TotalCollection).
             var totalCollection = totalInDirect + totalCreditors + totalExpenses - reduction;
             var salesLiability = netGrossSales + dsm.ProductSales;
-            var mismatch = totalCollection - salesLiability;
+            var mismatch = totalCollection - (salesLiability + dsm.SettledDebtorRepayments);
 
             return new DsmCalculationResult
             {
@@ -39,6 +41,7 @@ public class DsmCalculationService : IDsmCalculationService
                 TotalInDirect = totalInDirect,
                 TotalCreditors = totalCreditors,
                 TotalExpenses = totalExpenses,
+                SettledDebtorRepayments = dsm.SettledDebtorRepayments,
                 CollectionReduction = reduction,
                 CollectionReductionRemark = dsm.PaymentCollection.CollectionReductionRemark,
                 TotalCollection = totalCollection,

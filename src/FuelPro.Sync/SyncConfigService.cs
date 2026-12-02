@@ -24,6 +24,8 @@ public class SyncConfigService
     private readonly IServiceProvider _serviceProvider;
     private readonly IInstallationIdentityProvider _identityProvider;
     private readonly ILogger _logger = Log.ForContext<SyncConfigService>();
+    private readonly object _settingsCacheLock = new();
+    private (long Epoch, string Fingerprint, SyncSettings Settings)? _cachedSettings;
 
     public event Action<SyncSettings>? SettingsChanged;
 
@@ -165,33 +167,71 @@ public class SyncConfigService
     public async Task<SyncSettings> GetSettingsAsync()
     {
         using var context = CreateDbContext();
-        
-        var url = await GetMetaValueAsync(context, "Sync.SupabaseUrl", "");
-        var apiKeyRaw = await GetMetaValueAsync(context, "Sync.SupabaseApiKey", "");
-        var serviceRoleKeyRaw = await GetMetaValueAsync(context, "Sync.SupabaseServiceRoleKey", "");
+
+        var metaRows = await context.AppMeta
+            .AsNoTracking()
+            .Where(m => m.Key.StartsWith("Sync."))
+            .OrderBy(m => m.Key)
+            .ToListAsync()
+            .ConfigureAwait(false);
+
+        var metaDict = new Dictionary<string, string>(StringComparer.Ordinal);
+        var fpBuilder = new System.Text.StringBuilder();
+        foreach (var row in metaRows)
+        {
+            var val = row.Value ?? string.Empty;
+            metaDict[row.Key] = val;
+            fpBuilder.Append(row.Key).Append('=').Append(val).Append('\n');
+        }
+
+        var currentEpoch = FuelProDbContext.CurrentSyncMetadataEpoch;
+        var fingerprint = fpBuilder.ToString();
+
+        if (metaDict.TryGetValue("Sync.StationId", out var cachedStation) && !string.IsNullOrEmpty(cachedStation))
+        {
+            lock (_settingsCacheLock)
+            {
+                if (_cachedSettings is { } cached
+                    && cached.Epoch == currentEpoch
+                    && string.Equals(cached.Fingerprint, fingerprint, StringComparison.Ordinal))
+                {
+                    return cached.Settings.Clone();
+                }
+            }
+        }
+
+        string GetFromDict(string key, string defaultValue)
+            => metaDict.TryGetValue(key, out var v) && v != null ? v : defaultValue;
+
+        var url = GetFromDict("Sync.SupabaseUrl", "");
+        var apiKeyRaw = GetFromDict("Sync.SupabaseApiKey", "");
+        var serviceRoleKeyRaw = GetFromDict("Sync.SupabaseServiceRoleKey", "");
         var apiKey = Security.WindowsDpapiProtection.Unprotect(apiKeyRaw);
         var serviceRoleKey = Security.WindowsDpapiProtection.Unprotect(serviceRoleKeyRaw);
-        var stationId = await GetMetaValueAsync(context, "Sync.StationId", "");
-        var machineId = await GetMetaValueAsync(context, "Sync.MachineId", "");
-        var dbInstallId = await GetMetaValueAsync(context, "Sync.InstallationId", "");
-        var dbBinding = await GetMetaValueAsync(context, "Sync.InstallationBinding", "");
-        var isEnabledStr = await GetMetaValueAsync(context, "Sync.IsEnabled", "false");
-        var multiComputerStr = await GetMetaValueAsync(context, "Sync.MultiComputerEnabled", "false");
-        var lastSyncStr = await GetMetaValueAsync(context, "Sync.LastSyncTime", "");
-        var lastPullStr = await GetMetaValueAsync(context, "Sync.LastPullTime", "");
-        var isRevokedStr = await GetMetaValueAsync(context, "Sync.IsDeviceRevoked", "false");
-        var revocationReason = await GetMetaValueAsync(context, "Sync.DeviceRevocationReason", "");
-        var requiresReRegStr = await GetMetaValueAsync(context, "Sync.RequiresReRegistration", "false");
+        var stationId = GetFromDict("Sync.StationId", "");
+        var machineId = GetFromDict("Sync.MachineId", "");
+        var dbInstallId = GetFromDict("Sync.InstallationId", "");
+        var dbBinding = GetFromDict("Sync.InstallationBinding", "");
+        var isEnabledStr = GetFromDict("Sync.IsEnabled", "false");
+        var multiComputerStr = GetFromDict("Sync.MultiComputerEnabled", "false");
+        var lastSyncStr = GetFromDict("Sync.LastSyncTime", "");
+        var lastPullStr = GetFromDict("Sync.LastPullTime", "");
+        var isRevokedStr = GetFromDict("Sync.IsDeviceRevoked", "false");
+        var revocationReason = GetFromDict("Sync.DeviceRevocationReason", "");
+        var requiresReRegStr = GetFromDict("Sync.RequiresReRegistration", "false");
 
         bool hasEncryptedApiKey = apiKeyRaw.StartsWith("dpapi:", StringComparison.OrdinalIgnoreCase);
         bool dpapiDecryptionSucceeded = !hasEncryptedApiKey || !string.IsNullOrEmpty(apiKey);
 
+        bool metaUpdated = false;
         if (string.IsNullOrEmpty(stationId))
         {
             // Auto-generate a unique StationId if not configured yet
             stationId = "pump-" + Guid.NewGuid().ToString("n").Substring(0, 12);
-            await SetMetaValueAsync(context, "Sync.StationId", stationId);
-            await context.SaveChangesAsync();
+            await SetMetaValueAsync(context, "Sync.StationId", stationId).ConfigureAwait(false);
+            await context.SaveChangesAsync().ConfigureAwait(false);
+            metaDict["Sync.StationId"] = stationId;
+            metaUpdated = true;
         }
 
         var identityResolution = _identityProvider.ResolveOrBindIdentity(
@@ -201,14 +241,17 @@ public class SyncConfigService
             hasEncryptedApiKey,
             dpapiDecryptionSucceeded);
 
-        bool metaUpdated = false;
+        var originalDbMachineId = machineId;
         machineId = identityResolution.EffectiveMachineId;
 
-        if (identityResolution.ShouldPersistDbBinding || !string.Equals(await GetMetaValueAsync(context, "Sync.MachineId", ""), machineId, StringComparison.Ordinal))
+        if (identityResolution.ShouldPersistDbBinding || !string.Equals(originalDbMachineId, machineId, StringComparison.Ordinal))
         {
-            await SetMetaValueAsync(context, "Sync.MachineId", machineId);
-            await SetMetaValueAsync(context, "Sync.InstallationId", identityResolution.InstallationId);
-            await SetMetaValueAsync(context, "Sync.InstallationBinding", identityResolution.BindingDigest);
+            await SetMetaValueAsync(context, "Sync.MachineId", machineId).ConfigureAwait(false);
+            await SetMetaValueAsync(context, "Sync.InstallationId", identityResolution.InstallationId).ConfigureAwait(false);
+            await SetMetaValueAsync(context, "Sync.InstallationBinding", identityResolution.BindingDigest).ConfigureAwait(false);
+            metaDict["Sync.MachineId"] = machineId;
+            metaDict["Sync.InstallationId"] = identityResolution.InstallationId;
+            metaDict["Sync.InstallationBinding"] = identityResolution.BindingDigest;
             metaUpdated = true;
         }
 
@@ -216,23 +259,35 @@ public class SyncConfigService
         // Preserve all business records, SyncIdMappings, SupabaseUrl, StationId, and untouched metadata.
         if (identityResolution.WasCloneDetected || identityResolution.OwnershipAmbiguous)
         {
-            await SetMetaValueAsync(context, "Sync.LastSyncTime", "");
-            await SetMetaValueAsync(context, "Sync.LastPullTime", "");
-            await SetMetaValueAsync(context, "Sync.IsDeviceRevoked", "false");
-            await SetMetaValueAsync(context, "Sync.DeviceRevocationReason", "");
-            await SetMetaValueAsync(context, "Sync.RequiresReRegistration", "true");
+            await SetMetaValueAsync(context, "Sync.LastSyncTime", "").ConfigureAwait(false);
+            await SetMetaValueAsync(context, "Sync.LastPullTime", "").ConfigureAwait(false);
+            await SetMetaValueAsync(context, "Sync.IsDeviceRevoked", "false").ConfigureAwait(false);
+            await SetMetaValueAsync(context, "Sync.DeviceRevocationReason", "").ConfigureAwait(false);
+            await SetMetaValueAsync(context, "Sync.RequiresReRegistration", "true").ConfigureAwait(false);
             lastSyncStr = "";
             lastPullStr = "";
             isRevokedStr = "false";
             revocationReason = "";
             requiresReRegStr = "true";
+            metaDict["Sync.LastSyncTime"] = "";
+            metaDict["Sync.LastPullTime"] = "";
+            metaDict["Sync.IsDeviceRevoked"] = "false";
+            metaDict["Sync.DeviceRevocationReason"] = "";
+            metaDict["Sync.RequiresReRegistration"] = "true";
             metaUpdated = true;
         }
 
         if (metaUpdated)
         {
-            await context.SaveChangesAsync();
+            await context.SaveChangesAsync().ConfigureAwait(false);
             FuelProDbContext.InvalidateSyncMetadataCache();
+            currentEpoch = FuelProDbContext.CurrentSyncMetadataEpoch;
+            var updatedFp = new System.Text.StringBuilder();
+            foreach (var kv in metaDict.OrderBy(k => k.Key, StringComparer.Ordinal))
+            {
+                updatedFp.Append(kv.Key).Append('=').Append(kv.Value).Append('\n');
+            }
+            fingerprint = updatedFp.ToString();
         }
 
         bool.TryParse(isEnabledStr, out var isEnabled);
@@ -252,7 +307,7 @@ public class SyncConfigService
             isEnabled = false;
         }
 
-        return new SyncSettings
+        var resolved = new SyncSettings
         {
             SupabaseUrl = url,
             SupabaseApiKey = apiKey,
@@ -268,14 +323,22 @@ public class SyncConfigService
             LastSyncTime = effectiveLastSync,
             LastPullTime = effectiveLastPull
         };
+
+        lock (_settingsCacheLock)
+        {
+            _cachedSettings = (currentEpoch, fingerprint, resolved.Clone());
+        }
+
+        return resolved;
     }
 
     public async Task SetDeviceRevocationAsync(bool isRevoked, string? reason = null)
     {
         using var context = CreateDbContext();
-        await SetMetaValueAsync(context, "Sync.IsDeviceRevoked", isRevoked.ToString());
-        await SetMetaValueAsync(context, "Sync.DeviceRevocationReason", reason ?? "");
-        await context.SaveChangesAsync();
+        await SetMetaValueAsync(context, "Sync.IsDeviceRevoked", isRevoked.ToString()).ConfigureAwait(false);
+        await SetMetaValueAsync(context, "Sync.DeviceRevocationReason", reason ?? "").ConfigureAwait(false);
+        await context.SaveChangesAsync().ConfigureAwait(false);
+        InvalidateCache();
     }
 
     public static void ApplyAdminSyncSettings(
@@ -372,20 +435,29 @@ public class SyncConfigService
         await SetMetaValueAsync(context, "Sync.LastSyncTime", settings.LastSyncTime.ToString("o"));
         await SetMetaValueAsync(context, "Sync.LastPullTime", settings.LastPullTime.ToString("o"));
         
-        await context.SaveChangesAsync();
+        await context.SaveChangesAsync().ConfigureAwait(false);
         FuelProDbContext.InvalidateSyncMetadataCache();
+        InvalidateCache();
         SettingsChanged?.Invoke(settings);
+    }
+
+    private void InvalidateCache()
+    {
+        lock (_settingsCacheLock)
+        {
+            _cachedSettings = null;
+        }
     }
 
     private async Task<string> GetMetaValueAsync(FuelProDbContext context, string key, string defaultValue)
     {
-        var meta = await context.AppMeta.FirstOrDefaultAsync(m => m.Key == key);
+        var meta = await context.AppMeta.FirstOrDefaultAsync(m => m.Key == key).ConfigureAwait(false);
         return meta?.Value ?? defaultValue;
     }
 
     private async Task SetMetaValueAsync(FuelProDbContext context, string key, string value)
     {
-        var meta = await context.AppMeta.FirstOrDefaultAsync(m => m.Key == key);
+        var meta = await context.AppMeta.FirstOrDefaultAsync(m => m.Key == key).ConfigureAwait(false);
         if (meta == null)
         {
             meta = new AppMeta { Key = key, Value = value };
@@ -414,4 +486,6 @@ public class SyncSettings
     public string? IdentityDiagnostic { get; set; }
     public DateTime LastSyncTime { get; set; }
     public DateTime LastPullTime { get; set; }
+
+    public SyncSettings Clone() => (SyncSettings)MemberwiseClone();
 }

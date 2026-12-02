@@ -433,6 +433,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     private readonly Action _fuelRatesChangedHandler;
     private readonly Action _dsmEntryChangedHandler;
     private readonly Action _operationalDataPulledHandler;
+    private readonly Action _inventoryChangedHandler;
     private readonly FuelPro.Sync.SyncEngine? _syncEngine;
     private readonly Dictionary<int, double?> _autoFilledAgsClosingReadings = new();
     private bool _disposed;
@@ -771,6 +772,14 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     [ObservableProperty] private double _netGrossSales;
     [ObservableProperty] private string _meterGrossSalesSubtitle = string.Empty;
     [ObservableProperty] private bool _hasTesting;
+    [ObservableProperty] private double _oilSalesTotal;
+    [ObservableProperty] private double _defSalesTotal;
+    [ObservableProperty] private double _settledDebtorRepaymentsTotal;
+    public double OilDefSalesTotal => OilSalesTotal + DefSalesTotal;
+    public bool HasOilSales => OilSalesTotal > 0.005;
+    public bool HasDefSales => DefSalesTotal > 0.005;
+    public bool HasOilDefSales => OilDefSalesTotal > 0.005;
+    public bool HasSettledDebtorRepayments => SettledDebtorRepaymentsTotal > 0.005;
     [ObservableProperty] private double _totalPaymentIn;
     [ObservableProperty] private double _totalDebtors;
     [ObservableProperty] private double _finalAdjusted;
@@ -1478,6 +1487,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 if (!_isHydratingEntry)
                 {
                     _ = LoadShiftEntriesAsync();
+                    if (EditingEntryId.HasValue && EditingEntryId.Value > 0 && !IsDirty)
+                    {
+                        _ = RefreshOilDefSummaryForCurrentEntryAsync();
+                    }
                 }
                 if (!HasActiveUnsavedEdits() && !IsSaved)
                 {
@@ -1497,6 +1510,28 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         };
         FuelPro.Core.Services.DsmEntryService.DsmEntryChanged += _dsmEntryChangedHandler;
 
+        _inventoryChangedHandler = () =>
+        {
+            void ApplyInventoryChanged()
+            {
+                if (!_isHydratingEntry && EditingEntryId.HasValue && EditingEntryId.Value > 0)
+                {
+                    _ = RefreshOilDefSummaryForCurrentEntryAsync();
+                }
+            }
+
+            var dispatcher = System.Windows.Application.Current?.Dispatcher;
+            if (CanDispatchTo(dispatcher))
+            {
+                dispatcher!.BeginInvoke(ApplyInventoryChanged);
+            }
+            else
+            {
+                ApplyInventoryChanged();
+            }
+        };
+        FuelPro.Core.Services.DsmEntryService.InventoryChanged += _inventoryChangedHandler;
+
         _operationalDataPulledHandler = () =>
         {
             void ApplyOperationalDataPulled()
@@ -1504,6 +1539,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 if (!_isHydratingEntry)
                 {
                     _ = LoadShiftEntriesAsync();
+                    if (EditingEntryId.HasValue && EditingEntryId.Value > 0)
+                    {
+                        _ = RefreshOilDefSummaryForCurrentEntryAsync();
+                    }
                 }
 
                 if (HasActiveUnsavedEdits())
@@ -2875,6 +2914,8 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             : string.Empty;
 
         GrossSales = NetGrossSales;
+        SettledDebtorRepaymentsTotal = (double)calc.SettledDebtorRepayments;
+        OnPropertyChanged(nameof(HasSettledDebtorRepayments));
         TotalPaymentIn = (double)calc.TotalInDirect;
         TotalDebtors = (double)calc.TotalCreditors;
         FinalAdjusted = (double)calc.TotalCollection;
@@ -2924,11 +2965,11 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             OnRowChanged = () =>
             {
                 OnPropertyChanged(nameof(HasDebtorRepayments));
-                UpdateDirtyState();
+                RecalculateAll();
             }
         });
         OnPropertyChanged(nameof(HasDebtorRepayments));
-        UpdateDirtyState();
+        RecalculateAll();
     }
 
     [RelayCommand]
@@ -2938,7 +2979,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         {
             DebtorRepayments.Remove(row);
             OnPropertyChanged(nameof(HasDebtorRepayments));
-            UpdateDirtyState();
+            RecalculateAll();
         }
     }
 
@@ -3406,6 +3447,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 outerSaveScope = await syncCoordinator.BeginSaveScopeAsync();
             }
 
+            double settledRepaymentsAmt = ComputeSettledDebtorRepayments();
+            SettledDebtorRepaymentsTotal = settledRepaymentsAmt;
+            OnPropertyChanged(nameof(HasSettledDebtorRepayments));
+
             var result = await _dsmService.SaveCompleteEntryAsync(
                 SelectedDate, SelectedShift, DsmName, SelectedPump.PumpId,
                 nozzleModels, payment, debitModels, testingModels, expenseModels, cashModels,
@@ -3417,7 +3462,9 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 kpModels,
                 qrModels,
                 connectedPumpIds: ActiveConnectedPumpIds,
-                suppressChangeNotification: true);
+                suppressChangeNotification: true,
+                productSales: (decimal)OilDefSalesTotal,
+                settledDebtorRepayments: (decimal)settledRepaymentsAmt);
 
             if (result.Success)
             {
@@ -3705,6 +3752,11 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         QrPayments.Clear();
         DebtorRepayments.Clear();
         OnPropertyChanged(nameof(HasDebtorRepayments));
+        OilSalesTotal = 0;
+        DefSalesTotal = 0;
+        SettledDebtorRepaymentsTotal = 0;
+        NotifyOilDefTotalsChanged();
+        OnPropertyChanged(nameof(HasSettledDebtorRepayments));
         OtpTransactions.Clear();
         OnOtpTransactionsChanged();
         TidTransactions.Clear();
@@ -4354,8 +4406,9 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 OnTotalChanged = RecalculateAll
             };
 
-            // Populate Debtor Repayments
+            // Populate Debtor Repayments & Oil/DEF summary totals
             await HydrateDebtorRepaymentsAsync(entry);
+            await HydrateOilDefSummaryAsync(entry);
             OnPropertyChanged(nameof(IsCash3Enabled));
             OnPropertyChanged(nameof(IsCash1DenominationsEnabled));
             OnPropertyChanged(nameof(ShowCash1DenominationFields));
@@ -4899,9 +4952,186 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             OnRowChanged = () =>
             {
                 OnPropertyChanged(nameof(HasDebtorRepayments));
-                UpdateDirtyState();
+                RecalculateAll();
             }
         });
+    }
+
+    private void NotifyOilDefTotalsChanged()
+    {
+        OnPropertyChanged(nameof(OilDefSalesTotal));
+        OnPropertyChanged(nameof(HasOilSales));
+        OnPropertyChanged(nameof(HasDefSales));
+        OnPropertyChanged(nameof(HasOilDefSales));
+    }
+
+    private double ComputeSettledDebtorRepayments()
+    {
+        return DebtorRepayments
+            .Where(r => !string.IsNullOrWhiteSpace(r.DebtorName)
+                     && (r.Amount ?? 0) > 0
+                     && DebtorRepaymentAccountingHelper.IsDrawerOrDigitalCollectionMode(r.PaymentMode, _cachedAllCollectionTypes))
+            .Sum(r => r.Amount ?? 0);
+    }
+
+    private async Task HydrateOilDefSummaryAsync(DsmEntry? entry)
+    {
+        OilSalesTotal = 0;
+        DefSalesTotal = 0;
+        if (entry == null || entry.ShiftId <= 0)
+        {
+            NotifyOilDefTotalsChanged();
+            return;
+        }
+
+        try
+        {
+            var services = _serviceProvider ?? App.Services;
+            if (services == null)
+            {
+                NotifyOilDefTotalsChanged();
+                return;
+            }
+            using var scope = services.CreateScope();
+            var db = scope.ServiceProvider.GetService<FuelPro.Data.FuelProDbContext>();
+            if (db == null)
+            {
+                NotifyOilDefTotalsChanged();
+                return;
+            }
+
+            var (oilTotal, defTotal) = await ResolveEntryOilDefTotalsAsync(db, entry.DsmEntryId, entry.ShiftId);
+            OilSalesTotal = oilTotal;
+            DefSalesTotal = defTotal;
+        }
+        catch (System.Exception ex)
+        {
+            Serilog.Log.Error(ex, "Failed to hydrate Oil/DEF summary for DsmEntryId {Id}", entry.DsmEntryId);
+        }
+        NotifyOilDefTotalsChanged();
+    }
+
+    private async Task RefreshOilDefSummaryForCurrentEntryAsync()
+    {
+        if (!EditingEntryId.HasValue || EditingEntryId.Value <= 0) return;
+        try
+        {
+            var services = _serviceProvider ?? App.Services;
+            if (services == null) return;
+            using var scope = services.CreateScope();
+            var db = scope.ServiceProvider.GetService<FuelPro.Data.FuelProDbContext>();
+            if (db == null) return;
+
+            var entry = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+                Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.DsmEntries),
+                e => e.DsmEntryId == EditingEntryId.Value);
+            if (entry == null) return;
+
+            var (oilTotal, defTotal) = await ResolveEntryOilDefTotalsAsync(db, entry.DsmEntryId, entry.ShiftId);
+            if (Math.Abs(OilSalesTotal - oilTotal) > 0.005 || Math.Abs(DefSalesTotal - defTotal) > 0.005)
+            {
+                OilSalesTotal = oilTotal;
+                DefSalesTotal = defTotal;
+                NotifyOilDefTotalsChanged();
+                RecalculateAll();
+            }
+        }
+        catch (System.Exception ex)
+        {
+            Serilog.Log.Warning(ex, "Failed to refresh Oil/DEF summary for DsmEntryId {Id}", EditingEntryId);
+        }
+    }
+
+    private static async Task<(double OilTotal, double DefTotal)> ResolveEntryOilDefTotalsAsync(
+        FuelPro.Data.FuelProDbContext db,
+        int dsmEntryId,
+        int shiftId)
+    {
+        int shiftPrimaryCount = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.CountAsync(
+            Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.DsmEntries),
+            e => e.ShiftId == shiftId && e.ReconciledToPumpId == null);
+
+        var audit = dsmEntryId > 0
+            ? await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
+                Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.DsmApprovalAudits)
+                    .Where(a => a.ApprovedDataJson.Contains($"\"DsmEntryId\":{dsmEntryId}")
+                             || a.ApprovedDataJson.Contains($"\"DsmEntryId\": {dsmEntryId}"))
+                    .OrderByDescending(a => a.ApprovedAt))
+            : null;
+
+        if (shiftPrimaryCount <= 1)
+        {
+            var shiftLogs = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
+                Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.Include(
+                    Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.OilDefDailyLogs),
+                    o => o.Product)
+                .Where(o => o.ShiftId == shiftId && o.SoldQuantity > 0));
+
+            if (shiftLogs.Count > 0)
+            {
+                double oil = 0;
+                double def = 0;
+                foreach (var log in shiftLogs)
+                {
+                    string cat = log.Product?.Category ?? log.ProductType ?? "Oil";
+                    double val = log.SalesValue;
+                    if (string.Equals(cat, "DEF", StringComparison.OrdinalIgnoreCase))
+                        def += val;
+                    else
+                        oil += val;
+                }
+                return (oil, def);
+            }
+        }
+
+        if (audit != null)
+        {
+            var fromApproved = TryExtractOilDefTotalsFromJson(audit.ApprovedDataJson);
+            if (fromApproved.HasSales)
+            {
+                return (fromApproved.OilTotal, fromApproved.DefTotal);
+            }
+            var fromOriginal = TryExtractOilDefTotalsFromJson(audit.OriginalDataJson);
+            if (fromOriginal.HasSales)
+            {
+                return (fromOriginal.OilTotal, fromOriginal.DefTotal);
+            }
+        }
+
+        return (0, 0);
+    }
+
+    private static (bool HasSales, double OilTotal, double DefTotal) TryExtractOilDefTotalsFromJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return (false, 0, 0);
+        try
+        {
+            var obj = Newtonsoft.Json.Linq.JObject.Parse(json);
+            var arr = (obj["oilDefSales"] ?? obj["OilDefSales"]) as Newtonsoft.Json.Linq.JArray;
+            if (arr == null || arr.Count == 0) return (false, 0, 0);
+
+            double oil = 0;
+            double def = 0;
+            bool any = false;
+            foreach (var item in arr)
+            {
+                double qty = (double?)(item["quantity"] ?? item["Quantity"]) ?? 0;
+                if (qty <= 0) continue;
+                double price = (double?)(item["price"] ?? item["Price"]) ?? 0;
+                double total = (double?)(item["total"] ?? item["Total"]) ?? (qty * price);
+                string cat = (string?)(item["category"] ?? item["Category"]) ?? "Oil";
+                if (string.Equals(cat, "DEF", StringComparison.OrdinalIgnoreCase))
+                    def += total;
+                else
+                    oil += total;
+                any = true;
+            }
+            return (any, oil, def);
+        }
+        catch
+        {
+            return (false, 0, 0);
+        }
     }
 
     public void Dispose()
@@ -4935,6 +5165,9 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
         if (_dsmEntryChangedHandler != null)
             FuelPro.Core.Services.DsmEntryService.DsmEntryChanged -= _dsmEntryChangedHandler;
+
+        if (_inventoryChangedHandler != null)
+            FuelPro.Core.Services.DsmEntryService.InventoryChanged -= _inventoryChangedHandler;
 
         if (_syncEngine != null && _operationalDataPulledHandler != null)
             _syncEngine.OperationalDataPulled -= _operationalDataPulledHandler;
@@ -5133,7 +5366,9 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                     Rate = (decimal)(x.Rate ?? 0),
                     Amount = (decimal)x.Amount
                 })
-                .ToList()
+                .ToList(),
+            ProductSales = (decimal)OilDefSalesTotal,
+            SettledDebtorRepayments = (decimal)ComputeSettledDebtorRepayments()
         };
     }
 
@@ -5651,24 +5886,29 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
         double totalFuelCollection = breakdownList.Where(b => !b.IsInformational).Sum(b => b.Amount);
         double authoritativeCollection = totalFuelCollection > 0 ? totalFuelCollection : FinalAdjusted;
-        double authoritativeGross = GrossSales;
-        double authoritativeMismatch = authoritativeCollection - authoritativeGross;
+        double authoritativeGross = NetGrossSales > 0 ? NetGrossSales : GrossSales;
         double totalDebtorRepayments = DebtorRepayments
             .Where(r => (r.Amount ?? 0) > 0)
             .Sum(r => r.Amount ?? 0);
+        double settledDebtorRepayments = ComputeSettledDebtorRepayments();
+        double authoritativeMismatch = authoritativeCollection - (authoritativeGross + OilDefSalesTotal + settledDebtorRepayments);
 
         var recon = new DsmReconciliationPrintBlock
         {
-            GrossSales            = authoritativeGross,
-            TotalSales            = authoritativeGross,
-            DebtorRepaymentsAdded = totalDebtorRepayments,
-            ExpectedGrossAmount   = authoritativeGross,
-            TotalCollection       = authoritativeCollection,
-            Creditors             = TotalDebtors,
-            Testing               = testAmt,
-            Expenses              = expAmt,
-            Cash                  = c2,
-            Mismatch              = authoritativeMismatch
+            GrossSales              = authoritativeGross,
+            TotalSales              = authoritativeGross,
+            DebtorRepaymentsAdded   = totalDebtorRepayments,
+            SettledDebtorRepayments = settledDebtorRepayments,
+            OilTotal                = OilSalesTotal,
+            DefTotal                = DefSalesTotal,
+            OilDefSalesTotal        = OilDefSalesTotal,
+            ExpectedGrossAmount     = authoritativeGross + OilDefSalesTotal + settledDebtorRepayments,
+            TotalCollection         = authoritativeCollection,
+            Creditors               = TotalDebtors,
+            Testing                 = testAmt,
+            Expenses                = expAmt,
+            Cash                    = c2,
+            Mismatch                = authoritativeMismatch
         };
 
         var personalDebtorPrintRows = DebtorRepayments

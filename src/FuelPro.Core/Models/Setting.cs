@@ -113,7 +113,15 @@ public class Setting
                 // Fallbacks for standard tanks / fuel types if not in JSON
                 if (!dict.ContainsKey("HSD - 20KL") && !dict.ContainsKey("HSD")) dict["HSD - 20KL"] = HsdRate;
                 if (!dict.ContainsKey("MS - 20KL") && !dict.ContainsKey("MS-I") && !dict.ContainsKey("MS")) dict["MS - 20KL"] = MsIRate;
-                if (!dict.ContainsKey("HSD - 20KL II") && !dict.ContainsKey("HSD II") && !dict.ContainsKey("MS-II")) dict["HSD - 20KL II"] = MsIIRate;
+                bool isHsdSecondTank = IsTankDeclaredAsHsd("HSD - 20KL II");
+                if (isHsdSecondTank)
+                {
+                    dict["HSD - 20KL II"] = HsdRate;
+                }
+                else if (!dict.ContainsKey("HSD - 20KL II") && !dict.ContainsKey("HSD II") && !dict.ContainsKey("MS-II"))
+                {
+                    dict["HSD - 20KL II"] = MsIIRate;
+                }
                 if (!dict.ContainsKey("CNG") && !dict.ContainsKey("CNG Line")) dict["CNG"] = CngRate;
 
                 // Ensure cross-aliases exist so lookups by standard fuel name or tank name succeed
@@ -146,7 +154,7 @@ public class Setting
                 MsIRate = ms1;
             if (_fuelRatesCache.TryGetValue("MS-II", out var ms2Rate) ||
                 _fuelRatesCache.TryGetValue("MS - 20KL II", out ms2Rate) ||
-                _fuelRatesCache.TryGetValue("HSD - 20KL II", out ms2Rate))
+                (!IsTankDeclaredAsHsd("HSD - 20KL II") && _fuelRatesCache.TryGetValue("HSD - 20KL II", out ms2Rate)))
                 MsIIRate = ms2Rate;
             if (_fuelRatesCache.TryGetValue("CNG", out var cng) || _fuelRatesCache.TryGetValue("CNG Line", out cng))
                 CngRate = cng;
@@ -249,6 +257,73 @@ public class Setting
             if (rates.TryGetValue("CNG Line", out rate) && rate > 0) return rate;
             if (rates.TryGetValue("CNG", out rate) && rate > 0) return rate;
             return CngRate > 0 ? CngRate : defaultFallback;
+        }
+
+        return defaultFallback;
+    }
+
+    private bool IsTankDeclaredAsHsd(string tankName)
+    {
+        if (string.IsNullOrWhiteSpace(TankDefinitionsJson) || string.IsNullOrWhiteSpace(tankName))
+            return false;
+
+        try
+        {
+            var tanks = System.Text.Json.JsonSerializer.Deserialize<List<TankDefinition>>(TankDefinitionsJson);
+            if (tanks == null) return false;
+            return tanks.Any(t =>
+                string.Equals(t.TankName?.Trim(), tankName.Trim(), StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(t.FuelType) &&
+                (t.FuelType.Contains("HSD", StringComparison.OrdinalIgnoreCase) ||
+                 t.FuelType.Contains("DIESEL", StringComparison.OrdinalIgnoreCase)));
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Gets the authoritative rate for a tank using its declared FuelType as the authoritative product family,
+    /// preventing legacy tank names like "HSD - 20KL II" from inheriting MS-II rates when declared as HSD.
+    /// </summary>
+    public double GetRateForTank(string? tankName, string? fuelType, double defaultFallback = 0.0)
+    {
+        string cleanFuel = fuelType?.Trim() ?? string.Empty;
+        string cleanTank = tankName?.Trim() ?? string.Empty;
+
+        if (!string.IsNullOrEmpty(cleanFuel))
+        {
+            bool fuelIsHsd = cleanFuel.Contains("HSD", StringComparison.OrdinalIgnoreCase) ||
+                             cleanFuel.Contains("DIESEL", StringComparison.OrdinalIgnoreCase);
+            bool tankHasLegacySecondSuffix = cleanTank.Contains("II", StringComparison.OrdinalIgnoreCase) &&
+                                             cleanTank.Contains("HSD", StringComparison.OrdinalIgnoreCase);
+
+            if (fuelIsHsd && tankHasLegacySecondSuffix)
+            {
+                return GetRateFor(cleanFuel, defaultFallback);
+            }
+
+            if (!string.IsNullOrEmpty(cleanTank))
+            {
+                // Reject explicit tank lookup only if it would pull a conflicting product family's rate
+                var rates = FuelRates;
+                if (rates.TryGetValue(cleanTank, out var directTankRate) && directTankRate > 0)
+                {
+                    if (!fuelIsHsd || Math.Abs(directTankRate - HsdRate) < 0.001 || Math.Abs(HsdRate) < 0.001)
+                    {
+                        return directTankRate;
+                    }
+                }
+            }
+
+            double fuelRate = GetRateFor(cleanFuel, 0.0);
+            if (fuelRate > 0) return fuelRate;
+        }
+
+        if (!string.IsNullOrEmpty(cleanTank))
+        {
+            return GetRateFor(cleanTank, defaultFallback);
         }
 
         return defaultFallback;

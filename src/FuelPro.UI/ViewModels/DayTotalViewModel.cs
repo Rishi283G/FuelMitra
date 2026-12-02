@@ -109,6 +109,8 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
     public bool HasPersonalLedger => PersonalLedgerTotal > 0.005;
     [ObservableProperty] private double _collectionReductionTotal;
     public bool HasCollectionReduction => Math.Abs(CollectionReductionTotal) > 0.005;
+    [ObservableProperty] private double _dsmSettledRepaymentsTotal;
+    public bool HasDsmSettledRepayments => Math.Abs(DsmSettledRepaymentsTotal) > 0.005;
     [ObservableProperty] private ObservableCollection<DsmPersonalDebtorPrintDto> _personalDebtorRows = new();
     [ObservableProperty] private double _totalDsmLoss;
     [ObservableProperty] private ObservableCollection<CreditorRepayment> _debtorRepayments = new();
@@ -560,6 +562,7 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             double cashTotal = 0;
             double personalLedgerTotal = 0;
             double collectionReductionTotal = 0;
+            double dsmSettledRepaymentsTotal = 0;
 
             foreach (var c in breakdown)
             {
@@ -578,11 +581,17 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
                     continue;
                 }
 
+                if (string.Equals(cat, "DSM Debtor Recoveries Offset", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (!c.IsInformational) dsmSettledRepaymentsTotal += c.Amount;
+                    continue;
+                }
+
                 if (cat.Contains("Testing", StringComparison.OrdinalIgnoreCase) ||
                     cat.Equals("Debtors", StringComparison.OrdinalIgnoreCase) ||
                     cat.Equals("Expenses", StringComparison.OrdinalIgnoreCase) ||
                     cat.Contains("DSM Short", StringComparison.OrdinalIgnoreCase) ||
-                    string.Equals(cat, "Oil & DEF Sales", StringComparison.OrdinalIgnoreCase) ||
+                    ReportReconciliationHelper.IsOilOrDefCategory(cat) ||
                     ReportReconciliationHelper.IsInformationalRecoveryRow(c))
                 {
                     continue;
@@ -663,6 +672,8 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             OnPropertyChanged(nameof(HasPersonalLedger));
             CollectionReductionTotal = collectionReductionTotal;
             OnPropertyChanged(nameof(HasCollectionReduction));
+            DsmSettledRepaymentsTotal = dsmSettledRepaymentsTotal;
+            OnPropertyChanged(nameof(HasDsmSettledRepayments));
             TotalDsmShort = report.TotalDsmShort;
             PersonalDebtorRows = new ObservableCollection<DsmPersonalDebtorPrintDto>(report.PersonalDebtors ?? new());
             TotalDsmLoss = PersonalDebtorRows.Sum(p => p.Amount);
@@ -792,10 +803,11 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
         CreditorRows.Clear(); CreditorsTotal = 0;
         ExpenseRows.Clear(); ExpensesTotal = 0;
         
-        ReconciliationTotalAmount = GrossDaySaleTotal = Difference = TotalDsmShort = OilDefSalesTotal = PersonalLedgerTotal = CollectionReductionTotal = 0;
+        ReconciliationTotalAmount = GrossDaySaleTotal = Difference = TotalDsmShort = OilDefSalesTotal = PersonalLedgerTotal = CollectionReductionTotal = DsmSettledRepaymentsTotal = 0;
         OnPropertyChanged(nameof(HasOilDefSales));
         OnPropertyChanged(nameof(HasPersonalLedger));
         OnPropertyChanged(nameof(HasCollectionReduction));
+        OnPropertyChanged(nameof(HasDsmSettledRepayments));
         PersonalDebtorRows.Clear(); TotalDsmLoss = 0;
         IsBalanced = false;
         DebtorRepayments.Clear();

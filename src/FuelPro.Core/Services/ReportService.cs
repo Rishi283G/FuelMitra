@@ -129,14 +129,16 @@ public class ReportService : IReportService
         dto.DebtorRepaymentsTotal = repaymentsList.Sum(r => r.Amount);
         dto.DebtorRecoveriesTotal = repaymentsList.Where(r => !r.CreditorName.Contains("DSM Loss", StringComparison.OrdinalIgnoreCase)).Sum(r => r.Amount);
         dto.DsmRecoveriesTotal = repaymentsList.Where(r => r.CreditorName.Contains("DSM Loss", StringComparison.OrdinalIgnoreCase)).Sum(r => r.Amount);
+        double cashRep = 0, phonePeRep = 0, creditCardRep = 0, petroCardRep = 0, bankCashRep = 0;
         foreach (var r in repaymentsList)
         {
-            string mode = r.PaymentMode ?? "";
-            if (string.Equals(mode, "Cash", StringComparison.OrdinalIgnoreCase)) dto.CashRepayments += r.Amount;
-            else if (string.Equals(mode, "PhonePe", StringComparison.OrdinalIgnoreCase) || string.Equals(mode, "PhonePe UPI", StringComparison.OrdinalIgnoreCase)) dto.PhonePeRepayments += r.Amount;
-            else if (string.Equals(mode, "Credit Card", StringComparison.OrdinalIgnoreCase) || string.Equals(mode, "PineLabs Card", StringComparison.OrdinalIgnoreCase)) dto.CreditCardRepayments += r.Amount;
-            else if (string.Equals(mode, "PetroCard", StringComparison.OrdinalIgnoreCase) || string.Equals(mode, "Petro Card", StringComparison.OrdinalIgnoreCase)) dto.PetroCardRepayments += r.Amount;
-            else if (string.Equals(mode, "Bank Transfer", StringComparison.OrdinalIgnoreCase) || string.Equals(mode, "Cheque", StringComparison.OrdinalIgnoreCase)) dto.BankCashRepayments += r.Amount;
+            AccumulateRepaymentModeTotals(
+                r,
+                ref cashRep,
+                ref phonePeRep,
+                ref creditCardRep,
+                ref petroCardRep,
+                ref bankCashRep);
 
             string refNo = "";
             if (!string.IsNullOrWhiteSpace(r.ReferenceDisplay) && r.ReferenceDisplay != "—")
@@ -186,6 +188,11 @@ public class ReportService : IReportService
         }
 
         // Build generic RepaymentBreakdown
+        dto.CashRepayments = cashRep;
+        dto.PhonePeRepayments = phonePeRep;
+        dto.CreditCardRepayments = creditCardRep;
+        dto.PetroCardRepayments = petroCardRep;
+        dto.BankCashRepayments = bankCashRep;
         dto.RepaymentBreakdown = repaymentsList
             .GroupBy(r => r.PaymentMode ?? "Unknown")
             .Select(g => new RepaymentBreakdownDto
@@ -531,9 +538,7 @@ public class ReportService : IReportService
             }
 
             double dynamicRecovery = repaymentsList
-                .Where(r => string.Equals(r.PaymentMode, t.DisplayName, StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(r.PaymentMode, t.Code, StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(r.PaymentMode?.Replace("_", "")?.Replace(" ", ""), cleanTCode, StringComparison.OrdinalIgnoreCase))
+                .Where(r => DebtorRepaymentAccountingHelper.MatchesCollectionType(r.PaymentMode, t))
                 .Sum(r => r.Amount);
 
             breakdownList.Add(new CollectionCategoryDto
@@ -581,17 +586,6 @@ public class ReportService : IReportService
             breakdownList.Add(new() { Category = GetPersonalLedgerCategory(), Amount = khandhareTotal, BaseAmount = khandhareTotal, RecoveryAmount = 0 });
         }
 
-        if (dto.OilDefSalesTotal > 0)
-        {
-            breakdownList.Add(new CollectionCategoryDto
-            {
-                Category = "Oil & DEF Sales",
-                Amount = dto.OilDefSalesTotal,
-                BaseAmount = dto.OilDefSalesTotal,
-                RecoveryAmount = 0
-            });
-        }
-
         foreach (var testItem in testingSummaryList.Where(t => t.Amount > 0 || t.VolumeLitres > 0))
         {
             breakdownList.Add(new CollectionCategoryDto
@@ -628,6 +622,13 @@ public class ReportService : IReportService
                 RecoveryAmount = 0
             });
         }
+
+        dto.DsmSettledRepaymentsTotal = AppendDsmRepaymentOffsetAndOilDefBreakdown(
+            breakdownList,
+            repaymentsList,
+            allColTypes,
+            dto.OilDefSalesTotal,
+            dto.DsrTotalFuelAmount);
 
         // totalDsmShort is preserved on DTO metadata (TotalDsmShort), excluded from CollectionBreakdown
 
@@ -796,14 +797,16 @@ public class ReportService : IReportService
         dto.DebtorRepaymentsTotal = repaymentsList.Sum(r => r.Amount);
         dto.DebtorRecoveriesTotal = repaymentsList.Where(r => !r.CreditorName.Contains("DSM Loss", StringComparison.OrdinalIgnoreCase)).Sum(r => r.Amount);
         dto.DsmRecoveriesTotal = repaymentsList.Where(r => r.CreditorName.Contains("DSM Loss", StringComparison.OrdinalIgnoreCase)).Sum(r => r.Amount);
+        double cashRep = 0, phonePeRep = 0, creditCardRep = 0, petroCardRep = 0, bankCashRep = 0;
         foreach (var r in repaymentsList)
         {
-            string mode = r.PaymentMode ?? "";
-            if (string.Equals(mode, "Cash", StringComparison.OrdinalIgnoreCase)) dto.CashRepayments += r.Amount;
-            else if (string.Equals(mode, "PhonePe", StringComparison.OrdinalIgnoreCase) || string.Equals(mode, "PhonePe UPI", StringComparison.OrdinalIgnoreCase)) dto.PhonePeRepayments += r.Amount;
-            else if (string.Equals(mode, "Credit Card", StringComparison.OrdinalIgnoreCase) || string.Equals(mode, "PineLabs Card", StringComparison.OrdinalIgnoreCase)) dto.CreditCardRepayments += r.Amount;
-            else if (string.Equals(mode, "PetroCard", StringComparison.OrdinalIgnoreCase) || string.Equals(mode, "Petro Card", StringComparison.OrdinalIgnoreCase)) dto.PetroCardRepayments += r.Amount;
-            else if (string.Equals(mode, "Bank Transfer", StringComparison.OrdinalIgnoreCase) || string.Equals(mode, "Cheque", StringComparison.OrdinalIgnoreCase)) dto.BankCashRepayments += r.Amount;
+            AccumulateRepaymentModeTotals(
+                r,
+                ref cashRep,
+                ref phonePeRep,
+                ref creditCardRep,
+                ref petroCardRep,
+                ref bankCashRep);
 
             string refNo = "";
             if (!string.IsNullOrWhiteSpace(r.ReferenceDisplay) && r.ReferenceDisplay != "—")
@@ -853,6 +856,11 @@ public class ReportService : IReportService
         }
 
         // Build generic RepaymentBreakdown
+        dto.CashRepayments = cashRep;
+        dto.PhonePeRepayments = phonePeRep;
+        dto.CreditCardRepayments = creditCardRep;
+        dto.PetroCardRepayments = petroCardRep;
+        dto.BankCashRepayments = bankCashRep;
         dto.RepaymentBreakdown = repaymentsList
             .GroupBy(r => r.PaymentMode ?? "Unknown")
             .Select(g => new RepaymentBreakdownDto
@@ -1159,9 +1167,7 @@ public class ReportService : IReportService
             }
 
             double dynamicRecovery = repaymentsList
-                .Where(r => string.Equals(r.PaymentMode, t.DisplayName, StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(r.PaymentMode, t.Code, StringComparison.OrdinalIgnoreCase) ||
-                            string.Equals(r.PaymentMode?.Replace("_", "")?.Replace(" ", ""), cleanTCode, StringComparison.OrdinalIgnoreCase))
+                .Where(r => DebtorRepaymentAccountingHelper.MatchesCollectionType(r.PaymentMode, t))
                 .Sum(r => r.Amount);
 
             dayBreakdown.Add(new CollectionCategoryDto
@@ -1203,17 +1209,6 @@ public class ReportService : IReportService
 
         dayBreakdown.Add(new() { Category = "Debtors", Amount = dto.CreditorsTotal, BaseAmount = dto.CreditorsTotal, RecoveryAmount = 0 });
         dayBreakdown.Add(new() { Category = "Expenses", Amount = dto.ExpensesTotal, BaseAmount = dto.ExpensesTotal, RecoveryAmount = 0 });
-
-        if (dto.OilDefSalesTotal > 0)
-        {
-            dayBreakdown.Add(new CollectionCategoryDto
-            {
-                Category = "Oil & DEF Sales",
-                Amount = dto.OilDefSalesTotal,
-                BaseAmount = dto.OilDefSalesTotal,
-                RecoveryAmount = 0
-            });
-        }
 
         foreach (var testItem in dayTestingSummaryList.Where(t => t.Amount > 0 || t.VolumeLitres > 0))
         {
@@ -1259,6 +1254,15 @@ public class ReportService : IReportService
         {
             dayBreakdown.Add(new() { Category = GetPersonalLedgerCategory(), Amount = khandhareTotal, BaseAmount = khandhareTotal, RecoveryAmount = 0 });
         }
+
+        dto.DsmSettledRepaymentsTotal = AppendDsmRepaymentOffsetAndOilDefBreakdown(
+            dayBreakdown,
+            repaymentsList,
+            allColTypes,
+            dto.OilDefSalesTotal,
+            dto.DsrTotalFuelAmount,
+            todayEntries,
+            dto.OilDefSales);
 
         dto.CollectionBreakdown = dayBreakdown;
         dto.CollectionTypes = allColTypes;
@@ -1432,15 +1436,155 @@ public class ReportService : IReportService
     private static bool IsReconcilableMode(string mode)
     {
         if (string.IsNullOrEmpty(mode)) return false;
-        return string.Equals(mode, "Cash", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mode, "PhonePe", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mode, "PhonePe UPI", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mode, "UPI Terminal", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mode, "Credit Card", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mode, "PineLabs Card", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mode, "PineLabs", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mode, "PetroCard", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(mode, "Petro Card", StringComparison.OrdinalIgnoreCase);
+        string bucket = DebtorRepaymentAccountingHelper.NormalizeModeBucket(mode);
+        return bucket is "CASH" or "PHONEPE" or "CREDIT_CARD" or "PINELABS_CARD" or "PETROCARD";
+    }
+
+    private static void AccumulateRepaymentModeTotals(
+        CreditorRepayment r,
+        ref double cashRep,
+        ref double phonePeRep,
+        ref double creditCardRep,
+        ref double petroCardRep,
+        ref double bankCashRep)
+    {
+        string bucket = DebtorRepaymentAccountingHelper.NormalizeModeBucket(r.PaymentMode);
+        switch (bucket)
+        {
+            case "CASH":
+                cashRep += r.Amount;
+                break;
+            case "PHONEPE":
+                phonePeRep += r.Amount;
+                break;
+            case "CREDIT_CARD":
+            case "PINELABS_CARD":
+                creditCardRep += r.Amount;
+                break;
+            case "PETROCARD":
+                petroCardRep += r.Amount;
+                break;
+            case "BANK_OR_CHEQUE":
+                bankCashRep += r.Amount;
+                break;
+        }
+    }
+
+    private double AppendDsmRepaymentOffsetAndOilDefBreakdown(
+        List<CollectionCategoryDto> breakdownList,
+        List<CreditorRepayment> repaymentsList,
+        List<CollectionTypeMaster> allColTypes,
+        double oilDefSalesTotal,
+        double dsrTotalFuelAmount,
+        List<DsmEntry>? dayEntries = null,
+        List<OilDefSaleDisplayRow>? dayOilDefRows = null)
+    {
+        double dsmSettledRepayments = DebtorRepaymentAccountingHelper.SumSettledDsmRepayments(repaymentsList, allColTypes);
+        if (dsmSettledRepayments > 0)
+        {
+            breakdownList.Add(new CollectionCategoryDto
+            {
+                Category = "DSM Debtor Recoveries Offset",
+                DescriptionWithBreakdown = "Less: DSM Debtor Recoveries (in Collections)",
+                Amount = -dsmSettledRepayments,
+                BaseAmount = -dsmSettledRepayments,
+                RecoveryAmount = dsmSettledRepayments,
+                IsInformational = false
+            });
+        }
+
+        if (oilDefSalesTotal > 0)
+        {
+            double netOperationalBeforeOil = breakdownList
+                .Where(c => !ReportReconciliationHelper.IsExcludedFromActualCollection(c)
+                         && !ReportReconciliationHelper.IsOilOrDefCategory(c.Category))
+                .Sum(c => c.Amount);
+
+            double uncollectedOil = 0;
+            double includedOil = 0;
+
+            var distinctOilShifts = dayOilDefRows?
+                .Select(r => string.IsNullOrWhiteSpace(r.ShiftType) || r.ShiftType == "—"
+                    ? string.Empty
+                    : _shiftCycleService.NormalizeShiftType(r.ShiftType))
+                .Where(s => !string.IsNullOrEmpty(s))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+
+            if (dayEntries != null && distinctOilShifts != null && distinctOilShifts.Count > 1
+                && dayEntries.Any(e => e.Shift != null && !string.IsNullOrWhiteSpace(e.Shift.ShiftType)))
+            {
+                foreach (var row in dayOilDefRows!)
+                {
+                    string sKey = string.IsNullOrWhiteSpace(row.ShiftType) || row.ShiftType == "—"
+                        ? string.Empty
+                        : _shiftCycleService.NormalizeShiftType(row.ShiftType);
+
+                    if (string.IsNullOrEmpty(sKey))
+                    {
+                        if (netOperationalBeforeOil > dsrTotalFuelAmount + 0.01) includedOil += row.Total;
+                        else uncollectedOil += row.Total;
+                        continue;
+                    }
+
+                    var shiftEntries = dayEntries
+                        .Where(e => e.Shift != null && string.Equals(_shiftCycleService.NormalizeShiftType(e.Shift.ShiftType), sKey, StringComparison.OrdinalIgnoreCase))
+                        .ToList();
+                    double shiftRepOffset = repaymentsList
+                        .Where(r => !string.IsNullOrWhiteSpace(r.ShiftNumber)
+                                 && string.Equals(_shiftCycleService.NormalizeShiftType(r.ShiftNumber), sKey, StringComparison.OrdinalIgnoreCase)
+                                 && DebtorRepaymentAccountingHelper.IsDsmCollectedRepayment(r)
+                                 && DebtorRepaymentAccountingHelper.IsDrawerOrDigitalCollectionMode(r.PaymentMode, allColTypes))
+                        .Sum(r => r.Amount);
+                    double shiftCollections = shiftEntries.Sum(e => CalculateEntryTotals(e).TotalCollection) - shiftRepOffset;
+                    double shiftNetFuel = shiftEntries.Sum(e =>
+                    {
+                        var (gs, _, _) = CalculateEntryTotals(e);
+                        double t = e.TestingEntries?.Sum(x => x.Amount) ?? 0;
+                        return (e.NetGrossSales > 0) ? (double)e.NetGrossSales : (gs - t);
+                    });
+
+                    if (shiftCollections > shiftNetFuel + 0.01) includedOil += row.Total;
+                    else uncollectedOil += row.Total;
+                }
+            }
+            else if (netOperationalBeforeOil > dsrTotalFuelAmount + 0.01)
+            {
+                includedOil = oilDefSalesTotal;
+            }
+            else
+            {
+                uncollectedOil = oilDefSalesTotal;
+            }
+
+            if (uncollectedOil > 0.005)
+            {
+                breakdownList.Add(new CollectionCategoryDto
+                {
+                    Category = "Oil & DEF Sales",
+                    DescriptionWithBreakdown = "Oil & DEF Sales",
+                    Amount = uncollectedOil,
+                    BaseAmount = uncollectedOil,
+                    RecoveryAmount = 0,
+                    IsInformational = false
+                });
+            }
+
+            if (includedOil > 0.005)
+            {
+                breakdownList.Add(new CollectionCategoryDto
+                {
+                    Category = "Oil & DEF Sales",
+                    DescriptionWithBreakdown = "Oil & DEF Sales (Included in Collections)",
+                    Amount = includedOil,
+                    BaseAmount = includedOil,
+                    RecoveryAmount = 0,
+                    IsInformational = true
+                });
+            }
+        }
+
+        return dsmSettledRepayments;
     }
 
     private static double ResolveEffectiveCash1Total(List<DsmEntry> entries, double aggregateCash1GrandTotal)

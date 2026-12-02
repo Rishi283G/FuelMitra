@@ -294,6 +294,9 @@ public partial class DsmTestingRow : ObservableObject
 
 public partial class DsmOilDefSaleRow : ObservableObject
 {
+    private IReadOnlyList<ProductMaster>? _catalog;
+    private bool _isUpdating;
+
     [ObservableProperty] private int _productId;
     [ObservableProperty] private string _productName = string.Empty;
     [ObservableProperty] private string _category = "Oil";
@@ -301,10 +304,116 @@ public partial class DsmOilDefSaleRow : ObservableObject
     [ObservableProperty] private double _price;
     [ObservableProperty] private string _unit = "Litre";
     [ObservableProperty] private Guid? _productSyncGuid;
+    [ObservableProperty] private double _currentStock;
+
+    public IReadOnlyList<string> CategoryOptions { get; } = new[] { "Oil", "DEF" };
+    public ObservableCollection<ProductMaster> FilteredProducts { get; } = new();
 
     public double Total => Quantity * Price;
+    public bool ExceedsAvailableStock => CurrentStock > 0 && Quantity > CurrentStock + 0.001;
 
-    partial void OnQuantityChanged(double value) => OnPropertyChanged(nameof(Total));
+    public void AttachCatalog(IReadOnlyList<ProductMaster> catalog, bool preserveValues = true)
+    {
+        _catalog = catalog ?? Array.Empty<ProductMaster>();
+        RefreshFilteredProducts(preserveValues);
+    }
+
+    private void RefreshFilteredProducts(bool preserveValues)
+    {
+        if (_catalog == null) return;
+        _isUpdating = true;
+        try
+        {
+            string normCat = string.Equals(Category, "DEF", StringComparison.OrdinalIgnoreCase) ? "DEF" : "Oil";
+            var matching = _catalog
+                .Where(p => string.Equals(p.Category, normCat, StringComparison.OrdinalIgnoreCase))
+                .OrderBy(p => p.ProductName)
+                .ToList();
+
+            FilteredProducts.Clear();
+            foreach (var p in matching)
+            {
+                FilteredProducts.Add(p);
+            }
+
+            var currentMatch = _catalog.FirstOrDefault(p => p.Id == ProductId);
+            if (currentMatch != null)
+            {
+                CurrentStock = currentMatch.CurrentStock;
+            }
+
+            if (!preserveValues && (currentMatch == null || !string.Equals(currentMatch.Category, normCat, StringComparison.OrdinalIgnoreCase)))
+            {
+                var first = matching.FirstOrDefault();
+                if (first != null)
+                {
+                    ProductId = first.Id;
+                    ProductName = first.ProductName;
+                    Unit = first.Unit;
+                    Price = first.DefaultSaleRate;
+                    ProductSyncGuid = null;
+                    CurrentStock = first.CurrentStock;
+                }
+                else
+                {
+                    ProductId = 0;
+                    ProductName = string.Empty;
+                    Unit = string.Empty;
+                    Price = 0;
+                    ProductSyncGuid = null;
+                    CurrentStock = 0;
+                }
+            }
+        }
+        finally
+        {
+            _isUpdating = false;
+        }
+        OnPropertyChanged(nameof(Total));
+        OnPropertyChanged(nameof(ExceedsAvailableStock));
+    }
+
+    partial void OnCategoryChanged(string value)
+    {
+        if (_isUpdating) return;
+        RefreshFilteredProducts(preserveValues: false);
+        OnPropertyChanged(nameof(Total));
+    }
+
+    partial void OnProductIdChanged(int value)
+    {
+        if (_isUpdating || _catalog == null || value <= 0) return;
+        var matched = _catalog.FirstOrDefault(p => p.Id == value);
+        if (matched == null) return;
+
+        _isUpdating = true;
+        try
+        {
+            ProductName = matched.ProductName;
+            if (!string.Equals(Category, matched.Category, StringComparison.OrdinalIgnoreCase))
+            {
+                Category = matched.Category;
+            }
+            Unit = matched.Unit;
+            Price = matched.DefaultSaleRate;
+            ProductSyncGuid = null;
+            CurrentStock = matched.CurrentStock;
+        }
+        finally
+        {
+            _isUpdating = false;
+        }
+        RefreshFilteredProducts(preserveValues: true);
+        OnPropertyChanged(nameof(Total));
+        OnPropertyChanged(nameof(ExceedsAvailableStock));
+    }
+
+    partial void OnQuantityChanged(double value)
+    {
+        OnPropertyChanged(nameof(Total));
+        OnPropertyChanged(nameof(ExceedsAvailableStock));
+    }
+
     partial void OnPriceChanged(double value) => OnPropertyChanged(nameof(Total));
 }
 
@@ -538,7 +647,12 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         }
     }
 
-    public bool CanApprove => SelectedSubmission != null && IsEditable && IsSubmissionComplete;
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(CanApprove))]
+    [NotifyCanExecuteChangedFor(nameof(ApproveCommand))]
+    private bool _isApproving;
+
+    public bool CanApprove => !IsApproving && SelectedSubmission != null && IsEditable && IsSubmissionComplete;
 
     public void NotifySubmissionStateChanged()
     {
@@ -600,10 +714,17 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
     [ObservableProperty] private double _totalLitres;
     [ObservableProperty] private double _totalTestingAmount;
     [ObservableProperty] private double _netFuelSales;
+    [ObservableProperty] private double _oilSalesTotal;
+    [ObservableProperty] private double _defSalesTotal;
     [ObservableProperty] private double _totalOilDefSales;
+    [ObservableProperty] private double _settledDebtorRepaymentsTotal;
     [ObservableProperty] private double _totalCollections;
     [ObservableProperty] private double _totalPaymentIn;
-    [ObservableProperty] private double _mismatchAmount; // Collections - (NetFuelSales + OilDefSales)
+    [ObservableProperty] private double _mismatchAmount; // Collections - (NetFuelSales + OilDefSales + SettledDebtorRepayments)
+    public bool HasOilSales => OilSalesTotal > 0.005;
+    public bool HasDefSales => DefSalesTotal > 0.005;
+    public bool HasOilDefSales => TotalOilDefSales > 0.005;
+    public bool HasSettledDebtorRepayments => SettledDebtorRepaymentsTotal > 0.005;
 
     public ObservableCollection<DsmNozzleRow> NozzleReadings { get; } = new();
     public ObservableCollection<FuelTypeReadingSummary> FuelTypeSummaries { get; } = new();
@@ -1566,15 +1687,15 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                         try
                         {
                             var cash1Meta = metaObj?["cash1Denominations"];
-                            if (cash1Meta != null)
+                            if (cash1Meta is Newtonsoft.Json.Linq.JObject cash1Obj)
                             {
-                                int d500 = (int?)(cash1Meta["denom500"] ?? cash1Meta["c500"]) ?? 0;
-                                int d200 = (int?)(cash1Meta["denom200"] ?? cash1Meta["c200"]) ?? 0;
-                                int d100 = (int?)(cash1Meta["denom100"] ?? cash1Meta["c100"]) ?? 0;
-                                int d50 = (int?)(cash1Meta["denom50"] ?? cash1Meta["c50"]) ?? 0;
-                                int d20 = (int?)(cash1Meta["denom20"] ?? cash1Meta["c20"]) ?? 0;
-                                int d10 = (int?)(cash1Meta["denom10"] ?? cash1Meta["c10"]) ?? 0;
-                                int coinsVal = (int?)(cash1Meta["coins"]) ?? 0;
+                                int d500 = (int?)(cash1Obj["denom500"] ?? cash1Obj["c500"]) ?? 0;
+                                int d200 = (int?)(cash1Obj["denom200"] ?? cash1Obj["c200"]) ?? 0;
+                                int d100 = (int?)(cash1Obj["denom100"] ?? cash1Obj["c100"]) ?? 0;
+                                int d50 = (int?)(cash1Obj["denom50"] ?? cash1Obj["c50"]) ?? 0;
+                                int d20 = (int?)(cash1Obj["denom20"] ?? cash1Obj["c20"]) ?? 0;
+                                int d10 = (int?)(cash1Obj["denom10"] ?? cash1Obj["c10"]) ?? 0;
+                                int coinsVal = (int?)(cash1Obj["coins"]) ?? 0;
 
                                 if (d500 > 0 || d200 > 0 || d100 > 0 || d50 > 0 || d20 > 0 || d10 > 0 || coinsVal > 0)
                                 {
@@ -2668,6 +2789,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                                     Unit = !string.IsNullOrWhiteSpace((string?)sale.unit) ? (string)sale.unit : (resolvedProd?.Unit ?? ""),
                                     ProductSyncGuid = parsedSyncGuid == Guid.Empty ? null : parsedSyncGuid
                                 };
+                                row.AttachCatalog(catalogSnapshot, preserveValues: true);
                                 row.PropertyChanged += (s, e) => RecalculateTotals();
                                 OilDefSales.Add(row);
                             }
@@ -3030,7 +3152,15 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         double finalDynamicPayments = dynamicTotal;
 
         // Debtor repayments are separate customer recovery transactions persisted to CreditorRepayments.
-        // They must neither inflate nor be deducted from pure fuel-sale collections or DSM reconciliation.
+        // Do NOT alter MobiKwik/PhonePe/Cash/etc. collection amounts; instead reflect valid DSM-collected
+        // drawer/digital repayments via SettledDebtorRepayments so they are neither dropped nor double-counted.
+        double settledDebtorRepayments = DebtorRepayments
+            .Where(r => !string.IsNullOrWhiteSpace(r.DebtorName)
+                     && (r.Amount ?? 0) > 0
+                     && DebtorRepaymentAccountingHelper.IsDrawerOrDigitalCollectionMode(r.PaymentMode, _availableCollectionTypes))
+            .Sum(r => r.Amount ?? 0);
+        SettledDebtorRepaymentsTotal = settledDebtorRepayments;
+        OnPropertyChanged(nameof(HasSettledDebtorRepayments));
 
         foreach (var t in SubmissionTestingEntries)
         {
@@ -3086,8 +3216,18 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             }).ToList()
         };
 
+        OilSalesTotal = OilDefSales
+            .Where(s => string.Equals(s.Category, "Oil", StringComparison.OrdinalIgnoreCase))
+            .Sum(s => s.Total);
+        DefSalesTotal = OilDefSales
+            .Where(s => string.Equals(s.Category, "DEF", StringComparison.OrdinalIgnoreCase))
+            .Sum(s => s.Total);
         TotalOilDefSales = OilDefSales.Sum(s => s.Total);
+        OnPropertyChanged(nameof(HasOilSales));
+        OnPropertyChanged(nameof(HasDefSales));
+        OnPropertyChanged(nameof(HasOilDefSales));
         dto.ProductSales = (decimal)TotalOilDefSales;
+        dto.SettledDebtorRepayments = (decimal)SettledDebtorRepaymentsTotal;
         var calc = _dsmCalculationService.Calculate(dto);
         TotalTestingAmount = (double)calc.TotalTesting;
         NetFuelSales = (double)calc.NetGrossSales;
@@ -3120,6 +3260,8 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             errors.Add("• Unclassified transaction: A card swipe entry has an amount but no collection type selected.");
         if (!HasValidItemizedDebtors())
             errors.Add($"• Unitemized credit detected (₹{CreditAmount:N2}). All credit sales must be itemized with customer names in the Debtor Entries Log before approval.");
+        if (OilDefSales.Any(o => o.ExceedsAvailableStock))
+            errors.Add("• Oil & DEF stock warning: One or more sold quantities exceed current tracked stock.");
 
         ValidationSummary = errors.Count > 0 
             ? string.Join(Environment.NewLine, errors) 
@@ -3891,6 +4033,36 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             using var scope = _serviceProvider.CreateScope();
             using var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
             var list = await context.ProductMasters.Where(p => p.IsActive).ToListAsync();
+            var productIds = list.Select(p => p.Id).ToList();
+            if (productIds.Count > 0)
+            {
+                var latestLogs = await context.OilDefDailyLogs
+                    .AsNoTracking()
+                    .Where(l => productIds.Contains(l.ProductId))
+                    .OrderByDescending(l => l.LogDate)
+                    .ThenByDescending(l => l.Id)
+                    .ToListAsync();
+
+                var curMonth = DateTime.Today;
+                var monthInvs = await context.OilDefInventories
+                    .AsNoTracking()
+                    .Where(i => productIds.Contains(i.ProductId) && i.Year == curMonth.Year && i.Month == curMonth.Month)
+                    .ToListAsync();
+
+                foreach (var p in list)
+                {
+                    var latestLog = latestLogs.FirstOrDefault(l => l.ProductId == p.Id);
+                    if (latestLog != null)
+                    {
+                        p.CurrentStock = Math.Round(latestLog.RemainingStock, 2);
+                    }
+                    else
+                    {
+                        var inv = monthInvs.FirstOrDefault(i => i.ProductId == p.Id);
+                        p.CurrentStock = Math.Round(inv?.OpeningStock ?? 0.0, 2);
+                    }
+                }
+            }
 
             bool unchanged = AvailableProducts.Count == list.Count &&
                              AvailableProducts.Zip(list, (a, b) =>
@@ -3898,7 +4070,8 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                                  string.Equals(a.ProductName, b.ProductName, StringComparison.Ordinal) &&
                                  string.Equals(a.Category, b.Category, StringComparison.Ordinal) &&
                                  string.Equals(a.Unit, b.Unit, StringComparison.Ordinal) &&
-                                 Math.Abs(a.DefaultSaleRate - b.DefaultSaleRate) < 0.001)
+                                 Math.Abs(a.DefaultSaleRate - b.DefaultSaleRate) < 0.001 &&
+                                 Math.Abs(a.CurrentStock - b.CurrentStock) < 0.001)
                              .All(match => match);
 
             if (!unchanged)
@@ -3927,6 +4100,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                         snap.Row.ProductName = resolved.Product.ProductName;
                         if (string.IsNullOrWhiteSpace(snap.Row.Category)) snap.Row.Category = resolved.Product.Category;
                         if (string.IsNullOrWhiteSpace(snap.Row.Unit)) snap.Row.Unit = resolved.Product.Unit;
+                        snap.Row.CurrentStock = resolved.Product.CurrentStock;
                     }
                     else
                     {
@@ -3934,6 +4108,14 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                         snap.Row.ProductName = snap.ProductName;
                     }
                     snap.Row.Price = snap.Price;
+                    snap.Row.AttachCatalog(list, preserveValues: true);
+                }
+            }
+            else
+            {
+                foreach (var row in OilDefSales)
+                {
+                    row.AttachCatalog(list, preserveValues: true);
                 }
             }
         }
@@ -3951,16 +4133,20 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             ShowUiMessage("Oil & DEF management is restricted to Admin/Manager users; Owner access is read-only.", "Read-Only Access", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
-        var firstProd = AvailableProducts.FirstOrDefault();
+        var catalogSnapshot = AvailableProducts.ToList();
+        var firstProd = catalogSnapshot.FirstOrDefault(p => string.Equals(p.Category, "Oil", StringComparison.OrdinalIgnoreCase))
+                        ?? catalogSnapshot.FirstOrDefault();
         var newRow = new DsmOilDefSaleRow
         {
             ProductId = firstProd?.Id ?? 0,
-            ProductName = firstProd?.ProductName ?? "Castrol CRB 20W40",
+            ProductName = firstProd?.ProductName ?? "",
             Category = firstProd?.Category ?? "Oil",
             Unit = firstProd?.Unit ?? "Litre",
             Quantity = 1.0,
-            Price = firstProd?.DefaultSaleRate ?? 350.0
+            Price = firstProd?.DefaultSaleRate ?? 0.0,
+            CurrentStock = firstProd?.CurrentStock ?? 0.0
         };
+        newRow.AttachCatalog(catalogSnapshot, preserveValues: true);
         newRow.PropertyChanged += (s, e) => RecalculateTotals();
         OilDefSales.Add(newRow);
         RecalculateTotals();
@@ -4195,11 +4381,11 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         catch { }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanApprove))]
     private async Task ApproveAsync()
     {
         FlushFocusedUiTextBox();
-        if (SelectedSubmission == null) return;
+        if (IsApproving || SelectedSubmission == null) return;
 
         if (string.Equals(SelectedSubmission.Status, "Approved", StringComparison.OrdinalIgnoreCase))
         {
@@ -4254,10 +4440,13 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             return;
         }
 
+        IsApproving = true;
         StatusMessage = "⏳ Saving submission to local SQLite...";
         
+        var approvingSubmissionId = SelectedSubmission.Id;
         Microsoft.EntityFrameworkCore.Storage.IDbContextTransaction? transaction = null;
         IAsyncDisposable? approvalSaveScope = null;
+        bool transactionCommitted = false;
         try
         {
             // 1. Generate lock token for background update
@@ -5148,7 +5337,9 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                     personalDebtors: personalDebtors,
                     khandharePetroleumEntries: KhandhareEntries.ToList(),
                     qrPayments: QrPayments.ToList(),
-                    connectedPumpIds: connectedPumpIds
+                    connectedPumpIds: connectedPumpIds,
+                    productSales: (decimal)TotalOilDefSales,
+                    settledDebtorRepayments: (decimal)SettledDebtorRepaymentsTotal
                 );
 
                 if (!localSaveResult.Success)
@@ -5181,7 +5372,8 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                                 SelectedSubmission.ShiftDate,
                                 productMaster,
                                 quantity,
-                                price);
+                                price,
+                                remarks: $"DSM: {SelectedSubmission.DsmName} [Sub:{submissionId:N}]");
 
                             persistedOilDefLogs.Add((persistedLog, expectedOilGuid));
 
@@ -5500,6 +5692,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                 }
 
                 await transaction.CommitAsync();
+                transactionCommitted = true;
 
                 // Notify active subscribers (e.g. DSM Entry screen) that a DSM entry has been committed
                 FuelPro.Core.Services.DsmEntryService.RaiseDsmEntryChanged();
@@ -5510,10 +5703,10 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                     (personalDebtors != null && personalDebtors.Count > 0))
                 {
                     FuelPro.Core.Services.DsmEntryService.RaiseDebtorChanged();
-                    _logger.Information("Raised DebtorChanged notification after successful commit for submission {SubId}", SelectedSubmission.Id);
+                    _logger.Information("Raised DebtorChanged notification after successful commit for submission {SubId}", approvingSubmissionId);
                 }
                 
-                _logger.Information("Local transaction successfully committed for DSM entry. SelectedSubmissionId: {SubId}", SelectedSubmission.Id);
+                _logger.Information("Local transaction successfully committed for DSM entry. SelectedSubmissionId: {SubId}", approvingSubmissionId);
 
                 // 5. Send approval notification to DSM asynchronously (non-blocking)
                 var submissionDsmUserId = SelectedSubmission.DsmUserId;
@@ -5599,7 +5792,8 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                     _ = syncEngine.ForceSyncAsync();
 
                 // Reconcile queue and navigation badge immediately after local commit
-                PendingSubmissions.Remove(SelectedSubmission);
+                if (SelectedSubmission != null)
+                    PendingSubmissions.Remove(SelectedSubmission);
                 _pollingService?.SyncCountFromQueue(PendingSubmissions.Count);
 
                 if (cloudConfirmed)
@@ -5618,29 +5812,46 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                 SelectedSubmission = null;
                 OverrideRemark = "";
                 OverrideContinuity = false;
-                
-                await RefreshQueueAsync();
-                await LoadApprovedHistoryAsync();
+
+                try
+                {
+                    await RefreshQueueAsync();
+                    await LoadApprovedHistoryAsync();
+                }
+                catch (Exception refreshEx)
+                {
+                    _logger.Warning(refreshEx, "Post-commit approval UI refresh failed for submission {SubId}", approvingSubmissionId);
+                }
             }
             catch (DbUpdateException dbEx)
             {
-                await transaction.RollbackAsync();
+                if (transaction != null && !transactionCommitted)
+                {
+                    try { await transaction.RollbackAsync(); }
+                    catch (Exception rbEx) { _logger.Warning(rbEx, "Rollback failed after DbUpdateException for submission {SubId}", approvingSubmissionId); }
+                }
                 LogDbUpdateExceptionDetails(dbEx);
                 ShowUiMessage($"Approval failed: A database update constraint or validation error occurred. Check log files for technical details.", "Database Error", MessageBoxButton.OK, MessageBoxImage.Error);
             }
             catch (Exception ex)
             {
-                await transaction.RollbackAsync();
-                _logger.Error(ex, "Approval process failed for submission {SubId}", SelectedSubmission.Id);
+                if (transaction != null && !transactionCommitted)
+                {
+                    try { await transaction.RollbackAsync(); }
+                    catch (Exception rbEx) { _logger.Warning(rbEx, "Rollback failed after exception for submission {SubId}", approvingSubmissionId); }
+                }
+                _logger.Error(ex, "Approval process failed for submission {SubId}", approvingSubmissionId);
                 ShowUiMessage($"Approval failed: {ex.Message}", "System Error", MessageBoxButton.OK, MessageBoxImage.Error);
             }
             finally
             {
                 if (approvalSaveScope != null)
                 {
-                    await approvalSaveScope.DisposeAsync();
+                    try { await approvalSaveScope.DisposeAsync(); }
+                    catch (Exception scopeEx) { _logger.Warning(scopeEx, "Failed to dispose approval save scope for submission {SubId}", approvingSubmissionId); }
                 }
                 transaction?.Dispose();
+                IsApproving = false;
                 StatusMessage = "";
             }
         }
@@ -5759,6 +5970,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to recalculate running balances for product {ProductId}", productId);
+            throw;
         }
     }
 
@@ -6811,10 +7023,12 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
 
             var auditOilRows = approvalAudit != null ? ParseOilDefRowsFromJson(approvalAudit.ApprovedDataJson) : new List<DsmOilDefSaleRow>();
 
+            var catalogSnapshot = AvailableProducts.ToList();
             if (shiftSubmissionCount > 1 && auditOilRows.Count > 0)
             {
                 foreach (var row in auditOilRows)
                 {
+                    row.AttachCatalog(catalogSnapshot, preserveValues: true);
                     OilDefSales.Add(row);
                 }
             }
@@ -6822,7 +7036,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             {
                 foreach (var log in persistedShiftOilLogs)
                 {
-                    OilDefSales.Add(new DsmOilDefSaleRow
+                    var row = new DsmOilDefSaleRow
                     {
                         ProductId = log.ProductId,
                         ProductName = log.Product?.ProductName ?? log.ProductType,
@@ -6830,13 +7044,16 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                         Quantity = log.SoldQuantity,
                         Price = log.EffectiveRate,
                         Unit = log.Product?.Unit ?? ""
-                    });
+                    };
+                    row.AttachCatalog(catalogSnapshot, preserveValues: true);
+                    OilDefSales.Add(row);
                 }
             }
             else if (auditOilRows.Count > 0)
             {
                 foreach (var row in auditOilRows)
                 {
+                    row.AttachCatalog(catalogSnapshot, preserveValues: true);
                     OilDefSales.Add(row);
                 }
             }
@@ -6844,6 +7061,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             {
                 foreach (var row in ParseOilDefRowsFromJson(approvedSub.MetadataJson))
                 {
+                    row.AttachCatalog(catalogSnapshot, preserveValues: true);
                     OilDefSales.Add(row);
                 }
             }

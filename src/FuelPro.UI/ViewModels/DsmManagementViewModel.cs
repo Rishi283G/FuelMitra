@@ -39,6 +39,7 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
     private readonly ILogger _logger = Log.ForContext<DsmManagementViewModel>();
     private readonly Action _profileChangedHandler;
     private int _activeLoadSequence;
+    private int _activeAssignmentSyncSequence;
     private int? _selectedDsmUserId;
     private bool _isRefreshingDsmOptions;
     private bool _disposed;
@@ -78,6 +79,12 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _selectedShift = "A";
     [ObservableProperty] private DateTime _assignmentDate = DateTime.Today;
     [ObservableProperty] private string _assignmentStatusMessage = "";
+    [ObservableProperty]
+    [NotifyCanExecuteChangedFor(nameof(CreateAssignmentCommand))]
+    [NotifyCanExecuteChangedFor(nameof(DeactivateAssignmentCommand))]
+    private bool _isAssigning;
+
+    private bool CanAssignPump() => !IsAssigning;
 
     // Device Registrations
     public ObservableCollection<DsmDevice> DsmDevices { get; } = new();
@@ -230,6 +237,7 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
 
             // Load Device Logs
             var devices = await context.DsmDevices
+                .AsNoTracking()
                 .Include(d => d.DsmUser)
                 .OrderByDescending(d => d.LastSeen)
                 .ToListAsync();
@@ -432,9 +440,11 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanAssignPump))]
     private async Task CreateAssignmentAsync()
     {
+        if (IsAssigning) return;
+
         if (SelectedDsmUser == null)
         {
             AssignmentStatusMessage = "❌ Please select a DSM user.";
@@ -453,6 +463,7 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
             return;
         }
 
+        IsAssigning = true;
         try
         {
             using var context = _serviceProvider.GetRequiredService<FuelProDbContext>();
@@ -504,90 +515,226 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
             context.DsmPumpAssignments.Add(assignment);
             await context.SaveChangesAsync();
 
-            // Queue serialized cloud push and verify confirmation before reporting cloud sync success
-            string statusMessage = "✅ Assignment saved locally (cloud sync is disabled).";
-            try
-            {
-                var syncConfig = App.Services?.GetService(typeof(FuelPro.Sync.SyncConfigService)) as FuelPro.Sync.SyncConfigService;
-                var syncSettings = syncConfig != null ? await syncConfig.GetSettingsAsync() : null;
-                var syncEngine = App.Services?.GetService(typeof(FuelPro.Sync.SyncEngine)) as FuelPro.Sync.SyncEngine;
-                if (syncEngine != null && syncSettings?.SyncEnabled == true)
-                {
-                    AssignmentStatusMessage = "⏳ Assignment saved locally; syncing to cloud...";
-                    var (syncOk, syncErr) = await syncEngine.ForceSyncAndVerifyRecordAsync("DsmPumpAssignments", assignment.DsmPumpAssignmentId);
-                    statusMessage = syncOk
-                        ? "✅ Assignment saved and synced to cloud."
-                        : $"⚠️ Assignment saved locally, but cloud sync failed ({syncErr ?? "pending retry"}).";
-                }
-            }
-            catch (Exception syncEx)
-            {
-                _logger.Warning(syncEx, "Failed to verify assignment cloud sync after save");
-                statusMessage = $"⚠️ Assignment saved locally, but cloud sync failed ({syncEx.Message}).";
-            }
-
-            // Reset selection fields
+            // Reset selection fields and update UI immediately after local persistence
             foreach (var opt in ConnectedPumpOptions) opt.IsSelected = false;
             SelectedConnectedPumpId = null;
 
-            AssignmentStatusMessage = statusMessage;
+            var syncConfig = _serviceProvider.GetService(typeof(FuelPro.Sync.SyncConfigService)) as FuelPro.Sync.SyncConfigService
+                ?? App.Services?.GetService(typeof(FuelPro.Sync.SyncConfigService)) as FuelPro.Sync.SyncConfigService;
+            var syncSettings = syncConfig != null ? await syncConfig.GetSettingsAsync() : null;
+            var syncEngine = _serviceProvider.GetService(typeof(FuelPro.Sync.SyncEngine)) as FuelPro.Sync.SyncEngine
+                ?? App.Services?.GetService(typeof(FuelPro.Sync.SyncEngine)) as FuelPro.Sync.SyncEngine;
+
+            bool cloudSyncActive = syncEngine != null && syncSettings?.SyncEnabled == true;
+            System.Threading.Interlocked.Increment(ref _activeAssignmentSyncSequence);
+            AssignmentStatusMessage = cloudSyncActive
+                ? "✅ Assignment saved locally. Syncing to cloud..."
+                : "✅ Assignment saved locally (cloud sync is disabled).";
+
             await LoadDataAsync();
+
+            if (cloudSyncActive)
+            {
+                _ = VerifyAssignmentSyncAsync(syncEngine!, assignment.DsmPumpAssignmentId, isDeactivation: false);
+            }
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to create pump assignment");
+            System.Threading.Interlocked.Increment(ref _activeAssignmentSyncSequence);
             AssignmentStatusMessage = $"❌ Error: {ex.Message}";
+        }
+        finally
+        {
+            IsAssigning = false;
         }
     }
 
-    [RelayCommand]
+    [RelayCommand(CanExecute = nameof(CanAssignPump))]
     private async Task DeactivateAssignmentAsync(DsmPumpAssignment? assignment)
     {
-        if (assignment == null) return;
+        if (assignment == null || IsAssigning) return;
 
+        IsAssigning = true;
         try
         {
             using var context = _serviceProvider.GetRequiredService<FuelProDbContext>();
             var dbAssignment = await context.DsmPumpAssignments.FirstOrDefaultAsync(a => a.DsmPumpAssignmentId == assignment.DsmPumpAssignmentId);
-            string statusMessage = "✅ Assignment deactivated locally.";
             if (dbAssignment != null)
             {
                 dbAssignment.IsActive = false;
                 context.Entry(dbAssignment).State = EntityState.Modified;
                 await context.SaveChangesAsync();
 
-                try
+                var syncConfig = _serviceProvider.GetService(typeof(FuelPro.Sync.SyncConfigService)) as FuelPro.Sync.SyncConfigService
+                    ?? App.Services?.GetService(typeof(FuelPro.Sync.SyncConfigService)) as FuelPro.Sync.SyncConfigService;
+                var syncSettings = syncConfig != null ? await syncConfig.GetSettingsAsync() : null;
+                var syncEngine = _serviceProvider.GetService(typeof(FuelPro.Sync.SyncEngine)) as FuelPro.Sync.SyncEngine
+                    ?? App.Services?.GetService(typeof(FuelPro.Sync.SyncEngine)) as FuelPro.Sync.SyncEngine;
+
+                bool cloudSyncActive = syncEngine != null && syncSettings?.SyncEnabled == true;
+                System.Threading.Interlocked.Increment(ref _activeAssignmentSyncSequence);
+                AssignmentStatusMessage = cloudSyncActive
+                    ? "✅ Assignment deactivated locally. Syncing to cloud..."
+                    : "✅ Assignment deactivated locally (cloud sync is disabled).";
+
+                await LoadDataAsync();
+
+                if (cloudSyncActive)
                 {
-                    var syncConfig = App.Services?.GetService(typeof(FuelPro.Sync.SyncConfigService)) as FuelPro.Sync.SyncConfigService;
-                    var syncSettings = syncConfig != null ? await syncConfig.GetSettingsAsync() : null;
-                    var syncEngine = App.Services?.GetService(typeof(FuelPro.Sync.SyncEngine)) as FuelPro.Sync.SyncEngine;
-                    if (syncEngine != null && syncSettings?.SyncEnabled == true)
-                    {
-                        var (syncOk, syncErr) = await syncEngine.ForceSyncAndVerifyRecordAsync("DsmPumpAssignments", dbAssignment.DsmPumpAssignmentId);
-                        statusMessage = syncOk
-                            ? "✅ Assignment deactivated and synced to cloud."
-                            : $"⚠️ Assignment deactivated locally, but cloud sync failed ({syncErr ?? "pending retry"}).";
-                    }
-                    else
-                    {
-                        statusMessage = "✅ Assignment deactivated locally (cloud sync is disabled).";
-                    }
-                }
-                catch (Exception syncEx)
-                {
-                    _logger.Warning(syncEx, "Failed to verify assignment deactivation sync");
-                    statusMessage = $"⚠️ Assignment deactivated locally, but cloud sync failed ({syncEx.Message}).";
+                    _ = VerifyAssignmentSyncAsync(syncEngine!, dbAssignment.DsmPumpAssignmentId, isDeactivation: true);
                 }
             }
-
-            AssignmentStatusMessage = statusMessage;
-            await LoadDataAsync();
+            else
+            {
+                System.Threading.Interlocked.Increment(ref _activeAssignmentSyncSequence);
+                AssignmentStatusMessage = "✅ Assignment deactivated locally.";
+                await LoadDataAsync();
+            }
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to deactivate assignment");
+            System.Threading.Interlocked.Increment(ref _activeAssignmentSyncSequence);
             AssignmentStatusMessage = $"❌ Error: {ex.Message}";
         }
+        finally
+        {
+            IsAssigning = false;
+        }
+    }
+
+    private async Task VerifyAssignmentSyncAsync(
+        FuelPro.Sync.SyncEngine syncEngine,
+        int assignmentId,
+        bool isDeactivation,
+        TimeSpan? lockTimeoutOverride = null)
+    {
+        var callerSyncContext = System.Threading.SynchronizationContext.Current;
+        int seq = System.Threading.Interlocked.Increment(ref _activeAssignmentSyncSequence);
+
+        void PublishStatus(string message)
+        {
+            if (_disposed || seq != System.Threading.Volatile.Read(ref _activeAssignmentSyncSequence))
+                return;
+
+            if (callerSyncContext == null)
+            {
+                var dispatcher = Application.Current?.Dispatcher;
+                if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished && !dispatcher.CheckAccess())
+                {
+                    _ = dispatcher.BeginInvoke(() =>
+                    {
+                        if (!_disposed && seq == System.Threading.Volatile.Read(ref _activeAssignmentSyncSequence))
+                        {
+                            AssignmentStatusMessage = message;
+                        }
+                    });
+                    return;
+                }
+            }
+
+            AssignmentStatusMessage = message;
+        }
+
+        try
+        {
+            var verification = await syncEngine.ForceSyncAndVerifyRecordDetailedAsync(
+                "DsmPumpAssignments",
+                assignmentId,
+                lockTimeoutOverride);
+
+            if (verification.State == FuelPro.Sync.RecordSyncVerificationState.PendingLockContention)
+            {
+                PublishStatus(isDeactivation
+                    ? "⏳ Assignment deactivated locally. Cloud verification is still pending; automatic retry will continue."
+                    : "⏳ Assignment saved locally. Cloud verification is still pending; automatic retry will continue.");
+
+                verification = await WaitAndReverifyAfterActiveCycleAsync(syncEngine, assignmentId, seq);
+            }
+
+            if (_disposed || seq != System.Threading.Volatile.Read(ref _activeAssignmentSyncSequence))
+                return;
+
+            string finalMessage = verification.State switch
+            {
+                FuelPro.Sync.RecordSyncVerificationState.Synced => isDeactivation
+                    ? "✅ Assignment deactivated and synced to cloud."
+                    : "✅ Assignment saved and synced to cloud.",
+                FuelPro.Sync.RecordSyncVerificationState.PendingLockContention => isDeactivation
+                    ? "⏳ Assignment deactivated locally. Cloud verification is still pending; automatic retry will continue."
+                    : "⏳ Assignment saved locally. Cloud verification is still pending; automatic retry will continue.",
+                _ => isDeactivation
+                    ? $"⚠️ Assignment deactivated locally; cloud sync pending ({verification.Message ?? "pending retry"})."
+                    : $"⚠️ Assignment saved locally; cloud sync pending ({verification.Message ?? "pending retry"})."
+            };
+
+            PublishStatus(finalMessage);
+        }
+        catch (Exception syncEx)
+        {
+            _logger.Warning(syncEx, "Failed to verify assignment cloud sync after save (LocalId={Id})", assignmentId);
+            PublishStatus(isDeactivation
+                ? $"⚠️ Assignment deactivated locally; cloud sync pending ({syncEx.Message})."
+                : $"⚠️ Assignment saved locally; cloud sync pending ({syncEx.Message}).");
+        }
+    }
+
+    private async Task<FuelPro.Sync.RecordSyncVerificationResult> WaitAndReverifyAfterActiveCycleAsync(
+        FuelPro.Sync.SyncEngine syncEngine,
+        int assignmentId,
+        int seq)
+    {
+        var overallDeadline = DateTime.UtcNow.AddSeconds(90);
+        FuelPro.Sync.RecordSyncVerificationResult lastResult =
+            new(FuelPro.Sync.RecordSyncVerificationState.PendingLockContention,
+                "Cloud verification is still pending; automatic retry will continue.");
+
+        while (!_disposed &&
+               seq == System.Threading.Volatile.Read(ref _activeAssignmentSyncSequence) &&
+               DateTime.UtcNow < overallDeadline)
+        {
+            if (syncEngine.IsSyncCycleBusy)
+            {
+                var statusAdvancedTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                void OnStatus(FuelPro.Sync.SyncStatusInfo _)
+                {
+                    if (!syncEngine.IsSyncCycleBusy)
+                    {
+                        statusAdvancedTcs.TrySetResult(true);
+                    }
+                }
+
+                syncEngine.SyncStatusChanged += OnStatus;
+                try
+                {
+                    if (!syncEngine.IsSyncCycleBusy)
+                    {
+                        statusAdvancedTcs.TrySetResult(true);
+                    }
+                    await Task.WhenAny(statusAdvancedTcs.Task, Task.Delay(TimeSpan.FromSeconds(5)));
+                }
+                finally
+                {
+                    syncEngine.SyncStatusChanged -= OnStatus;
+                }
+            }
+            else
+            {
+                await Task.Delay(250);
+            }
+
+            if (_disposed || seq != System.Threading.Volatile.Read(ref _activeAssignmentSyncSequence))
+                return lastResult;
+
+            lastResult = await syncEngine.ForceSyncAndVerifyRecordDetailedAsync("DsmPumpAssignments", assignmentId);
+            if (lastResult.State != FuelPro.Sync.RecordSyncVerificationState.PendingLockContention)
+            {
+                return lastResult;
+            }
+        }
+
+        return lastResult;
     }
 
     [RelayCommand]

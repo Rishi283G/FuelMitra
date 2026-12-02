@@ -162,6 +162,10 @@ public class DsmReconciliationPrintBlock
     public double GrossSales            { get; set; }
     public double TotalSales            { get; set; }
     public double DebtorRepaymentsAdded { get; set; }
+    public double SettledDebtorRepayments { get; set; }
+    public double OilTotal              { get; set; }
+    public double DefTotal              { get; set; }
+    public double OilDefSalesTotal      { get; set; }
     public double ExpectedGrossAmount   { get; set; }
     public double TotalCollection { get; set; }
     public double Creditors      { get; set; }

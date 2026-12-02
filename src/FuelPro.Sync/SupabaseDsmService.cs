@@ -19,6 +19,8 @@ public class SupabaseDsmService
     private readonly object _schemaCapabilityLock = new();
     private string? _processingStatusUnsupportedBaseUrl;
     private string? _claimOptionalColumnsUnsupportedBaseUrl;
+    private string? _claimRpcUnsupportedBaseUrl;
+    private string? _completeRpcUnsupportedBaseUrl;
 
     public SupabaseDsmService(SyncConfigService syncConfigService)
         : this(syncConfigService, SupabaseHttpClient.CreateHttpClient(TimeSpan.FromSeconds(20)))
@@ -237,6 +239,22 @@ public class SupabaseDsmService
     {
         try
         {
+            var settings = await _syncConfigService.GetSettingsAsync();
+            var baseUrl = settings.SupabaseUrl?.TrimEnd('/') ?? string.Empty;
+
+            bool skipClaimRpc;
+            lock (_schemaCapabilityLock)
+            {
+                skipClaimRpc = !settings.MultiComputerEnabled &&
+                               !string.IsNullOrEmpty(baseUrl) &&
+                               string.Equals(_claimRpcUnsupportedBaseUrl, baseUrl, StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (skipClaimRpc)
+            {
+                return await VerifySinglePcRemotePendingStatusAsync(submissionId, machineId, settings);
+            }
+
             var rpcPayload = JsonConvert.SerializeObject(new
             {
                 p_submission_id = submissionId,
@@ -288,10 +306,19 @@ public class SupabaseDsmService
             else
             {
                 var rpcError = await rpcResponse.Content.ReadAsStringAsync();
-                var settings = await _syncConfigService.GetSettingsAsync();
                 if (!settings.MultiComputerEnabled && IsMissingRpcResponse(rpcResponse.StatusCode, rpcError))
                 {
-                    _logger.Warning("Supabase RPC claim_dsm_submission is unavailable (HTTP {Status}). Single-PC mode verifying remote submission status before allowing local approval.", rpcResponse.StatusCode);
+                    bool shouldLog;
+                    lock (_schemaCapabilityLock)
+                    {
+                        shouldLog = !string.Equals(_claimRpcUnsupportedBaseUrl, baseUrl, StringComparison.OrdinalIgnoreCase);
+                        if (!string.IsNullOrEmpty(baseUrl))
+                            _claimRpcUnsupportedBaseUrl = baseUrl;
+                    }
+                    if (shouldLog)
+                    {
+                        _logger.Warning("Supabase RPC claim_dsm_submission is unavailable (HTTP {Status}); caching Single-PC fallback for {BaseUrl}.", rpcResponse.StatusCode, baseUrl);
+                    }
                     return await VerifySinglePcRemotePendingStatusAsync(submissionId, machineId, settings);
                 }
                 return Result<DsmClaimResult>.Fail($"Supabase claim error: {rpcResponse.StatusCode} - {rpcError}");
@@ -543,8 +570,26 @@ public class SupabaseDsmService
         string? approvedBy,
         DateTime? approvedAt)
     {
+        SyncSettings? settings = null;
         try
         {
+            settings = await _syncConfigService.GetSettingsAsync();
+            var baseUrl = settings.SupabaseUrl?.TrimEnd('/') ?? string.Empty;
+
+            bool skipCompleteRpc;
+            lock (_schemaCapabilityLock)
+            {
+                skipCompleteRpc = !settings.MultiComputerEnabled &&
+                                  !string.IsNullOrEmpty(baseUrl) &&
+                                  string.Equals(_completeRpcUnsupportedBaseUrl, baseUrl, StringComparison.OrdinalIgnoreCase);
+            }
+
+            if (skipCompleteRpc)
+            {
+                return await ExecuteSinglePcConditionalCompletePatchAsync(
+                    submissionId, machineId, lockId, approvedBy, approvedAt, settings);
+            }
+
             var rpcPayload = JsonConvert.SerializeObject(new
             {
                 p_submission_id = submissionId,
@@ -573,45 +618,26 @@ public class SupabaseDsmService
             }
 
             var errContent = await rpcResponse.Content.ReadAsStringAsync();
-            var settings = await _syncConfigService.GetSettingsAsync();
 
             // Single-PC mode only: when complete_dsm_approval RPC is absent (HTTP 404 / PGRST202),
             // execute conditional atomic REST PATCH requiring Status=eq.Pending and verifying updated row count > 0.
             // Multi-computer mode retains strict RPC enforcement.
             if (!settings.MultiComputerEnabled && IsMissingRpcResponse(rpcResponse.StatusCode, errContent))
             {
-                var stationFilter = !string.IsNullOrWhiteSpace(settings.StationId)
-                    ? $"&StationId=eq.{Uri.EscapeDataString(settings.StationId.Trim())}"
-                    : string.Empty;
-                var endpoint = $"DsmSubmissions?Id=eq.{submissionId}&Status=eq.Pending{stationFilter}";
-                var patchPayload = new
+                bool shouldLog;
+                lock (_schemaCapabilityLock)
                 {
-                    Status = "Approved",
-                    ApprovedAt = (approvedAt ?? DateTime.UtcNow).ToUniversalTime().ToString("o"),
-                    ApprovedBy = string.IsNullOrWhiteSpace(approvedBy) ? machineId : approvedBy,
-                    ApprovalLockId = lockId
-                };
-
-                var patchJson = JsonConvert.SerializeObject(patchPayload);
-                var patchReq = await CreateRequestAsync(HttpMethod.Patch, endpoint, patchJson);
-                patchReq.Headers.Add("Prefer", "return=representation");
-
-                var patchRes = await _client.SendAsync(patchReq);
-                var patchContent = await patchRes.Content.ReadAsStringAsync();
-
-                if (patchRes.IsSuccessStatusCode)
+                    shouldLog = !string.Equals(_completeRpcUnsupportedBaseUrl, baseUrl, StringComparison.OrdinalIgnoreCase);
+                    if (!string.IsNullOrEmpty(baseUrl))
+                        _completeRpcUnsupportedBaseUrl = baseUrl;
+                }
+                if (shouldLog)
                 {
-                    var updatedRows = JsonConvert.DeserializeObject<List<dynamic>>(patchContent);
-                    if (updatedRows != null && updatedRows.Count > 0)
-                    {
-                        _logger.Information("Completed approval for {SubId} via single-PC conditional REST PATCH fallback ({Count} row updated).", submissionId, updatedRows.Count);
-                        return Result.Ok();
-                    }
-
-                    return Result.Fail("Concurrency conflict or missing pending row: conditional REST PATCH updated 0 rows.");
+                    _logger.Warning("Supabase RPC complete_dsm_approval is unavailable (HTTP {Status}); caching Single-PC REST PATCH fallback for {BaseUrl}.", rpcResponse.StatusCode, baseUrl);
                 }
 
-                return Result.Fail($"Supabase conditional REST PATCH fallback failed: {patchRes.StatusCode} - {patchContent}");
+                return await ExecuteSinglePcConditionalCompletePatchAsync(
+                    submissionId, machineId, lockId, approvedBy, approvedAt, settings);
             }
 
             return Result.Fail($"Supabase complete failed: {rpcResponse.StatusCode} - {errContent}");
@@ -619,8 +645,109 @@ public class SupabaseDsmService
         catch (Exception ex)
         {
             _logger.Error(ex, "Exception completing approval for {SubId}", submissionId);
+            if (settings != null && !settings.MultiComputerEnabled && !string.IsNullOrWhiteSpace(lockId))
+            {
+                var alreadyCommitted = await VerifyRemoteApprovalMatchAsync(submissionId, lockId, settings);
+                if (alreadyCommitted.IsSameLockCommitted)
+                {
+                    _logger.Information("Verified remote submission {SubId} was already committed with lock {LockId} despite ambiguous response.", submissionId, lockId);
+                    return Result.Ok();
+                }
+            }
             return Result.Fail(ex.Message);
         }
+    }
+
+    private async Task<Result> ExecuteSinglePcConditionalCompletePatchAsync(
+        Guid submissionId,
+        string machineId,
+        string lockId,
+        string? approvedBy,
+        DateTime? approvedAt,
+        SyncSettings settings)
+    {
+        var stationFilter = !string.IsNullOrWhiteSpace(settings.StationId)
+            ? $"&StationId=eq.{Uri.EscapeDataString(settings.StationId.Trim())}"
+            : string.Empty;
+        var endpoint = $"DsmSubmissions?Id=eq.{submissionId}&Status=eq.Pending{stationFilter}";
+        var patchPayload = new
+        {
+            Status = "Approved",
+            ApprovedAt = (approvedAt ?? DateTime.UtcNow).ToUniversalTime().ToString("o"),
+            ApprovedBy = string.IsNullOrWhiteSpace(approvedBy) ? machineId : approvedBy,
+            ApprovalLockId = lockId
+        };
+
+        var patchJson = JsonConvert.SerializeObject(patchPayload);
+        var patchReq = await CreateRequestAsync(HttpMethod.Patch, endpoint, patchJson);
+        patchReq.Headers.Add("Prefer", "return=representation");
+
+        var patchRes = await _client.SendAsync(patchReq);
+        var patchContent = await patchRes.Content.ReadAsStringAsync();
+
+        if (patchRes.IsSuccessStatusCode)
+        {
+            var updatedRows = JsonConvert.DeserializeObject<List<dynamic>>(patchContent);
+            if (updatedRows != null && updatedRows.Count > 0)
+            {
+                _logger.Information("Completed approval for {SubId} via single-PC conditional REST PATCH fallback ({Count} row updated).", submissionId, updatedRows.Count);
+                return Result.Ok();
+            }
+
+            var remoteState = await VerifyRemoteApprovalMatchAsync(submissionId, lockId, settings);
+            if (remoteState.IsSameLockCommitted)
+            {
+                _logger.Information("Single-PC PATCH updated 0 rows for {SubId}, verified already approved remotely with same lock {LockId}.", submissionId, lockId);
+                return Result.Ok();
+            }
+            if (remoteState.IsApprovedByOtherLock)
+            {
+                return Result.Fail("Concurrency conflict: Submission was already approved remotely by another request.");
+            }
+
+            return Result.Fail("Concurrency conflict or missing pending row: conditional REST PATCH updated 0 rows.");
+        }
+
+        return Result.Fail($"Supabase conditional REST PATCH fallback failed: {patchRes.StatusCode} - {patchContent}");
+    }
+
+    private async Task<(bool IsSameLockCommitted, bool IsApprovedByOtherLock)> VerifyRemoteApprovalMatchAsync(
+        Guid submissionId,
+        string lockId,
+        SyncSettings settings)
+    {
+        try
+        {
+            var stationFilter = !string.IsNullOrWhiteSpace(settings.StationId)
+                ? $"&StationId=eq.{Uri.EscapeDataString(settings.StationId.Trim())}"
+                : string.Empty;
+            var checkReq = await CreateRequestAsync(
+                HttpMethod.Get,
+                $"DsmSubmissions?Id=eq.{submissionId}{stationFilter}&select=Id,Status,ApprovalLockId&limit=1");
+            var checkRes = await _client.SendAsync(checkReq);
+            if (!checkRes.IsSuccessStatusCode)
+                return (false, false);
+
+            var body = await checkRes.Content.ReadAsStringAsync();
+            var rows = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(body);
+            if (rows == null || rows.Count == 0)
+                return (false, false);
+
+            var status = rows[0].TryGetValue("Status", out var st) ? st?.ToString()?.Trim() : null;
+            var remoteLockId = rows[0].TryGetValue("ApprovalLockId", out var rl) ? rl?.ToString()?.Trim() : null;
+
+            if (string.Equals(status, "Approved", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!string.IsNullOrWhiteSpace(lockId) && string.Equals(remoteLockId, lockId, StringComparison.OrdinalIgnoreCase))
+                    return (true, false);
+                return (false, true);
+            }
+        }
+        catch (Exception verifyEx)
+        {
+            _logger.Debug(verifyEx, "Unable to verify remote approval status for {SubId}", submissionId);
+        }
+        return (false, false);
     }
 
     /// <summary>

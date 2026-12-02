@@ -120,6 +120,7 @@ public class Batch1OperationalReliabilityTests : IDisposable
         services.AddSingleton(supabaseHttp);
         services.AddSingleton<StationPairingService>();
         services.AddSingleton<SyncEngine>();
+        services.AddSingleton<ISyncSaveCoordinator>(sp => sp.GetRequiredService<SyncEngine>());
         services.AddSingleton<DsmSubmissionPollingService>();
         services.AddTransient<DsmAuthAdminService>();
         services.AddTransient<SupabaseDsmService, FakeSupabaseDsmService>();
@@ -911,6 +912,295 @@ public class Batch1OperationalReliabilityTests : IDisposable
         {
             Thread.CurrentThread.CurrentCulture = originalCulture;
             Thread.CurrentThread.CurrentUICulture = originalUiCulture;
+        }
+    }
+
+    [Fact]
+    public async Task IssueC_ApproveAsync_WhenSyncLockTimesOutBeforeTransaction_DoesNotThrowNullReference_AndRemainsRetryable()
+    {
+        var pullStarted = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releasePull = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var handler = new IssueCStubHandler(async (req, _, ct) =>
+        {
+            if (req.Method == HttpMethod.Get && req.RequestUri!.PathAndQuery.Contains("/Settings", StringComparison.OrdinalIgnoreCase))
+            {
+                pullStarted.TrySetResult(true);
+                await releasePull.Task.WaitAsync(ct);
+            }
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("[]", Encoding.UTF8, "application/json")
+            };
+        });
+
+        var sp = BuildTestServices(handler);
+        var syncEngine = sp.GetRequiredService<SyncEngine>();
+        var queueVm = sp.GetRequiredService<DsmApprovalQueueViewModel>();
+
+        var sub = new DsmPendingSubmission
+        {
+            Id = Guid.NewGuid(),
+            DsmName = "TIMEOUT NRE REPRO DSM",
+            ShiftDate = new DateTime(2026, 11, 20),
+            ShiftType = "A",
+            PumpId = 1,
+            SubmittedAt = DateTime.UtcNow,
+            MetadataJson = JsonConvert.SerializeObject(new { formatVersion = 3 })
+        };
+
+        queueVm.SelectedSubmission = sub;
+        await Task.Delay(100);
+        while (queueVm.IsLoadingDetails) await Task.Delay(30);
+
+        queueVm.NozzleReadings.Clear();
+        queueVm.NozzleReadings.Add(new DsmNozzleRow { NozzleId = 1, FuelType = "MS-I", OpeningReading = 100.0, ClosingReading = 110.0, Rate = 100.0 });
+        queueVm.SubmissionTestingEntries.Clear();
+        queueVm.DebtorEntries.Clear();
+        queueVm.SubmissionExpenses.Clear();
+        queueVm.KhandhareEntries.Clear();
+        queueVm.CashAmount = 1000.0;
+        queueVm.UpiAmount = 0;
+        queueVm.CardAmount = 0;
+        queueVm.PetroCardAmount = 0;
+        queueVm.ExpenseAmount = 0;
+        queueVm.CreditAmount = 0;
+        queueVm.OthersAmount = 0;
+        typeof(DsmApprovalQueueViewModel).GetMethod("RecalculateTotals", BindingFlags.NonPublic | BindingFlags.Instance)?.Invoke(queueVm, null);
+        Assert.True(queueVm.CanApprove, queueVm.SubmissionIncompleteReason);
+
+        // Hold _syncLock in background pull so ApproveAsync's BeginSaveScopeAsync throws TimeoutException BEFORE transaction begins
+        var pullTask = syncEngine.ForceSyncAsync();
+        await pullStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+        Exception? unhandled = null;
+        try
+        {
+            await queueVm.ApproveCommand.ExecuteAsync(null);
+        }
+        catch (Exception ex)
+        {
+            unhandled = ex;
+        }
+        finally
+        {
+            releasePull.TrySetResult(true);
+            await pullTask;
+        }
+
+        Assert.Null(unhandled);
+        Assert.False(queueVm.IsApproving);
+        Assert.Equal(string.Empty, queueVm.StatusMessage);
+        Assert.NotNull(queueVm.SelectedSubmission);
+
+        using (var db = sp.GetRequiredService<FuelProDbContext>())
+        {
+            Assert.Equal(0, await db.DsmEntries.CountAsync(e => e.DsmName == "TIMEOUT NRE REPRO DSM"));
+        }
+
+        // Now that lock is released, retrying approval must succeed cleanly
+        await queueVm.ApproveCommand.ExecuteAsync(null);
+        using (var db = sp.GetRequiredService<FuelProDbContext>())
+        {
+            Assert.Equal(1, await db.DsmEntries.CountAsync(e => e.DsmName == "TIMEOUT NRE REPRO DSM"));
+        }
+    }
+
+    [Fact]
+    public async Task IssueC_ApproveCommand_PreventsConcurrentDoubleSubmission_AndResetsStateAfterCompletion()
+    {
+        var sp = BuildTestServices();
+        var queueVm = sp.GetRequiredService<DsmApprovalQueueViewModel>();
+
+        var sub = new DsmPendingSubmission
+        {
+            Id = Guid.NewGuid(),
+            DsmName = "CONCURRENT APPROVE DSM",
+            ShiftDate = new DateTime(2026, 11, 20),
+            ShiftType = "A",
+            PumpId = 1,
+            SubmittedAt = DateTime.UtcNow,
+            MetadataJson = JsonConvert.SerializeObject(new { formatVersion = 3 })
+        };
+
+        queueVm.SelectedSubmission = sub;
+        await Task.Delay(100);
+        while (queueVm.IsLoadingDetails) await Task.Delay(30);
+
+        queueVm.NozzleReadings.Clear();
+        queueVm.NozzleReadings.Add(new DsmNozzleRow { NozzleId = 1, FuelType = "MS-I", OpeningReading = 100.0, ClosingReading = 120.0, Rate = 100.0 });
+        queueVm.SubmissionTestingEntries.Clear();
+        queueVm.DebtorEntries.Clear();
+        queueVm.SubmissionExpenses.Clear();
+        queueVm.KhandhareEntries.Clear();
+        queueVm.CashAmount = 2000.0;
+        queueVm.UpiAmount = 0;
+        queueVm.CardAmount = 0;
+        queueVm.PetroCardAmount = 0;
+        queueVm.ExpenseAmount = 0;
+        queueVm.CreditAmount = 0;
+        queueVm.OthersAmount = 0;
+        typeof(DsmApprovalQueueViewModel).GetMethod("RecalculateTotals", BindingFlags.NonPublic | BindingFlags.Instance)?.Invoke(queueVm, null);
+
+        Assert.True(queueVm.CanApprove);
+
+        // Simulated re-entrant lock check: when IsApproving is true, CanApprove must be false and ApproveCommand cannot execute
+        queueVm.IsApproving = true;
+        Assert.False(queueVm.CanApprove);
+        Assert.False(queueVm.ApproveCommand.CanExecute(null));
+        queueVm.IsApproving = false;
+        Assert.True(queueVm.CanApprove);
+
+        // Execute real approval followed immediately by second attempt while SelectedSubmission has already cleared
+        var t1 = queueVm.ApproveCommand.ExecuteAsync(null);
+        var approveMethod = typeof(DsmApprovalQueueViewModel).GetMethod("ApproveAsync", BindingFlags.NonPublic | BindingFlags.Instance);
+        var t2 = (Task)approveMethod!.Invoke(queueVm, null)!;
+        await Task.WhenAll(t1, t2);
+
+        Assert.False(queueVm.IsApproving);
+        Assert.Null(queueVm.SelectedSubmission);
+        Assert.Equal(string.Empty, queueVm.StatusMessage);
+
+        using var db = sp.GetRequiredService<FuelProDbContext>();
+        Assert.Equal(1, await db.DsmEntries.CountAsync(e => e.DsmName == "CONCURRENT APPROVE DSM"));
+    }
+
+    [Fact]
+    public async Task IssueC_SupabaseDsmService_CachesMissingRpcInSinglePcMode_AndConfirmsRemoteStateOnZeroRowPatchOrNetworkError()
+    {
+        int completeRpcCalls = 0;
+        int patchCalls = 0;
+        string patchBehavior = "ok";
+        Guid currentSubId = Guid.NewGuid();
+        string currentLockId = "lock-1";
+
+        var handler = new IssueCStubHandler((req, _) =>
+        {
+            var path = req.RequestUri!.PathAndQuery;
+            if (path.Contains("rpc/complete_dsm_approval", StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Increment(ref completeRpcCalls);
+                return new HttpResponseMessage(HttpStatusCode.NotFound)
+                {
+                    Content = new StringContent("{\"code\":\"PGRST202\",\"message\":\"Could not find the function public.complete_dsm_approval\"}", Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (req.Method == HttpMethod.Patch && path.Contains("DsmSubmissions", StringComparison.OrdinalIgnoreCase))
+            {
+                Interlocked.Increment(ref patchCalls);
+                if (patchBehavior == "network_error")
+                {
+                    throw new HttpRequestException("Simulated transient timeout after remote commit");
+                }
+                if (patchBehavior == "empty")
+                {
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent("[]", Encoding.UTF8, "application/json")
+                    };
+                }
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonConvert.SerializeObject(new[]
+                    {
+                        new { id = currentSubId, Status = "Approved", ApprovalLockId = currentLockId }
+                    }), Encoding.UTF8, "application/json")
+                };
+            }
+
+            if (req.Method == HttpMethod.Get && path.Contains("DsmSubmissions", StringComparison.OrdinalIgnoreCase))
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(JsonConvert.SerializeObject(new[]
+                    {
+                        new { id = currentSubId, Status = "Approved", ApprovalLockId = currentLockId }
+                    }), Encoding.UTF8, "application/json")
+                };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("[]", Encoding.UTF8, "application/json")
+            };
+        });
+
+        var sp = BuildTestServices(handler, new SyncSettings
+        {
+            SyncEnabled = true,
+            MultiComputerEnabled = false,
+            SupabaseUrl = $"https://mock-cache-{Guid.NewGuid():N}.supabase.co",
+            SupabaseApiKey = "mock-key",
+            StationId = "DEFOIL",
+            MachineId = "PC-01"
+        });
+
+        var dsmSvc = new SupabaseDsmService(sp.GetRequiredService<SyncConfigService>(), new HttpClient(handler));
+
+        // 1) First call probes RPC -> 404 PGRST202 -> caches baseUrl -> falls back to PATCH
+        var res1 = await dsmSvc.CompleteSubmissionApprovalAsync(currentSubId, "PC-01", currentLockId);
+        Assert.True(res1.Success, res1.Error);
+        Assert.Equal(1, completeRpcCalls);
+        Assert.Equal(1, patchCalls);
+
+        // 2) Second call on same Single-PC station skips missing RPC completely!
+        currentSubId = Guid.NewGuid();
+        currentLockId = "lock-2";
+        var res2 = await dsmSvc.CompleteSubmissionApprovalAsync(currentSubId, "PC-01", currentLockId);
+        Assert.True(res2.Success, res2.Error);
+        Assert.Equal(1, completeRpcCalls);
+        Assert.Equal(2, patchCalls);
+
+        // 3) 0-row PATCH with remote already Approved under same lockId -> confirmed Result.Ok
+        patchBehavior = "empty";
+        var res3 = await dsmSvc.CompleteSubmissionApprovalAsync(currentSubId, "PC-01", currentLockId);
+        Assert.True(res3.Success, res3.Error);
+        Assert.Equal(3, patchCalls);
+
+        // 4) Transient network exception after remote commit -> verified remotely -> Result.Ok
+        patchBehavior = "network_error";
+        var res4 = await dsmSvc.CompleteSubmissionApprovalAsync(currentSubId, "PC-01", currentLockId);
+        Assert.True(res4.Success, res4.Error);
+        Assert.Equal(4, patchCalls);
+
+        // 5) MultiComputerEnabled = true MUST still require RPC and fail on 404 (no single-PC fallback/bypass)
+        await sp.GetRequiredService<SyncConfigService>().SaveSettingsAsync(new SyncSettings
+        {
+            SyncEnabled = true,
+            MultiComputerEnabled = true,
+            SupabaseUrl = "https://mock-multi.supabase.co",
+            SupabaseApiKey = "mock-key",
+            StationId = "DEFOIL",
+            MachineId = "PC-01"
+        });
+        var resMulti = await dsmSvc.CompleteSubmissionApprovalAsync(currentSubId, "PC-01", currentLockId);
+        Assert.False(resMulti.Success);
+        Assert.Equal(2, completeRpcCalls);
+    }
+
+    private sealed class IssueCStubHandler : HttpMessageHandler
+    {
+        private readonly Func<HttpRequestMessage, string?, CancellationToken, Task<HttpResponseMessage>> _responder;
+
+        public IssueCStubHandler(Func<HttpRequestMessage, string?, Task<HttpResponseMessage>> responder)
+        {
+            _responder = (req, body, _) => responder(req, body);
+        }
+
+        public IssueCStubHandler(Func<HttpRequestMessage, string?, CancellationToken, Task<HttpResponseMessage>> responder)
+        {
+            _responder = responder;
+        }
+
+        public IssueCStubHandler(Func<HttpRequestMessage, string?, HttpResponseMessage> responder)
+        {
+            _responder = (req, body, _) => Task.FromResult(responder(req, body));
+        }
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            string? body = request.Content != null ? await request.Content.ReadAsStringAsync(cancellationToken) : null;
+            return await _responder(request, body, cancellationToken);
         }
     }
 }

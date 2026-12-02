@@ -282,11 +282,11 @@ export function getDefaultStationConfig(stationId: string): StationConfig {
     tankRates: {},
     tankFuelTypes: {},
     fuelTypeRates: {},
-    hsdRate: 90.35,
-    msIRate: 103.81,
+    hsdRate: 0,
+    msIRate: 0,
     msIIRate: 0,
     speedRate: 0,
-    cngRate: 85.0,
+    cngRate: 0,
     cacheSchemaVersion: 2,
     speedVerified: false,
   };
@@ -298,7 +298,7 @@ export function normalizeFuelProductFamily(value: string): string {
   if (u.includes('SPEED')) return 'SPEED';
   if (u.includes('XP95') || u.includes('XP-95')) return 'XP95';
   if (u.includes('POWER')) return 'POWER';
-  if (u.includes('MS-II') || u.includes('MS2') || u.includes('MS_II') || u.includes('20KL II')) return 'MS-II';
+  if (u.includes('MS-II') || u.includes('MS2') || u.includes('MS_II') || (u.includes('20KL II') && !u.includes('HSD'))) return 'MS-II';
   if (u.includes('HSD') || u.includes('DIESEL')) return 'HSD';
   if (u.includes('CNG')) return 'CNG';
   if (u.includes('MS-I') || u.includes('MS1') || u === 'MS' || u.includes('MS ') || u.includes('MS-') || u.includes('PETROL')) return 'MS-I';
@@ -348,6 +348,31 @@ export function sanitizeCachedStationConfig(raw: any, fallbackStationId = ''): S
         const tankFuel = parsed.tankFuelTypes?.[k] || parsed.tankFuelTypes?.[k.toUpperCase()] || '';
         if (k.toUpperCase().includes('SPEED') || tankFuel.toUpperCase().includes('SPEED')) {
           delete parsed.tankRates[k];
+        }
+      }
+    }
+  }
+
+  if (parsed.tankRates && parsed.tankFuelTypes) {
+    for (const [tKey, tVal] of Object.entries(parsed.tankRates)) {
+      const declaredFuel = parsed.tankFuelTypes[tKey] ?? parsed.tankFuelTypes[tKey.toUpperCase()];
+      if (declaredFuel && normalizeFuelProductFamily(declaredFuel) === 'HSD') {
+        const numVal = Number(tVal);
+        if (parsed.hsdRate && parsed.hsdRate > 0 && Math.abs(numVal - parsed.hsdRate) > 0.001) {
+          if (
+            (parsed.msIRate && Math.abs(numVal - parsed.msIRate) < 0.001) ||
+            (parsed.msIIRate && Math.abs(numVal - parsed.msIIRate) < 0.001) ||
+            tKey.toUpperCase().includes('II')
+          ) {
+            parsed.tankRates[tKey] = parsed.hsdRate;
+            if (parsed.fuelRates) {
+              for (const fKey of Object.keys(parsed.fuelRates)) {
+                if (fKey.trim().toUpperCase() === tKey.trim().toUpperCase()) {
+                  parsed.fuelRates[fKey] = parsed.hsdRate;
+                }
+              }
+            }
+          }
         }
       }
     }
@@ -803,9 +828,20 @@ async function fetchAndCacheStationConfig(cleanId: string, cacheKey: string): Pr
       }
     }
 
-    function findRateInMap(map: Record<string, number>, keywords: string[], excludeKeywords: string[] = []): number | undefined {
+    function findRateInMap(
+      map: Record<string, number>,
+      keywords: string[],
+      excludeKeywords: string[] = [],
+      allowedFamily?: string
+    ): number | undefined {
       for (const [k, v] of Object.entries(map)) {
         const uk = k.toUpperCase();
+        if (allowedFamily) {
+          const declaredTankFuel = tankFuelTypes[k] ?? tankFuelTypes[uk];
+          if (declaredTankFuel && normalizeFuelProductFamily(declaredTankFuel) !== allowedFamily) {
+            continue;
+          }
+        }
         if (excludeKeywords.some((ex) => uk.includes(ex))) continue;
         if (keywords.some((kw) => uk === kw || uk.includes(kw))) {
           if (v > 0) return v;
@@ -815,27 +851,64 @@ async function fetchAndCacheStationConfig(cleanId: string, cacheKey: string): Pr
     }
 
     // Strict independent rate resolution with ZERO cross-contamination
-    const hsdFromTanks = fuelTypeRates['HSD'] ?? findRateInMap(tankRates, ['HSD'], ['II', 'MS-II']);
+    const hsdFromTanks =
+      fuelTypeRates['HSD'] ??
+      findRateInMap(tankRates, ['HSD'], ['II', 'MS-II'], 'HSD') ??
+      findRateInMap(tankRates, ['HSD'], [], 'HSD');
     const hsdFromMap = findRateInMap(fuelRates, ['HSD', 'DIESEL'], ['II', 'MS-II']);
-    const hsdRate = hsdFromTanks ?? hsdFromMap ?? (rawHsd && Number(rawHsd) > 0 ? Number(rawHsd) : 90.35);
+    const hsdRate = hsdFromTanks ?? hsdFromMap ?? (rawHsd && Number(rawHsd) > 0 ? Number(rawHsd) : 0);
+
+    // Repair legacy desktop export contamination where an HSD-declared tank named "HSD - 20KL II" carried MsIIRate
+    if (hsdRate > 0) {
+      let repairedHsdTank = false;
+      for (const tank of tankDefinitionsParsed) {
+        const tankName = (tank.TankName || tank.tankName || '').trim();
+        const fuelType = (tank.FuelType || tank.fuelType || '').trim();
+        if (!tankName || normalizeFuelProductFamily(fuelType) !== 'HSD') continue;
+
+        const existingRate = Number(tankRates[tankName] ?? tankRates[tankName.toUpperCase()] ?? 0);
+        const rawMsIConflict = rawMsI && Number(rawMsI) > 0 && Math.abs(existingRate - Number(rawMsI)) < 0.001;
+        const rawMsIIConflict = rawMsII && Number(rawMsII) > 0 && Math.abs(existingRate - Number(rawMsII)) < 0.001;
+        if (
+          existingRate > 0 &&
+          Math.abs(existingRate - hsdRate) > 0.001 &&
+          (rawMsIConflict || rawMsIIConflict || tankName.toUpperCase().includes('II'))
+        ) {
+          tankRates[tankName] = hsdRate;
+          tankRates[tankName.toUpperCase()] = hsdRate;
+          for (const fKey of Object.keys(fuelRates)) {
+            if (fKey.trim().toUpperCase() === tankName.toUpperCase()) {
+              fuelRates[fKey] = hsdRate;
+            }
+          }
+          repairedHsdTank = true;
+        }
+      }
+      if (repairedHsdTank && !fuelTypeRates['HSD']) {
+        fuelTypeRates['HSD'] = hsdRate;
+      }
+    }
 
     const msIExclude = ['II', 'MS-II', 'MS2', 'MS_II', 'SPEED', 'XP95', 'XP-95', 'POWER', 'HSD', 'CNG'];
-    const msIFromTanks = fuelTypeRates['MS-I'] ?? fuelTypeRates['MS'] ?? findRateInMap(tankRates, ['MS-I', 'MS - 20KL', 'PETROL'], msIExclude);
+    const msIFromTanks = fuelTypeRates['MS-I'] ?? fuelTypeRates['MS'] ?? findRateInMap(tankRates, ['MS-I', 'MS - 20KL', 'PETROL'], msIExclude, 'MS-I');
     const msIFromMap = findRateInMap(fuelRates, ['MS-I', 'MS -', 'PETROL', 'MS1'], msIExclude) ?? (fuelRates['MS'] && fuelRates['MS'] > 0 ? fuelRates['MS'] : undefined);
-    const msIRate = msIFromTanks ?? msIFromMap ?? (rawMsI && Number(rawMsI) > 0 ? Number(rawMsI) : 103.81);
+    const msIRate = msIFromTanks ?? msIFromMap ?? (rawMsI && Number(rawMsI) > 0 ? Number(rawMsI) : 0);
 
-    const speedFromTanks = fuelTypeRates['SPEED'] ?? findRateInMap(tankRates, ['SPEED']);
+    const speedFromTanks = fuelTypeRates['SPEED'] ?? findRateInMap(tankRates, ['SPEED'], [], 'SPEED');
     const speedFromMap = findRateInMap(fuelRates, ['SPEED']);
     const rawSpeed = data.SpeedRate ?? data.speed_rate ?? data.speedrate;
     const speedRate = speedFromTanks ?? speedFromMap ?? (rawSpeed && Number(rawSpeed) > 0 ? Number(rawSpeed) : undefined);
 
-    const msIIFromTanks = fuelTypeRates['MS-II'] ?? fuelTypeRates['MS2'] ?? findRateInMap(tankRates, ['MS-II', 'MS - 20KL II', 'HSD - 20KL II']);
+    const msIIFromTanks =
+      fuelTypeRates['MS-II'] ??
+      fuelTypeRates['MS2'] ??
+      findRateInMap(tankRates, ['MS-II', 'MS - 20KL II', 'HSD - 20KL II'], [], 'MS-II');
     const msIIFromMap = findRateInMap(fuelRates, ['MS-II', 'MS2', 'MS_II', '20KL II']);
     const msIIRate = msIIFromTanks ?? msIIFromMap ?? (rawMsII && Number(rawMsII) > 0 ? Number(rawMsII) : undefined);
 
-    const cngFromTanks = fuelTypeRates['CNG'] ?? findRateInMap(tankRates, ['CNG']);
+    const cngFromTanks = fuelTypeRates['CNG'] ?? findRateInMap(tankRates, ['CNG'], [], 'CNG');
     const cngFromMap = findRateInMap(fuelRates, ['CNG']);
-    const cngRate = cngFromTanks ?? cngFromMap ?? (rawCng && Number(rawCng) > 0 ? Number(rawCng) : 85.0);
+    const cngRate = cngFromTanks ?? cngFromMap ?? (rawCng && Number(rawCng) > 0 ? Number(rawCng) : 0);
 
     // Speed verification status:
     const speedVerified = (speedRate !== undefined && speedRate > 0) && (
@@ -849,12 +922,12 @@ async function fetchAndCacheStationConfig(cleanId: string, cacheKey: string): Pr
     );
 
     // Normalize canonical keys into fuelRates map for direct lookup
-    if (speedRate && !fuelRates['Speed']) fuelRates['Speed'] = speedRate;
-    if (speedRate && !fuelRates['SPEED']) fuelRates['SPEED'] = speedRate;
-    if (msIRate && !fuelRates['MS-I']) fuelRates['MS-I'] = msIRate;
-    if (msIIRate && !fuelRates['MS-II']) fuelRates['MS-II'] = msIIRate;
-    if (hsdRate && !fuelRates['HSD']) fuelRates['HSD'] = hsdRate;
-    if (cngRate && !fuelRates['CNG']) fuelRates['CNG'] = cngRate;
+    if (speedRate && speedRate > 0 && !fuelRates['Speed']) fuelRates['Speed'] = speedRate;
+    if (speedRate && speedRate > 0 && !fuelRates['SPEED']) fuelRates['SPEED'] = speedRate;
+    if (msIRate && msIRate > 0 && !fuelRates['MS-I']) fuelRates['MS-I'] = msIRate;
+    if (msIIRate && msIIRate > 0 && !fuelRates['MS-II']) fuelRates['MS-II'] = msIIRate;
+    if (hsdRate && hsdRate > 0 && !fuelRates['HSD']) fuelRates['HSD'] = hsdRate;
+    if (cngRate && cngRate > 0 && !fuelRates['CNG']) fuelRates['CNG'] = cngRate;
 
     const config: StationConfig = {
       stationId: cleanId,
@@ -953,23 +1026,45 @@ export function validateNozzleRateResolution(
     }
   }
 
+  const isContaminatedHsdTankRate = (candidateRate: number): boolean => {
+    if (nozzleFamily !== 'HSD' || !(candidateRate > 0)) return false;
+    const hsdAuth = config.fuelTypeRates?.['HSD'] ?? config.hsdRate;
+    if (!(hsdAuth && hsdAuth > 0) || Math.abs(candidateRate - hsdAuth) <= 0.001) return false;
+    const matchesMs =
+      (config.msIRate && Math.abs(candidateRate - config.msIRate) < 0.001) ||
+      (config.msIIRate && Math.abs(candidateRate - config.msIIRate) < 0.001);
+    return Boolean(matchesMs || upperTank.includes('II'));
+  };
+
   // Tier 1: TankName direct or case-insensitive match in tankRates or fuelRates
   if (normTank) {
     if (config.tankRates) {
       if (config.tankRates[normTank] !== undefined && config.tankRates[normTank] > 0) {
-        return { rate: Number(config.tankRates[normTank]), sourceTier: 'TANK' };
+        const candidate = Number(config.tankRates[normTank]);
+        if (!isContaminatedHsdTankRate(candidate)) {
+          return { rate: candidate, sourceTier: 'TANK' };
+        }
       }
       if (config.tankRates[upperTank] !== undefined && config.tankRates[upperTank] > 0) {
-        return { rate: Number(config.tankRates[upperTank]), sourceTier: 'TANK' };
+        const candidate = Number(config.tankRates[upperTank]);
+        if (!isContaminatedHsdTankRate(candidate)) {
+          return { rate: candidate, sourceTier: 'TANK' };
+        }
       }
     }
     if (config.fuelRates) {
       if (config.fuelRates[normTank] !== undefined && config.fuelRates[normTank] > 0) {
-        return { rate: Number(config.fuelRates[normTank]), sourceTier: 'TANK' };
+        const candidate = Number(config.fuelRates[normTank]);
+        if (!isContaminatedHsdTankRate(candidate)) {
+          return { rate: candidate, sourceTier: 'TANK' };
+        }
       }
       for (const [k, v] of Object.entries(config.fuelRates)) {
         if (k.trim().toUpperCase() === upperTank && Number(v) > 0) {
-          return { rate: Number(v), sourceTier: 'TANK' };
+          const candidate = Number(v);
+          if (!isContaminatedHsdTankRate(candidate)) {
+            return { rate: candidate, sourceTier: 'TANK' };
+          }
         }
       }
     }
@@ -997,11 +1092,13 @@ export function validateNozzleRateResolution(
     }
   }
 
-  // Tier 3: Strict product category fallback based on keywords (ZERO cross-contamination!)
-  const combined = `${upperFuel} ${upperTank}`.trim();
+  // Tier 3: Strict product category fallback driven by authoritative declared product family (ZERO cross-contamination!)
+  // If nozzle FuelType is generic "MS" / "PETROL", allow specific tank product family (e.g. SPEED, MS-II) to disambiguate.
+  const isGenericMsFuel = upperFuel === 'MS' || upperFuel === 'PETROL' || upperFuel === 'MOTOR SPIRIT';
+  const resolvedFamily = isGenericMsFuel && tankFamily ? tankFamily : (nozzleFamily || tankFamily);
 
   // SPEED (BPCL Premium Petrol)
-  if (combined.includes('SPEED')) {
+  if (resolvedFamily === 'SPEED') {
     if (config.speedRate && config.speedRate > 0) {
       return { rate: config.speedRate, sourceTier: 'CATEGORY' };
     }
@@ -1013,7 +1110,7 @@ export function validateNozzleRateResolution(
   }
 
   // XP95 (IOCL Premium Petrol - independent product)
-  if (combined.includes('XP95') || combined.includes('XP-95')) {
+  if (resolvedFamily === 'XP95') {
     const xpRate = config.fuelRates?.['XP95'] || config.tankRates?.['XP95'];
     if (xpRate && xpRate > 0) {
       return { rate: xpRate, sourceTier: 'CATEGORY' };
@@ -1022,7 +1119,7 @@ export function validateNozzleRateResolution(
   }
 
   // POWER (HPCL Premium Petrol - independent product)
-  if (combined.includes('POWER')) {
+  if (resolvedFamily === 'POWER') {
     const pwrRate = config.fuelRates?.['Power'] || config.fuelRates?.['POWER'] || config.tankRates?.['Power'];
     if (pwrRate && pwrRate > 0) {
       return { rate: pwrRate, sourceTier: 'CATEGORY' };
@@ -1030,24 +1127,24 @@ export function validateNozzleRateResolution(
     return { rate: 0, sourceTier: 'UNRESOLVED', error: `Power rate is not configured.` };
   }
 
-  // MS-II
-  if (combined.includes('MS-II') || combined.includes('MS2') || combined.includes('MS_II') || combined.includes('20KL II')) {
-    if (config.msIIRate && config.msIIRate > 0) {
-      return { rate: config.msIIRate, sourceTier: 'CATEGORY' };
-    }
-    return { rate: 0, sourceTier: 'UNRESOLVED', error: `MS-II rate is not configured.` };
-  }
-
-  // HSD / Diesel
-  if (combined.includes('HSD') || combined.includes('DIESEL')) {
+  // HSD / Diesel (checked cleanly by product family; never misclassified by legacy "20KL II" suffix)
+  if (resolvedFamily === 'HSD') {
     if (config.hsdRate && config.hsdRate > 0) {
       return { rate: config.hsdRate, sourceTier: 'CATEGORY' };
     }
     return { rate: 0, sourceTier: 'UNRESOLVED', error: `HSD rate is not configured.` };
   }
 
+  // MS-II
+  if (resolvedFamily === 'MS-II') {
+    if (config.msIIRate && config.msIIRate > 0) {
+      return { rate: config.msIIRate, sourceTier: 'CATEGORY' };
+    }
+    return { rate: 0, sourceTier: 'UNRESOLVED', error: `MS-II rate is not configured.` };
+  }
+
   // CNG
-  if (combined.includes('CNG')) {
+  if (resolvedFamily === 'CNG') {
     if (config.cngRate && config.cngRate > 0) {
       return { rate: config.cngRate, sourceTier: 'CATEGORY' };
     }
@@ -1055,7 +1152,7 @@ export function validateNozzleRateResolution(
   }
 
   // MS-I / Regular Petrol
-  if (nozzleFamily === 'MS-I') {
+  if (resolvedFamily === 'MS-I') {
     if (config.msIRate && config.msIRate > 0) {
       return { rate: config.msIRate, sourceTier: 'CATEGORY' };
     }

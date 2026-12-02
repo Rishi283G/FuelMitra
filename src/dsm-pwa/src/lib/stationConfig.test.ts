@@ -768,4 +768,158 @@ describe('stationConfig', () => {
       expect(swSource).toContain('caches.delete(key)');
     });
   });
+
+  describe('DEFOIL HSD vs MS-II Tank Contamination & Zero-Fallback Safeguards', () => {
+    it('resolves HSD - 20KL II with declared FuelType HSD to authoritative HSD rate (90.35), never MS-II (103.81)', async () => {
+      const { fetchStationConfig, validateNozzleRateResolution, resolveFuelRate } = await import('./stationConfig');
+
+      const defoilTankDefinitions = [
+        { TankName: 'CNG Line', FuelType: 'CNG', Rate: 93.0 },
+        { TankName: 'HSD - 20KL', FuelType: 'HSD', Rate: 90.35 },
+        { TankName: 'HSD - 20KL II', FuelType: 'HSD', Rate: 103.81 }, // Contaminated rate in TankDefinitionsJson
+        { TankName: 'MS - 20KL', FuelType: 'MS-I', Rate: 103.81 },
+        { TankName: 'MS - 20KL II', FuelType: 'MS-II', Rate: 103.81 },
+      ];
+
+      (supabase.from as any).mockReturnValue({
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
+        maybeSingle: vi.fn().mockResolvedValue({
+          data: {
+            station_id: 'DEFOIL',
+            HsdRate: 90.35,
+            MsIRate: 103.81,
+            MsIIRate: 103.81,
+            CngRate: 93.0,
+            FuelRatesJson: JSON.stringify({
+              CNG: 93.0,
+              HSD: 90.35,
+              'MS-I': 103.81,
+              'MS-II': 103.81,
+              'HSD - 20KL': 90.35,
+              'HSD - 20KL II': 103.81, // Stale contaminated FuelRates entry
+            }),
+            TankDefinitionsJson: JSON.stringify(defoilTankDefinitions),
+          },
+          error: null,
+        }),
+      });
+
+      const cfg = await fetchStationConfig('DEFOIL');
+
+      expect(cfg.hsdRate).toBe(90.35);
+      expect(cfg.msIRate).toBe(103.81);
+      expect(cfg.tankFuelTypes?.['HSD - 20KL II']).toBe('HSD');
+      expect(cfg.tankRates?.['HSD - 20KL II']).toBe(90.35);
+      expect(cfg.fuelRates?.['HSD - 20KL II']).toBe(90.35);
+      expect(cfg.fuelTypeRates?.['HSD']).toBe(90.35);
+
+      const nozzle7 = validateNozzleRateResolution(cfg, 'HSD', 'HSD - 20KL II');
+      expect(nozzle7.rate).toBe(90.35);
+      expect(nozzle7.sourceTier).not.toBe('UNRESOLVED');
+
+      expect(resolveFuelRate(cfg, 'HSD', 'HSD - 20KL')).toBe(90.35);
+      expect(resolveFuelRate(cfg, 'MS-I', 'MS - 20KL')).toBe(103.81);
+      expect(resolveFuelRate(cfg, 'MS-II', 'MS - 20KL II')).toBe(103.81);
+      expect(resolveFuelRate(cfg, 'CNG', 'CNG Line')).toBe(93.0);
+    });
+
+    it('preserves genuine MS-II behavior when TankDefinitionsJson declares MS-II', async () => {
+      const { fetchStationConfig, resolveFuelRate } = await import('./stationConfig');
+
+      (supabase.from as any).mockReturnValue({
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
+        maybeSingle: vi.fn().mockResolvedValue({
+          data: {
+            station_id: 'GENUINE_MS2',
+            HsdRate: 90.35,
+            MsIRate: 103.81,
+            MsIIRate: 106.5,
+            TankDefinitionsJson: JSON.stringify([
+              { TankName: 'HSD - 20KL', FuelType: 'HSD', Rate: 90.35 },
+              { TankName: 'MS - 20KL', FuelType: 'MS-I', Rate: 103.81 },
+              { TankName: 'MS - 20KL II', FuelType: 'MS-II', Rate: 106.5 },
+            ]),
+          },
+          error: null,
+        }),
+      });
+
+      const cfg = await fetchStationConfig('GENUINE_MS2');
+      expect(cfg.msIIRate).toBe(106.5);
+      expect(resolveFuelRate(cfg, 'MS-II', 'MS - 20KL II')).toBe(106.5);
+      expect(resolveFuelRate(cfg, 'HSD', 'HSD - 20KL')).toBe(90.35);
+    });
+
+    it('returns 0 and UNRESOLVED when product rate is missing rather than substituting another product or hardcoded fallback', async () => {
+      const { getDefaultStationConfig, validateNozzleRateResolution } = await import('./stationConfig');
+
+      const emptyCfg = getDefaultStationConfig('UNCONFIGURED');
+      expect(emptyCfg.hsdRate).toBe(0);
+      expect(emptyCfg.msIRate).toBe(0);
+      expect(emptyCfg.msIIRate).toBe(0);
+      expect(emptyCfg.cngRate).toBe(0);
+
+      const hsdRes = validateNozzleRateResolution(emptyCfg, 'HSD', 'HSD - 20KL II');
+      expect(hsdRes.rate).toBe(0);
+      expect(hsdRes.sourceTier).toBe('UNRESOLVED');
+
+      const speedOnlyCfg = {
+        ...emptyCfg,
+        speedRate: 120.59,
+        fuelRates: { Speed: 120.59 },
+      };
+      const missingMsII = validateNozzleRateResolution(speedOnlyCfg, 'MS-II', 'MS - 20KL II');
+      expect(missingMsII.rate).toBe(0);
+      expect(missingMsII.sourceTier).toBe('UNRESOLVED');
+    });
+
+    it('self-heals contaminated localStorage cache entries on load and enforces station isolation', async () => {
+      const { fetchStationConfig, sanitizeCachedStationConfig, validateNozzleRateResolution } = await import('./stationConfig');
+
+      const contaminatedV1 = {
+        stationId: 'DEFOIL',
+        hsdRate: 90.35,
+        msIRate: 103.81,
+        msIIRate: 103.81,
+        fuelRates: {
+          HSD: 90.35,
+          'HSD - 20KL II': 103.81,
+        },
+        tankRates: {
+          'HSD - 20KL': 90.35,
+          'HSD - 20KL II': 103.81,
+        },
+        tankFuelTypes: {
+          'HSD - 20KL II': 'HSD',
+        },
+        cacheSchemaVersion: 1,
+      };
+      localStorage.setItem('station_config_defoil', JSON.stringify(contaminatedV1));
+
+      const healed = sanitizeCachedStationConfig(contaminatedV1, 'DEFOIL');
+      expect(healed.tankRates?.['HSD - 20KL II']).toBe(90.35);
+      expect(healed.fuelRates?.['HSD - 20KL II']).toBe(90.35);
+      expect(validateNozzleRateResolution(healed, 'HSD', 'HSD - 20KL II').rate).toBe(90.35);
+
+      // Network failure fallback also heals cache for matching station and does not leak to OTHER_STATION
+      (supabase.from as any).mockReturnValue({
+        select: vi.fn().mockReturnThis(),
+        eq: vi.fn().mockReturnThis(),
+        limit: vi.fn().mockReturnThis(),
+        maybeSingle: vi.fn().mockRejectedValue(new Error('offline')),
+      });
+      const offlineDefoil = await fetchStationConfig('DEFOIL');
+      expect(offlineDefoil.hsdRate).toBe(90.35);
+      expect(offlineDefoil.tankRates?.['HSD - 20KL II']).toBe(90.35);
+      expect(validateNozzleRateResolution(offlineDefoil, 'HSD', 'HSD - 20KL II').rate).toBe(90.35);
+
+      const otherCfg = await fetchStationConfig('OTHER_STATION');
+      expect(otherCfg.stationId).toBe('OTHER_STATION');
+      expect(otherCfg.hsdRate).toBe(0);
+    });
+  });
 });

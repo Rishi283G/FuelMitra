@@ -219,8 +219,7 @@ public partial class SettingsViewModel : ObservableObject
                         ? "₹/Kg"
                         : "₹/L";
 
-                    double currentRate = _settings?.GetRateFor(tankKey, 0.0) ?? 0.0;
-                    if (currentRate <= 0 && !string.IsNullOrWhiteSpace(fuelType)) currentRate = _settings?.GetRateFor(fuelType, 0.0) ?? 0.0;
+                    double currentRate = _settings?.GetRateForTank(tankKey, fuelType, 0.0) ?? 0.0;
                     if (currentRate <= 0) currentRate = _settings?.GetRateFor(displayKey, 0.0) ?? 0.0;
 
                     items.Add(new FuelRateItemVm
@@ -318,21 +317,40 @@ public partial class SettingsViewModel : ObservableObject
             if (!string.IsNullOrWhiteSpace(item.DisplayName))
                 ratesDict[item.DisplayName] = item.Rate;
 
-            // Normalize independent product aliases (never cross-contaminate SPEED with XP95 or Power)
+            // Normalize independent product aliases (never cross-contaminate SPEED with XP95 or Power,
+            // and never treat an HSD-declared tank such as 'HSD - 20KL II' as MS-II)
+            string fuelUpper = (item.FuelType ?? string.Empty).Trim().ToUpperInvariant();
             string combined = $"{item.FuelType} {item.TankName} {item.DisplayName}".ToUpperInvariant();
-            if (combined.Contains("SPEED"))
+            if (fuelUpper.Contains("SPEED") || combined.Contains("SPEED"))
             {
                 ratesDict["Speed"] = item.Rate;
                 ratesDict["SPEED"] = item.Rate;
             }
-            else if (combined.Contains("XP95") || combined.Contains("XP-95"))
+            else if (fuelUpper.Contains("XP95") || fuelUpper.Contains("XP-95") || combined.Contains("XP95") || combined.Contains("XP-95"))
             {
                 ratesDict["XP95"] = item.Rate;
             }
-            else if (combined.Contains("POWER"))
+            else if (fuelUpper.Contains("POWER") || combined.Contains("POWER"))
             {
                 ratesDict["Power"] = item.Rate;
                 ratesDict["POWER"] = item.Rate;
+            }
+            else if (fuelUpper.Contains("MS-II") || fuelUpper == "MS2")
+            {
+                ratesDict["MS-II"] = item.Rate;
+            }
+            else if (fuelUpper.Contains("HSD") || fuelUpper.Contains("DIESEL"))
+            {
+                ratesDict["HSD"] = item.Rate;
+            }
+            else if (fuelUpper.Contains("CNG"))
+            {
+                ratesDict["CNG"] = item.Rate;
+            }
+            else if (fuelUpper.Contains("MS-I") || fuelUpper == "MS" || fuelUpper.Contains("PETROL"))
+            {
+                ratesDict["MS-I"] = item.Rate;
+                ratesDict["MS"] = item.Rate;
             }
             else if (combined.Contains("MS-II"))
             {
@@ -374,20 +392,31 @@ public partial class SettingsViewModel : ObservableObject
         _settings.FuelRates = ratesDict;
         _settings.PumpStationName = PumpStationName;
 
-        // Legacy synchronizations
-        foreach (var kvp in ratesDict)
+        // Legacy synchronizations (authoritative by item.FuelType first, avoiding HSD/MS-II cross-contamination)
+        foreach (var item in FuelRateItems)
         {
-            var k = kvp.Key;
-            var v = kvp.Value;
-            if (k.Contains("HSD", StringComparison.OrdinalIgnoreCase) && !k.Contains("II", StringComparison.OrdinalIgnoreCase))
-                _settings.HsdRate = v;
-            else if (k.Contains("MS-I", StringComparison.OrdinalIgnoreCase) || k.Equals("MS", StringComparison.OrdinalIgnoreCase) || (k.Contains("MS -", StringComparison.OrdinalIgnoreCase) && !k.Contains("II", StringComparison.OrdinalIgnoreCase)))
-                _settings.MsIRate = v;
-            else if (k.Contains("MS-II", StringComparison.OrdinalIgnoreCase) || 
-                     k.Contains("HSD - 20KL II", StringComparison.OrdinalIgnoreCase))
-                _settings.MsIIRate = v;
-            else if (k.Contains("CNG", StringComparison.OrdinalIgnoreCase))
-                _settings.CngRate = v;
+            string ft = (item.FuelType ?? string.Empty).Trim();
+            string tn = (item.TankName ?? string.Empty).Trim();
+            if (ft.Contains("HSD", StringComparison.OrdinalIgnoreCase) || ft.Contains("DIESEL", StringComparison.OrdinalIgnoreCase))
+            {
+                _settings.HsdRate = item.Rate;
+            }
+            else if (ft.Contains("MS-II", StringComparison.OrdinalIgnoreCase) || ft.Equals("MS2", StringComparison.OrdinalIgnoreCase))
+            {
+                _settings.MsIIRate = item.Rate;
+            }
+            else if (ft.Contains("MS-I", StringComparison.OrdinalIgnoreCase) || ft.Equals("MS", StringComparison.OrdinalIgnoreCase))
+            {
+                _settings.MsIRate = item.Rate;
+            }
+            else if (ft.Contains("CNG", StringComparison.OrdinalIgnoreCase))
+            {
+                _settings.CngRate = item.Rate;
+            }
+            else if (tn.Contains("HSD - 20KL II", StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(ft))
+            {
+                _settings.MsIIRate = item.Rate;
+            }
         }
 
         // Re-assign to ensure legacy scalar updates and canonical keys are serialized in FuelRatesJson
@@ -401,7 +430,7 @@ public partial class SettingsViewModel : ObservableObject
                 var allTanks = await _stationConfigService.GetAllTanksAsync();
                 foreach (var t in allTanks)
                 {
-                    t.Rate = _settings.GetRateFor(t.TankName, _settings.GetRateFor(t.FuelType, 0.0));
+                    t.Rate = _settings.GetRateForTank(t.TankName, t.FuelType, 0.0);
                 }
                 _settings.TankDefinitionsJson = System.Text.Json.JsonSerializer.Serialize(allTanks);
             }
@@ -412,7 +441,7 @@ public partial class SettingsViewModel : ObservableObject
                 {
                     foreach (var t in tanks)
                     {
-                        t.Rate = _settings.GetRateFor(t.TankName, _settings.GetRateFor(t.FuelType, 0.0));
+                        t.Rate = _settings.GetRateForTank(t.TankName, t.FuelType, 0.0);
                     }
                     _settings.TankDefinitionsJson = System.Text.Json.JsonSerializer.Serialize(tanks);
                 }

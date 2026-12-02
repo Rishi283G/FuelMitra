@@ -51,6 +51,7 @@ public class ShiftReportDto
     public double DebtorRepaymentsTotal { get; set; }
     public double DebtorRecoveriesTotal { get; set; }
     public double DsmRecoveriesTotal { get; set; }
+    public double DsmSettledRepaymentsTotal { get; set; }
     public double CollectionReduction { get; set; }
     public string? CollectionReductionRemark { get; set; }
     public double CashRepayments { get; set; }
@@ -132,6 +133,7 @@ public class DayReportDto
     public double DebtorRepaymentsTotal { get; set; }
     public double DebtorRecoveriesTotal { get; set; }
     public double DsmRecoveriesTotal { get; set; }
+    public double DsmSettledRepaymentsTotal { get; set; }
     public double CollectionReduction { get; set; }
     public string? CollectionReductionRemark { get; set; }
     public double CashRepayments { get; set; }

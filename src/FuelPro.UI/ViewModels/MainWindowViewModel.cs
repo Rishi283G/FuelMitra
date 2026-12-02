@@ -95,7 +95,7 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
         var dispatcher = System.Windows.Application.Current?.Dispatcher;
         if (!_isTestHost && dispatcher != null && !dispatcher.CheckAccess())
         {
-            dispatcher.Invoke(action);
+            _ = dispatcher.BeginInvoke(action);
         }
         else
         {
@@ -439,7 +439,9 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
         bool isConnected,
         string? statusMessage)
     {
-        var lastSyncStr = lastSync == DateTime.MinValue ? "Never" : lastSync.ToString("dd MMM yyyy hh:mm tt");
+        var lastSyncStr = lastSync == DateTime.MinValue
+            ? "Never"
+            : (lastSync.Kind == DateTimeKind.Utc ? lastSync.ToLocalTime() : lastSync).ToString("dd MMM yyyy hh:mm tt");
         var cleanMessage = (statusMessage ?? string.Empty).Trim();
 
         if (!isConnected)
@@ -486,6 +488,15 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
                 true);
         }
 
+        if (pendingCount == 0 && cleanMessage.StartsWith("Online (targeted", StringComparison.OrdinalIgnoreCase))
+        {
+            return new SyncStatusPresentation(
+                "Online",
+                cleanMessage,
+                $"Status: {cleanMessage}\nPending Changes: 0\nLast Successful Sync: {lastSyncStr}",
+                true);
+        }
+
         return new SyncStatusPresentation(
             "Synced",
             pendingCount > 0 ? $"Online ({pendingCount} pending)" : "Synced",
@@ -496,7 +507,9 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
     public void UpdateSyncStatus(DateTime lastSync, int pendingCount, bool isConnected, string statusMessage)
     {
         PendingSyncCount = pendingCount;
-        LastSyncTime = lastSync == DateTime.MinValue ? "Never" : lastSync.ToString("dd MMM yyyy hh:mm tt");
+        LastSyncTime = lastSync == DateTime.MinValue
+            ? "Never"
+            : (lastSync.Kind == DateTimeKind.Utc ? lastSync.ToLocalTime() : lastSync).ToString("dd MMM yyyy hh:mm tt");
 
         var presentation = MapSyncStatusDisplay(lastSync, pendingCount, isConnected, statusMessage);
         IsSyncConnected = presentation.IsConnected;

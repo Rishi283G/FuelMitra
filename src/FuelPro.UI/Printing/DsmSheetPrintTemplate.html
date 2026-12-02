@@ -735,6 +735,24 @@ if (data.collectionBreakdown && data.collectionBreakdown.length > 0) {
     <td style="font-weight:600">Expected Gross Sale</td>
     <td class="num">${INR(expGross)}</td>
   </tr>`;
+  if (Number(rc.oilTotal || 0) > 0) {
+    reb.innerHTML += `<tr class="total-row">
+      <td style="font-weight:600;color:#00796B">Oil Total</td>
+      <td class="num" style="color:#00796B">${INR(rc.oilTotal)}</td>
+    </tr>`;
+  }
+  if (Number(rc.defTotal || 0) > 0) {
+    reb.innerHTML += `<tr class="total-row">
+      <td style="font-weight:600;color:#00796B">DEF Total</td>
+      <td class="num" style="color:#00796B">${INR(rc.defTotal)}</td>
+    </tr>`;
+  }
+  if (Number(rc.settledDebtorRepayments || 0) > 0) {
+    reb.innerHTML += `<tr class="total-row">
+      <td style="font-weight:600;color:#2E7D32">Debtor Repayments (in Collections)</td>
+      <td class="num" style="color:#2E7D32">${INR(rc.settledDebtorRepayments)}</td>
+    </tr>`;
+  }
 } else {
   const reconLines = [
     ['Gross Sales', rc.grossSales, false],
@@ -757,7 +775,7 @@ if (data.collectionBreakdown && data.collectionBreakdown.length > 0) {
 }
 
 // Mismatch — highlighted
-const expGrossForMis = (rc.grossSales != null && rc.grossSales > 0) ? rc.grossSales : Number(data.grossSales || 0);
+const expGrossForMis = (rc.expectedGrossAmount != null && rc.expectedGrossAmount > 0) ? rc.expectedGrossAmount : ((rc.grossSales != null && rc.grossSales > 0) ? rc.grossSales : Number(data.grossSales || 0));
 const totColForMis = (rc.totalCollection != null && rc.totalCollection > 0) ? rc.totalCollection : breakdownSum;
 const mis = (rc.mismatch != null && rc.totalCollection != null && rc.totalCollection > 0) ? rc.mismatch : (totColForMis - expGrossForMis);
 const misClass = Math.abs(mis) < 0.005 ? 'mismatch-zero' : mis > 0 ? 'mismatch-pos' : 'mismatch-neg';

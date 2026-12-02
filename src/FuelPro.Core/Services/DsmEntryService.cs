@@ -119,7 +119,9 @@ public class DsmEntryService
         List<KhandharePetroleumEntry>? khandharePetroleumEntries = null,
         List<DsmQrPaymentEntry>? qrPayments = null,
         IEnumerable<int>? connectedPumpIds = null,
-        bool suppressChangeNotification = false)
+        bool suppressChangeNotification = false,
+        decimal productSales = 0m,
+        decimal settledDebtorRepayments = 0m)
     {
         var syncCoordinator = _serviceProvider.GetService<ISyncSaveCoordinator>();
         IAsyncDisposable? saveScope = null;
@@ -144,7 +146,8 @@ public class DsmEntryService
                         date, shiftType, dsmName, pumpId,
                         nozzleReadings, payment, debits, testingEntries, expenses, cashDenominations,
                         connectedPumpId, existingEntryId, startTime, endTime,
-                        personalDebtors, khandharePetroleumEntries, qrPayments, connectedPumpIds);
+                        personalDebtors, khandharePetroleumEntries, qrPayments, connectedPumpIds,
+                        productSales, settledDebtorRepayments);
 
                     if (!txResult.Success || txResult.Data == null)
                     {
@@ -370,7 +373,9 @@ public class DsmEntryService
                     cashFallback: cashDenominations,
                     personalDebtorsFallback: personalDebtors,
                     kpFallback: khandharePetroleumEntries,
-                    qrFallback: qrPayments);
+                    qrFallback: qrPayments,
+                    productSales: productSales,
+                    settledDebtorRepayments: settledDebtorRepayments);
 
                 var calc = _dsmCalculationService.Calculate(calcDto);
                 var totalConnectedGross = (decimal)effectiveConnectedPumps
@@ -418,7 +423,8 @@ public class DsmEntryService
                 }
 
                 var netGrossSales = savedEntry.GrossSales - groupTesting;
-                savedEntry.Mismatch = savedEntry.TotalCollection - netGrossSales;
+                var salesLiability = netGrossSales + productSales;
+                savedEntry.Mismatch = savedEntry.TotalCollection - (salesLiability + settledDebtorRepayments);
                 await _dsmRepo.SaveEntryAsync(savedEntry);
 
                 // Automatic DSM Loss (Personal Debtor) handling based on shortage (no tolerance)
@@ -815,7 +821,9 @@ public class DsmEntryService
         List<CashDenomination>? cashFallback = null,
         List<DsmPersonalDebtor>? personalDebtorsFallback = null,
         List<KhandharePetroleumEntry>? kpFallback = null,
-        List<DsmQrPaymentEntry>? qrFallback = null)
+        List<DsmQrPaymentEntry>? qrFallback = null,
+        decimal productSales = 0m,
+        decimal settledDebtorRepayments = 0m)
     {
         var effectiveCash = (entry.CashDenominations != null && entry.CashDenominations.Count > 0)
             ? entry.CashDenominations
@@ -885,7 +893,9 @@ public class DsmEntryService
                 Litres = (decimal)t.Litres,
                 Rate = (decimal)t.Rate,
                 Amount = (decimal)t.Amount
-            }).ToList()
+            }).ToList(),
+            ProductSales = productSales,
+            SettledDebtorRepayments = settledDebtorRepayments
         };
     }
 
@@ -912,7 +922,9 @@ public class DsmEntryService
         List<DsmPersonalDebtor>? personalDebtors = null,
         List<KhandharePetroleumEntry>? khandharePetroleumEntries = null,
         List<DsmQrPaymentEntry>? qrPayments = null,
-        IEnumerable<int>? connectedPumpIds = null)
+        IEnumerable<int>? connectedPumpIds = null,
+        decimal productSales = 0m,
+        decimal settledDebtorRepayments = 0m)
     {
         try
         {
@@ -1261,7 +1273,9 @@ public class DsmEntryService
                     cashFallback: cashDenominations,
                     personalDebtorsFallback: personalDebtors,
                     kpFallback: khandharePetroleumEntries,
-                    qrFallback: qrPayments);
+                    qrFallback: qrPayments,
+                    productSales: productSales,
+                    settledDebtorRepayments: settledDebtorRepayments);
 
                 var calc = _dsmCalculationService.Calculate(calcDto);
                 var totalConnectedGross = (decimal)effectiveConnectedPumps
@@ -1313,7 +1327,8 @@ public class DsmEntryService
                 }
 
                 var netGrossSales = entry.GrossSales - groupTesting;
-                entry.Mismatch = entry.TotalCollection - netGrossSales;
+                var salesLiability = netGrossSales + productSales;
+                entry.Mismatch = entry.TotalCollection - (salesLiability + settledDebtorRepayments);
                 entry.UpdatedAt = DateTime.Now;
 
                 // Automatic DSM Loss (Personal Debtor) handling based on shortage (no tolerance)

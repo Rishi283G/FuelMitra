@@ -63,3 +63,5 @@ forensic_investigation/
 *.db
 *.db-shm
 *.db-wal
+.vercel
+.env*

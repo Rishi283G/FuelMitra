@@ -13,6 +13,7 @@ public static class DsmOilDefSalePersistence
         ProductMaster product,
         double quantity,
         double saleRate,
+        string? remarks = null,
         CancellationToken cancellationToken = default)
     {
         if (!string.IsNullOrWhiteSpace(remoteSyncGuid))
@@ -41,7 +42,7 @@ public static class DsmOilDefSalePersistence
             }
         }
 
-        var log = await AddOrAccumulateAsync(context, shiftId, shiftDate, product, quantity, saleRate, cancellationToken);
+        var log = await AddOrAccumulateAsync(context, shiftId, shiftDate, product, quantity, saleRate, remarks, cancellationToken);
         return (log, false);
     }
 
@@ -52,6 +53,7 @@ public static class DsmOilDefSalePersistence
         ProductMaster product,
         double quantity,
         double saleRate,
+        string? remarks = null,
         CancellationToken cancellationToken = default)
     {
         var log = await context.OilDefDailyLogs.FirstOrDefaultAsync(
@@ -69,7 +71,8 @@ public static class DsmOilDefSalePersistence
                 ProductId = product.Id,
                 ProductType = product.Category,
                 SoldQuantity = quantity,
-                OverrideSaleRate = Math.Abs(saleRate - product.DefaultSaleRate) > 0.01 ? saleRate : null
+                OverrideSaleRate = Math.Abs(saleRate - product.DefaultSaleRate) > 0.01 ? saleRate : null,
+                Remarks = string.IsNullOrWhiteSpace(remarks) ? null : remarks.Trim()
             };
             context.OilDefDailyLogs.Add(log);
         }
@@ -78,6 +81,14 @@ public static class DsmOilDefSalePersistence
             log.SoldQuantity += quantity;
             if (Math.Abs(saleRate - product.DefaultSaleRate) > 0.01)
                 log.OverrideSaleRate = saleRate;
+            if (!string.IsNullOrWhiteSpace(remarks))
+            {
+                string trimmed = remarks.Trim();
+                if (string.IsNullOrWhiteSpace(log.Remarks))
+                    log.Remarks = trimmed;
+                else if (!log.Remarks.Contains(trimmed, StringComparison.OrdinalIgnoreCase))
+                    log.Remarks = $"{log.Remarks}; {trimmed}";
+            }
         }
 
         await context.SaveChangesAsync(cancellationToken);

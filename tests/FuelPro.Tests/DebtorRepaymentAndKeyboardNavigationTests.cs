@@ -196,11 +196,11 @@ public class DebtorRepaymentAndKeyboardNavigationTests : IDisposable
         vm.NozzleReadings.Add(new NozzleReadingRow { PumpId = 1, NozzleNumber = 1, FuelType = "MS-I", OpeningReading = 1000, ClosingReading = 1100, Rate = 100 }); // 10,000 gross
         vm.NozzleReadings.Add(new NozzleReadingRow { PumpId = 1, NozzleNumber = 5, FuelType = "Speed", OpeningReading = 500, ClosingReading = 500, Rate = 100 }); // 0 gross
 
-        // Pure fuel collections matching 10,000 gross sales
-        vm.Cash2.Denom500 = 12; // 6,000 cash
+        // Fuel collections (₹6,000 cash + ₹4,000 PhonePe = ₹10,000) plus ₹2,500 Cash repayment included in Cash drawer (total Cash ₹8,500, total collection ₹12,500)
+        vm.Cash2.Denom500 = 17; // 8,500 cash (6,000 fuel + 2,500 Cash debtor repayment)
         vm.PhonePeMorning = 4000.0;
 
-        // Direct debtor repayment received by DSM (must stay out of fuel collections & mismatch)
+        // Direct debtor repayment received by DSM in Cash (keeps Cash ₹8,500 unreduced; settled via separate reconciliation adjustment)
         vm.DebtorRepayments.Add(new DsmDebtorRepaymentRow
         {
             DebtorName = "Acme Transport",
@@ -212,7 +212,8 @@ public class DebtorRepaymentAndKeyboardNavigationTests : IDisposable
         vm.RecalculateAll();
 
         Assert.Equal(10000.0, vm.GrossSales, precision: 2);
-        Assert.Equal(10000.0, vm.FinalAdjusted, precision: 2);
+        Assert.Equal(12500.0, vm.FinalAdjusted, precision: 2);
+        Assert.Equal(2500.0, vm.SettledDebtorRepaymentsTotal, precision: 2);
         Assert.Equal(0.0, vm.Difference, precision: 2);
 
         await vm.SaveEntryCommand.ExecuteAsync(null);
@@ -220,7 +221,7 @@ public class DebtorRepaymentAndKeyboardNavigationTests : IDisposable
 
         using var verifyCtx = _serviceProvider.GetRequiredService<FuelProDbContext>();
         var savedEntry = await verifyCtx.DsmEntries.Include(e => e.PaymentCollection).FirstAsync(e => e.DsmName == "Desktop DSM");
-        Assert.Equal(10000m, savedEntry.TotalCollection);
+        Assert.Equal(12500m, savedEntry.TotalCollection);
         Assert.Equal(0m, savedEntry.Mismatch);
 
         // Repayment is persisted separately in CreditorRepayments and reduces debtor outstanding balance cleanly
@@ -312,12 +313,12 @@ public class DebtorRepaymentAndKeyboardNavigationTests : IDisposable
         queueVm.KhandhareEntries.Clear();
         queueVm.QrPayments.Clear();
 
-        // Pure fuel collections: 6,000 Cash + 4,000 PhonePe = 10,000 (balanced against 10,000 gross sale)
+        // Collections: 6,000 Cash + 6,500 PhonePe (4,000 fuel + 2,500 PhonePe recovery) = 12,500 total (PhonePe stays unreduced; Bank Transfer 1,500 isolated)
         queueVm.Cash2.Denom500 = 12; // 6,000
         queueVm.CashAmount = 6000.0;
         queueVm.CashDepositAmount = 0.0;
-        queueVm.PhonePeMorning = 4000.0;
-        queueVm.UpiAmount = 4000.0;
+        queueVm.PhonePeMorning = 6500.0;
+        queueVm.UpiAmount = 6500.0;
         queueVm.CardAmount = 0.0;
         queueVm.PetroCardAmount = 0.0;
         queueVm.ExpenseAmount = 0.0;
@@ -326,8 +327,9 @@ public class DebtorRepaymentAndKeyboardNavigationTests : IDisposable
 
         typeof(DsmApprovalQueueViewModel).GetMethod("RecalculateTotals", BindingFlags.NonPublic | BindingFlags.Instance)?.Invoke(queueVm, null);
 
-        // Approval Queue must NOT deduct debtor repayments from PhonePe/Cash (no false -4000 shortage)
-        Assert.Equal(10000.0, queueVm.TotalCollections, precision: 2);
+        // Approval Queue preserves full ₹6,500 PhonePe and reconciles 0 mismatch via settled repayment adjustment (excluding Bank Transfer ₹1,500)
+        Assert.Equal(12500.0, queueVm.TotalCollections, precision: 2);
+        Assert.Equal(2500.0, queueVm.SettledDebtorRepaymentsTotal, precision: 2);
         Assert.Equal(0.0, queueVm.MismatchAmount, precision: 2);
         Assert.Equal(0.0, queueVm.ShortAmount, precision: 2);
         Assert.Equal(0.0, queueVm.ExcessAmount, precision: 2);
@@ -346,7 +348,7 @@ public class DebtorRepaymentAndKeyboardNavigationTests : IDisposable
             .FirstOrDefaultAsync(e => e.DsmName == "PWA Repay Operator");
 
         Assert.NotNull(savedEntry);
-        Assert.Equal(10000m, savedEntry!.TotalCollection);
+        Assert.Equal(12500m, savedEntry!.TotalCollection);
         Assert.Equal(0m, savedEntry.Mismatch);
 
         // Both repayments persisted for DSM Management & debtor balance reduced to 6,000 (10,000 - 2,500 - 1,500)
@@ -355,7 +357,7 @@ public class DebtorRepaymentAndKeyboardNavigationTests : IDisposable
         Assert.Equal(4000.0, persistedReps.Sum(r => r.Amount), precision: 2);
         Assert.Equal(6000.0, 10000.0 - persistedReps.Sum(r => r.Amount), precision: 2);
 
-        // Shift Total Report excludes all debtor repayments from ActualCollection and keeps them in DebtorRecoveriesTotal
+        // Shift Total Report keeps PhonePe unreduced at ₹6,500, applies ₹2,500 DSM Debtor Recoveries Offset (ActualCollection = ₹10,000), and excludes Bank Transfer ₹1,500 from ActualCollection
         var reportSvc = _serviceProvider.GetRequiredService<IReportService>();
         var shiftReport = reportSvc.CalculateShiftReport(
             DateTime.Today,
@@ -376,7 +378,7 @@ public class DebtorRepaymentAndKeyboardNavigationTests : IDisposable
         Assert.Equal(4000.0, shiftReport.DebtorRecoveriesTotal, precision: 2);
         Assert.Equal(2, shiftReport.DebtorRepayments.Count);
         var phonePeCat = shiftReport.CollectionBreakdown.First(c => c.Category.Contains("PhonePe", StringComparison.OrdinalIgnoreCase));
-        Assert.Equal(4000.0, phonePeCat.Amount, precision: 2);
+        Assert.Equal(6500.0, phonePeCat.Amount, precision: 2);
         Assert.Equal(2500.0, phonePeCat.RecoveryAmount, precision: 2);
 
         // Day Total Report excludes all debtor repayments from ActualCollection and keeps them in DebtorRecoveriesTotal

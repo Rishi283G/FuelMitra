@@ -511,10 +511,17 @@ describe('Integration Fixes Verification (PWA)', () => {
       const resolvedSpeed = resolveFuelRate(defaultConfig, 'Speed', 'Speed Tank');
       expect(resolvedSpeed).toBe(0);
 
-      // Regular Petrol and Diesel may have baseline defaults, but Speed must never borrow Petrol rate
+      // Unverified hardcoded fallbacks (e.g. 103.81 / 90.35 / 85.0) are removed; unconfigured station must return 0
       const resolvedMsI = resolveFuelRate(defaultConfig, 'MS-I', 'MS - 20KL');
-      expect(resolvedMsI).toBe(103.81);
-      expect(resolvedSpeed).not.toBe(resolvedMsI);
+      expect(resolvedMsI).toBe(0);
+
+      // Even when Regular Petrol is configured, Speed must remain 0 unless explicitly configured (never borrow Petrol rate)
+      const msOnlyConfig = { ...defaultConfig, msIRate: 103.81, fuelRates: { 'MS-I': 103.81 } };
+      const resolvedMsConfigured = resolveFuelRate(msOnlyConfig, 'MS-I', 'MS - 20KL');
+      const resolvedSpeedOnMsConfig = resolveFuelRate(msOnlyConfig, 'Speed', 'Speed Tank');
+      expect(resolvedMsConfigured).toBe(103.81);
+      expect(resolvedSpeedOnMsConfig).toBe(0);
+      expect(resolvedSpeedOnMsConfig).not.toBe(resolvedMsConfigured);
     });
   });
 });

@@ -1357,11 +1357,11 @@ export default function SubmitShiftScreen({ onBack }: SubmitProps) {
         }
       }
 
-      let hsdRate = latestConfig.hsdRate || 90.35;
-      let msIRate = latestConfig.msIRate || 103.81;
-      let msIIRate = latestConfig.msIIRate || 103.81;
+      let hsdRate = latestConfig.hsdRate || 0;
+      let msIRate = latestConfig.msIRate || 0;
+      let msIIRate = latestConfig.msIIRate || 0;
       let speedRate = latestConfig.speedRate || 0;
-      let cngRate = latestConfig.cngRate || 85.0;
+      let cngRate = latestConfig.cngRate || 0;
 
       // We load nozzles of both the primary and all connected pumps (deduplicated)
       const connectedPumps = Array.isArray(profile?.ConnectedPumps)
@@ -1958,6 +1958,28 @@ export default function SubmitShiftScreen({ onBack }: SubmitProps) {
   const netFuelSales = Math.max(0, grossSales - totalTesting);
   const totalSalesLiability = netFuelSales + grandProductSales;
 
+  const isDrawerOrDigitalRepaymentMode = (mode?: string) => {
+    const trimmed = (mode || "Cash").trim();
+    const compact = trimmed.toUpperCase().replace(/[\s_\-/]/g, "");
+    const activeMatched = (stationConfig?.collectionTypes || []).some((ct) => {
+      if (ct.isActive === false) return false;
+      const cCode = (ct.code || "").toUpperCase().replace(/[\s_\-/]/g, "");
+      const cDisp = (ct.displayName || "").toUpperCase().replace(/[\s_\-/]/g, "");
+      return compact === cCode || compact === cDisp;
+    });
+    if (activeMatched) return true;
+    return !["BANKTRANSFER", "CHEQUE", "CHECK", "NEFT", "RTGS", "IMPS"].includes(compact);
+  };
+
+  const settledDebtorRepaymentsTotal = debtorRepayments.reduce(
+    (sum, r) =>
+      sum +
+      (r.amount > 0 && isDrawerOrDigitalRepaymentMode(r.paymentMode)
+        ? r.amount
+        : 0),
+    0,
+  );
+
   const kpTotal = khandhareEntries.reduce((sum, item) => sum + item.amount, 0);
   const qrTotal = qrPayments.reduce((sum, item) => sum + item.amount, 0);
   const totalExpenses = expense + kpTotal;
@@ -1973,7 +1995,8 @@ export default function SubmitShiftScreen({ onBack }: SubmitProps) {
     totalExpenses +
     dynamicTotal -
     collectionReduction;
-  const mismatch = totalCollections - totalSalesLiability;
+  const mismatch =
+    totalCollections - (totalSalesLiability + settledDebtorRepaymentsTotal);
 
   // ── Validation ───────────────────────────────────────────────
   function validateReadings(): string[] {
@@ -5986,11 +6009,46 @@ export default function SubmitShiftScreen({ onBack }: SubmitProps) {
               </div>
             )}
             {grandProductSales > 0 && (
+              <>
+                <div className="mismatch-row">
+                  <span style={{ color: "#2dd4bf" }}>Oil Total</span>
+                  <span style={{ color: "#2dd4bf" }}>
+                    ₹
+                    {shiftOilTotal.toLocaleString("en-IN", {
+                      minimumFractionDigits: 2,
+                    })}
+                  </span>
+                </div>
+                <div className="mismatch-row">
+                  <span style={{ color: "#2dd4bf" }}>DEF Total</span>
+                  <span style={{ color: "#2dd4bf" }}>
+                    ₹
+                    {shiftDefTotal.toLocaleString("en-IN", {
+                      minimumFractionDigits: 2,
+                    })}
+                  </span>
+                </div>
+              </>
+            )}
+            {grandProductSales > 0 && (
               <div className="mismatch-row">
                 <span style={{ fontWeight: 600, color: "#f8fafc" }}>Sales Liability</span>
                 <span style={{ fontWeight: 600, color: "#f8fafc" }}>
                   ₹
                   {totalSalesLiability.toLocaleString("en-IN", {
+                    minimumFractionDigits: 2,
+                  })}
+                </span>
+              </div>
+            )}
+            {settledDebtorRepaymentsTotal > 0 && (
+              <div className="mismatch-row">
+                <span style={{ color: "#34d399" }}>
+                  Debtor Repayments (Settled in Payments)
+                </span>
+                <span style={{ color: "#34d399" }}>
+                  ₹
+                  {settledDebtorRepaymentsTotal.toLocaleString("en-IN", {
                     minimumFractionDigits: 2,
                   })}
                 </span>

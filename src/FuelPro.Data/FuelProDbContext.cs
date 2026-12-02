@@ -625,6 +625,8 @@ public class FuelProDbContext : DbContext
     private string? _cachedStationId;
     private string? _cachedMachineId;
 
+    public static long CurrentSyncMetadataEpoch => Volatile.Read(ref _syncMetadataEpoch);
+
     /// <summary>
     /// Invalidates cached StationId/MachineId across active DbContext instances
     /// after sync configuration updates or installation identity isolation.

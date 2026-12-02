@@ -285,6 +285,12 @@
                                         <TextBlock HorizontalAlignment="Right" Text="{Binding CollectionReductionTotal, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" Foreground="Red" />
                                     </Grid>
 
+                                    <!-- DSM Settled Debtor Repayments Offset Row -->
+                                    <Grid Margin="0,4" Visibility="{Binding HasDsmSettledRepayments, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="Less: DSM Debtor Recoveries (in Collections)" />
+                                        <TextBlock HorizontalAlignment="Right" Text="{Binding DsmSettledRepaymentsTotal, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" Foreground="Red" />
+                                    </Grid>
+
                                     <!-- Dynamic Tank-Wise Testing Rows -->
                                     <ItemsControl ItemsSource="{Binding TestingSummaryRows}">
                                         <ItemsControl.ItemTemplate>

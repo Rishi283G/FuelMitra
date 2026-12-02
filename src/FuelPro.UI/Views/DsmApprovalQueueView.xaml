@@ -896,10 +896,20 @@
                                     <DataGrid ItemsSource="{Binding OilDefSales}" AutoGenerateColumns="False" CanUserAddRows="False" CanUserDeleteRows="False" IsReadOnly="False"
                                               HeadersVisibility="Column" GridLinesVisibility="Horizontal" materialDesign:DataGridAssist.CellPadding="8 4" materialDesign:DataGridAssist.ColumnHeaderPadding="10 6">
                                         <DataGrid.Columns>
+                                            <DataGridTemplateColumn Header="Type" Width="85">
+                                                <DataGridTemplateColumn.CellTemplate>
+                                                    <DataTemplate>
+                                                        <ComboBox ItemsSource="{Binding CategoryOptions}"
+                                                                  SelectedItem="{Binding Category, UpdateSourceTrigger=PropertyChanged}"
+                                                                  IsEnabled="{Binding DataContext.CanEditPendingOilDef, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                                  Height="32"/>
+                                                    </DataTemplate>
+                                                </DataGridTemplateColumn.CellTemplate>
+                                            </DataGridTemplateColumn>
                                             <DataGridTemplateColumn Header="Product Name" Width="2*">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
-                                                        <ComboBox ItemsSource="{Binding DataContext.AvailableProducts, RelativeSource={RelativeSource AncestorType=UserControl}}"
+                                                        <ComboBox ItemsSource="{Binding FilteredProducts}"
                                                                   DisplayMemberPath="ProductName" SelectedValuePath="Id"
                                                                   SelectedValue="{Binding ProductId, UpdateSourceTrigger=PropertyChanged}"
                                                                   Text="{Binding ProductName, UpdateSourceTrigger=PropertyChanged}"
@@ -918,7 +928,7 @@
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
                                             <DataGridTextColumn Header="Unit" Binding="{Binding Unit}" Width="65" IsReadOnly="True"/>
-                                            <DataGridTemplateColumn Header="Price (&#x20B9;)" Width="*">
+                                            <DataGridTemplateColumn Header="Rate (&#x20B9;)" Width="*">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
                                                         <TextBox Text="{Binding Price, UpdateSourceTrigger=PropertyChanged, StringFormat={}{0:F2}}"
@@ -927,7 +937,7 @@
                                                     </DataTemplate>
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
-                                            <DataGridTextColumn Header="Total (&#x20B9;)" Binding="{Binding Total, StringFormat='&#x20B9;{0:N2}'}" Width="95" IsReadOnly="True" FontWeight="Bold"/>
+                                            <DataGridTextColumn Header="Amount (&#x20B9;)" Binding="{Binding Total, StringFormat='&#x20B9;{0:N2}'}" Width="95" IsReadOnly="True" FontWeight="Bold"/>
                                             <DataGridTemplateColumn Header="Action" Width="55">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
@@ -943,6 +953,15 @@
                                             </DataGridTemplateColumn>
                                         </DataGrid.Columns>
                                     </DataGrid>
+
+                                    <Border Background="#E0F2F1" CornerRadius="6" Padding="10,6" Margin="0,10,0,0"
+                                            Visibility="{Binding HasOilDefSales, Converter={StaticResource BoolToVis}}">
+                                        <UniformGrid Columns="3">
+                                            <TextBlock Text="{Binding OilSalesTotal, StringFormat='Oil Total: &#x20B9;{0:N2}'}" FontWeight="SemiBold" Foreground="#004D40" HorizontalAlignment="Left"/>
+                                            <TextBlock Text="{Binding DefSalesTotal, StringFormat='DEF Total: &#x20B9;{0:N2}'}" FontWeight="SemiBold" Foreground="#004D40" HorizontalAlignment="Center"/>
+                                            <TextBlock Text="{Binding TotalOilDefSales, StringFormat='Total Oil &amp; DEF: &#x20B9;{0:N2}'}" FontWeight="Bold" Foreground="#004D40" HorizontalAlignment="Right"/>
+                                        </UniformGrid>
+                                    </Border>
                                 </StackPanel>
                             </materialDesign:Card>
                         </StackPanel>
@@ -1428,8 +1447,12 @@
                             </StackPanel>
                             <UniformGrid Columns="5">
                                 <StackPanel HorizontalAlignment="Center">
-                                    <TextBlock Text="Net Sales" Opacity="0.6" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="Net Fuel Sales" Opacity="0.6" HorizontalAlignment="Center"/>
                                     <TextBlock Text="{Binding NetFuelSales, StringFormat='&#x20B9;{0:N2}'}" FontSize="18" FontWeight="Bold" HorizontalAlignment="Center"/>
+                                    <TextBlock Text="{Binding OilSalesTotal, StringFormat='Oil: &#x20B9;{0:N2}'}" FontSize="10" Foreground="#00796B" HorizontalAlignment="Center"
+                                               Visibility="{Binding HasOilSales, Converter={StaticResource BoolToVis}}" Margin="0,2,0,0"/>
+                                    <TextBlock Text="{Binding DefSalesTotal, StringFormat='DEF: &#x20B9;{0:N2}'}" FontSize="10" Foreground="#00796B" HorizontalAlignment="Center"
+                                               Visibility="{Binding HasDefSales, Converter={StaticResource BoolToVis}}" Margin="0,1,0,0"/>
                                 </StackPanel>
                                 <StackPanel HorizontalAlignment="Center">
                                     <TextBlock Text="Total In (Direct)" Opacity="0.6" HorizontalAlignment="Center"/>
@@ -1443,12 +1466,14 @@
                                     <TextBlock Text="Total Collection" Opacity="0.6" HorizontalAlignment="Center"/>
                                     <TextBlock Text="{Binding TotalCollections, StringFormat='&#x20B9;{0:N2}'}" FontSize="18" FontWeight="Bold" HorizontalAlignment="Center"/>
                                     <TextBlock Text="Direct + Debtors + Exp" FontSize="10" Opacity="0.5" HorizontalAlignment="Center" Margin="0,2,0,0"/>
+                                    <TextBlock Text="{Binding SettledDebtorRepaymentsTotal, StringFormat='Incl. Repayment: &#x20B9;{0:N2}'}" FontSize="10" Foreground="#2E7D32" HorizontalAlignment="Center"
+                                               Visibility="{Binding HasSettledDebtorRepayments, Converter={StaticResource BoolToVis}}" Margin="0,2,0,0"/>
                                 </StackPanel>
                                 <StackPanel HorizontalAlignment="Center">
                                     <TextBlock Text="Mismatch" Opacity="0.6" HorizontalAlignment="Center"/>
                                     <TextBlock Text="{Binding MismatchAmount, StringFormat='&#x20B9;{0:N2}'}" FontSize="22" FontWeight="Bold"
                                                Foreground="{Binding MismatchAmount, Converter={StaticResource DiffColorConv}}" HorizontalAlignment="Center"
-                                               ToolTip="Mismatch = Total Collection - Net Sales. Total Collection includes direct payments, debtors, and expenses. Testing is deducted from gross sales."/>
+                                               ToolTip="Mismatch = Total Collection - (Net Fuel Sales + Oil &amp; DEF Sales + Settled Debtor Repayments)."/>
                                 </StackPanel>
                             </UniformGrid>
                         </StackPanel>

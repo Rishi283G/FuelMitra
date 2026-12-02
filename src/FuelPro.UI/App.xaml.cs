@@ -1656,11 +1656,11 @@ public partial class App : Application
     {
         try
         {
-            var syncEngine = Services.GetService<FuelPro.Sync.SyncEngine>();
+            var syncEngine = Services?.GetService<FuelPro.Sync.SyncEngine>();
             syncEngine?.Stop();
             syncEngine?.Dispose();
 
-            var pollingService = Services.GetService<FuelPro.Sync.DsmSubmissionPollingService>();
+            var pollingService = Services?.GetService<FuelPro.Sync.DsmSubmissionPollingService>();
             pollingService?.Stop();
             pollingService?.Dispose();
         }
