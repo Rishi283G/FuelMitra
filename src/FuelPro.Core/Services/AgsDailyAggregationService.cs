@@ -52,14 +52,14 @@ public class AgsDailyAggregationService : IAgsDailyAggregationService
             .Where(r => GetFuelTypeSafe(r.PumpNumber, r.NozzleNumber, date) == "MS-II")
             .Sum(r => r.NetSaleLitres);
 
-        // Tank stock: Shift B opening (day opening) → Shift A closing (day closing)
+        // Tank stock: Shift A opening (day opening) → Shift C closing (day closing)
         // With provisional fallbacks for in-progress operational days
         var shiftA = active.FirstOrDefault(s => s.ShiftType == "A" || s.ShiftType == "I");
         var shiftB = active.FirstOrDefault(s => s.ShiftType == "B" || s.ShiftType == "II");
         var shiftC = active.FirstOrDefault(s => s.ShiftType == "C" || s.ShiftType == "III");
 
-        var openingShift = shiftB ?? shiftC ?? shiftA;
-        var closingShift = shiftA ?? shiftC ?? shiftB;
+        var openingShift = shiftA ?? shiftB ?? shiftC;
+        var closingShift = shiftC ?? shiftB ?? shiftA;
 
         summary.HsdDayOpeningStock  = openingShift?.HsdOpeningStock ?? 0;
         summary.MsIDayOpeningStock  = openingShift?.MsIOpeningStock ?? 0;

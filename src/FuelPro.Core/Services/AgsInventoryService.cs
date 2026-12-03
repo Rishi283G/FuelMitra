@@ -330,25 +330,7 @@ public class AgsInventoryService : IAgsInventoryService
                 var tankerRepo = _serviceProvider.GetService<IFuelTankerRepository>();
                 if (tankerRepo != null)
                 {
-                    bool isRecipient = false;
-                    var normShift = NormalizeShiftType(shiftType);
-                    if (normShift == "B")
-                    {
-                        isRecipient = true;
-                    }
-                    else if (normShift == "C")
-                    {
-                        var bRes = await _agsRepo.GetActiveShiftImportAsync(date.Date, "B");
-                        isRecipient = !bRes.Success || bRes.Data == null;
-                    }
-                    else if (normShift == "A")
-                    {
-                        var bRes = await _agsRepo.GetActiveShiftImportAsync(date.Date, "B");
-                        var cRes = await _agsRepo.GetActiveShiftImportAsync(date.Date, "C");
-                        isRecipient = (!bRes.Success || bRes.Data == null) && (!cRes.Success || cRes.Data == null);
-                    }
-
-                    if (isRecipient)
+                    if (await IsDayReceiptRecipientAsync(date.Date, shiftType))
                     {
                         var tankersRes = await tankerRepo.GetByDateRangeAsync(date.Date, date.Date);
                         var tankers = (tankersRes.Success && tankersRes.Data != null) ? tankersRes.Data : new List<FuelTanker>();
@@ -423,25 +405,7 @@ public class AgsInventoryService : IAgsInventoryService
         var tankerRepoFallback = _serviceProvider.GetService<IFuelTankerRepository>();
         if (tankerRepoFallback != null)
         {
-            bool isRecipient = false;
-            var normShift = NormalizeShiftType(shiftType);
-            if (normShift == "B")
-            {
-                isRecipient = true;
-            }
-            else if (normShift == "C")
-            {
-                var bRes = await _agsRepo.GetActiveShiftImportAsync(date.Date, "B");
-                isRecipient = !bRes.Success || bRes.Data == null;
-            }
-            else if (normShift == "A")
-            {
-                var bRes = await _agsRepo.GetActiveShiftImportAsync(date.Date, "B");
-                var cRes = await _agsRepo.GetActiveShiftImportAsync(date.Date, "C");
-                isRecipient = (!bRes.Success || bRes.Data == null) && (!cRes.Success || cRes.Data == null);
-            }
-
-            if (isRecipient)
+            if (await IsDayReceiptRecipientAsync(date.Date, shiftType))
             {
                 var tankersRes = await tankerRepoFallback.GetByDateRangeAsync(date.Date, date.Date);
                 var tankers = (tankersRes.Success && tankersRes.Data != null) ? tankersRes.Data : new List<FuelTanker>();
@@ -728,17 +692,16 @@ public class AgsInventoryService : IAgsInventoryService
 
             startShiftType = NormalizeShiftType(startShiftType);
 
-            // Sort chronologically within date: Shift B (1) -> Shift C (2) -> Shift A (3)
+            // Sort chronologically within date: Shift A (1) -> Shift B (2) -> Shift C (3)
             var sortedImports = allImports
                 .OrderBy(x => x.ImportDate)
-                .ThenBy(x => _shiftCycleService.NormalizeShiftType(x.ShiftType) switch { "B" => 1, "C" => 2, "A" => 3, _ => 4 })
+                .ThenBy(x => GetShiftOrder(x.ShiftType))
                 .ToList();
 
-            int targetOrder = _shiftCycleService.NormalizeShiftType(startShiftType) switch { "B" => 1, "C" => 2, "A" => 3, _ => 4 };
+            int targetOrder = GetShiftOrder(startShiftType);
             var startIdx = sortedImports.FindIndex(x =>
                 x.ImportDate.Date > startDate.Date ||
-                (x.ImportDate.Date == startDate.Date &&
-                 (_shiftCycleService.NormalizeShiftType(x.ShiftType) switch { "B" => 1, "C" => 2, "A" => 3, _ => 4 }) >= targetOrder));
+                (x.ImportDate.Date == startDate.Date && GetShiftOrder(x.ShiftType) >= targetOrder));
             if (startIdx < 0) return Result.Ok(); // Nothing downstream found
 
             for (int i = startIdx; i < sortedImports.Count; i++)
@@ -850,7 +813,7 @@ public class AgsInventoryService : IAgsInventoryService
 
         var sortedShifts = activeImports
             .OrderBy(s => s.ImportDate)
-            .ThenBy(s => _shiftCycleService.NormalizeShiftType(s.ShiftType) switch { "B" => 1, "C" => 2, "A" => 3, _ => 4 })
+            .ThenBy(s => GetShiftOrder(s.ShiftType))
             .ToList();
         var lastShift = sortedShifts.LastOrDefault();
 
@@ -1302,6 +1265,40 @@ public class AgsInventoryService : IAgsInventoryService
             if (cat.Contains("HSD", StringComparison.OrdinalIgnoreCase) && !cat.Contains("20KL II", StringComparison.OrdinalIgnoreCase) &&
                 string.Equals(tank.FuelType, "HSD", StringComparison.OrdinalIgnoreCase))
                 return true;
+        }
+
+        return false;
+    }
+
+    private int GetShiftOrder(string? shiftType) =>
+        _shiftCycleService.NormalizeShiftType(shiftType ?? string.Empty) switch
+        {
+            "A" => 1,
+            "B" => 2,
+            "C" => 3,
+            _ => 4
+        };
+
+    private async Task<bool> IsDayReceiptRecipientAsync(DateTime date, string shiftType)
+    {
+        var normShift = NormalizeShiftType(shiftType);
+        if (normShift == "A")
+        {
+            return true;
+        }
+
+        var aRes = await _agsRepo.GetActiveShiftImportAsync(date.Date, "A");
+        bool hasA = aRes.Success && aRes.Data != null;
+        if (normShift == "B")
+        {
+            return !hasA;
+        }
+
+        if (normShift == "C")
+        {
+            var bRes = await _agsRepo.GetActiveShiftImportAsync(date.Date, "B");
+            bool hasB = bRes.Success && bRes.Data != null;
+            return !hasA && !hasB;
         }
 
         return false;

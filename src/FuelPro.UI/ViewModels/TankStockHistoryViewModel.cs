@@ -146,7 +146,7 @@ public partial class TankStockHistoryViewModel : ObservableObject
             var orderedDaily = data.DailyRows.OrderByDescending(r => r.Date).ThenBy(r => r.FuelType).ToList();
             var orderedShift = data.ShiftRows
                 .OrderByDescending(r => r.OperationalDate)
-                .ThenBy(r => r.ShiftType switch { "B" => 1, "C" => 2, "A" => 3, _ => 4 })
+                .ThenBy(r => r.ShiftType switch { "A" => 1, "B" => 2, "C" => 3, _ => 4 })
                 .ThenBy(r => r.FuelType)
                 .ToList();
             var orderedComparisons = data.DateComparisons.OrderByDescending(c => c.Date).ToList();

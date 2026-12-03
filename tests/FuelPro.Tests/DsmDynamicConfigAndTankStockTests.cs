@@ -297,7 +297,7 @@ public class DsmDynamicConfigAndTankStockTests
         Assert.Equal(14000, verifiedPrevA.TankStocks.First(t => t.FuelType == "HSD").ClosingStockLitres);
     }
 
-    // Scenario 4: Subsequent calendar dates follow established predecessor relationships
+    // Scenario 4: Subsequent calendar dates follow established predecessor relationships (A -> B -> C -> A(D+1))
     [Fact]
     public void Scenario4_SubsequentCalendarDates_FollowPredecessorRelationships()
     {
@@ -305,9 +305,14 @@ public class DsmDynamicConfigAndTankStockTests
         var dateD = new DateTime(2026, 10, 5);
         var dateDPlus1 = dateD.AddDays(1);
 
-        // Predecessor of B(D) is A(D-1)
+        // Predecessor of A(D) is C(D-1)
+        var prevA_D = cycleService.GetPreviousShift(dateD, "A");
+        Assert.Equal(dateD.AddDays(-1).Date, prevA_D.Date.Date);
+        Assert.Equal("C", prevA_D.ShiftType);
+
+        // Predecessor of B(D) is A(D)
         var prevB_D = cycleService.GetPreviousShift(dateD, "B");
-        Assert.Equal(dateD.AddDays(-1).Date, prevB_D.Date.Date);
+        Assert.Equal(dateD.Date, prevB_D.Date.Date);
         Assert.Equal("A", prevB_D.ShiftType);
 
         // Predecessor of C(D) is B(D)
@@ -315,20 +320,15 @@ public class DsmDynamicConfigAndTankStockTests
         Assert.Equal(dateD.Date, prevC_D.Date.Date);
         Assert.Equal("B", prevC_D.ShiftType);
 
-        // Predecessor of A(D) is C(D)
-        var prevA_D = cycleService.GetPreviousShift(dateD, "A");
-        Assert.Equal(dateD.Date, prevA_D.Date.Date);
-        Assert.Equal("C", prevA_D.ShiftType);
+        // Predecessor of A(D+1) is C(D)
+        var prevA_DPlus1 = cycleService.GetPreviousShift(dateDPlus1, "A");
+        Assert.Equal(dateD.Date, prevA_DPlus1.Date.Date);
+        Assert.Equal("C", prevA_DPlus1.ShiftType);
 
-        // Predecessor of B(D+1) is A(D)
-        var prevB_DPlus1 = cycleService.GetPreviousShift(dateDPlus1, "B");
-        Assert.Equal(dateD.Date, prevB_DPlus1.Date.Date);
-        Assert.Equal("A", prevB_DPlus1.ShiftType);
-
-        // Successor of A(D) is B(D+1)
-        var nextA_D = cycleService.GetNextShift(dateD, "A");
-        Assert.Equal(dateDPlus1.Date, nextA_D.Date.Date);
-        Assert.Equal("B", nextA_D.ShiftType);
+        // Successor of C(D) is A(D+1)
+        var nextC_D = cycleService.GetNextShift(dateD, "C");
+        Assert.Equal(dateDPlus1.Date, nextC_D.Date.Date);
+        Assert.Equal("A", nextC_D.ShiftType);
     }
 
     // Scenario 5: Repeated propagation does not duplicate stock
@@ -396,11 +396,11 @@ public class DsmDynamicConfigAndTankStockTests
         var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
         var date = new DateTime(2026, 11, 21);
 
-        // Day D has Shift B, Shift C, Shift A
-        var importB = new AgsShiftImport
+        // Day D has Shift A, Shift B, Shift C
+        var importA = new AgsShiftImport
         {
             ImportDate = date,
-            ShiftType = "B",
+            ShiftType = "A",
             IsActive = true,
             TankStocks = new List<AgsTankStock>
             {
@@ -408,10 +408,10 @@ public class DsmDynamicConfigAndTankStockTests
             }
         };
 
-        var importC = new AgsShiftImport
+        var importB = new AgsShiftImport
         {
             ImportDate = date,
-            ShiftType = "C",
+            ShiftType = "B",
             IsActive = true,
             TankStocks = new List<AgsTankStock>
             {
@@ -419,10 +419,10 @@ public class DsmDynamicConfigAndTankStockTests
             }
         };
 
-        var importA = new AgsShiftImport
+        var importC = new AgsShiftImport
         {
             ImportDate = date,
-            ShiftType = "A",
+            ShiftType = "C",
             IsActive = true,
             TankStocks = new List<AgsTankStock>
             {
@@ -441,7 +441,7 @@ public class DsmDynamicConfigAndTankStockTests
             TotalAmount = 450000
         };
 
-        context.AgsShiftImports.AddRange(importB, importC, importA);
+        context.AgsShiftImports.AddRange(importA, importB, importC);
         context.FuelTankers.Add(tanker);
         await context.SaveChangesAsync();
 
@@ -451,19 +451,19 @@ public class DsmDynamicConfigAndTankStockTests
         Assert.True(result.Success);
         Assert.NotNull(result.Data);
 
-        var shiftB = result.Data!.ShiftRows.FirstOrDefault(r => r.ShiftType == "B");
+        var shiftA = result.Data!.ShiftRows.FirstOrDefault(r => r.ShiftType == "A");
+        var shiftB = result.Data.ShiftRows.FirstOrDefault(r => r.ShiftType == "B");
         var shiftC = result.Data.ShiftRows.FirstOrDefault(r => r.ShiftType == "C");
-        var shiftA = result.Data.ShiftRows.FirstOrDefault(r => r.ShiftType == "A");
 
+        Assert.NotNull(shiftA);
         Assert.NotNull(shiftB);
         Assert.NotNull(shiftC);
-        Assert.NotNull(shiftA);
 
-        // Shift B receives the 5000L
-        Assert.Equal(5000, shiftB!.Receipts);
-        // Shift C and Shift A must have 0 receipts
+        // Shift A receives the 5000L
+        Assert.Equal(5000, shiftA!.Receipts);
+        // Shift B and Shift C must have 0 receipts
+        Assert.Equal(0, shiftB!.Receipts);
         Assert.Equal(0, shiftC!.Receipts);
-        Assert.Equal(0, shiftA!.Receipts);
 
         // Daily summary receipts must be exactly 5000 (NOT 15000 or 10000)
         var daily = result.Data.DailyRows.FirstOrDefault(r => r.FuelType == "HSD");
@@ -520,11 +520,11 @@ public class DsmDynamicConfigAndTankStockTests
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // Verification Scenario: Late Shift B Import Reattribution & Single-Count
+    // Verification Scenario: Late Shift A Import Reattribution & Single-Count
     // ─────────────────────────────────────────────────────────────────────────────
 
     [Fact]
-    public async Task Scenario8_LateShiftBImport_ReceiptReattributedAndNotDoubleCounted()
+    public async Task Scenario8_LateShiftAImport_ReceiptReattributedAndNotDoubleCounted()
     {
         var sp = CreateServiceProvider(Guid.NewGuid().ToString());
         using var scope = sp.CreateScope();
@@ -540,16 +540,16 @@ public class DsmDynamicConfigAndTankStockTests
             FuelType = "HSD",
             Quantity = 5000,
             TankerNumber = "MH-12-AB-1234",
-            InvoiceNumber = "INV-LATE-B-01"
+            InvoiceNumber = "INV-LATE-A-01"
         };
         context.FuelTankers.Add(tanker);
 
-        // 2 & 3. Shift B is initially missing.
-        // Shift C exists with opening stock 10000, sales 1000, and receives fallback receipts
-        var importC = new AgsShiftImport
+        // 2 & 3. Shift A is initially missing.
+        // Shift B exists with opening stock 10000, sales 1000, and receives fallback receipts
+        var importB = new AgsShiftImport
         {
             ImportDate = date,
-            ShiftType = "C",
+            ShiftType = "B",
             IsActive = true,
             HsdOpeningStock = 10000,
             HsdClosingStock = 14000,
@@ -564,11 +564,11 @@ public class DsmDynamicConfigAndTankStockTests
             }
         };
 
-        // Shift A exists with opening stock 14000, sales 500, closing 13500
-        var importA = new AgsShiftImport
+        // Shift C exists with opening stock 14000, sales 500, closing 13500
+        var importC = new AgsShiftImport
         {
             ImportDate = date,
-            ShiftType = "A",
+            ShiftType = "C",
             IsActive = true,
             HsdOpeningStock = 14000,
             HsdClosingStock = 13500,
@@ -583,22 +583,22 @@ public class DsmDynamicConfigAndTankStockTests
             }
         };
 
-        context.AgsShiftImports.AddRange(importC, importA);
+        context.AgsShiftImports.AddRange(importB, importC);
         await context.SaveChangesAsync();
 
-        // Verify pre-state in detailed history: Shift C receives fallback receipts
+        // Verify pre-state in detailed history: Shift B receives fallback receipts
         var preHistoryRes = await tankStockRepo.GetDetailedHistoryAsync(date, date, "HSD");
         Assert.True(preHistoryRes.Success);
         var preDay = preHistoryRes.Data!.DailyRows.First(d => d.Date.Date == date.Date && d.FuelType == "HSD");
-        var preC = preHistoryRes.Data!.ShiftRows.First(r => r.ShiftType == "C" && r.FuelType == "HSD");
-        Assert.Equal(5000, preC.Receipts);
+        var preB = preHistoryRes.Data!.ShiftRows.First(r => r.ShiftType == "B" && r.FuelType == "HSD");
+        Assert.Equal(5000, preB.Receipts);
         Assert.Equal(5000, preDay.DayReceipts);
 
-        // 4. Later, Shift B is imported! (Opening 10000, Dispensed 800)
-        var importB = new AgsShiftImport
+        // 4. Later, Shift A is imported! (Opening 10000, Dispensed 800)
+        var importA = new AgsShiftImport
         {
             ImportDate = date,
-            ShiftType = "B",
+            ShiftType = "A",
             IsActive = true,
             HsdOpeningStock = 10000,
             HsdClosingStock = 9200,
@@ -612,52 +612,52 @@ public class DsmDynamicConfigAndTankStockTests
                 new() { FuelType = "HSD", TankNumber = 1, OpeningStockLitres = 10000, ClosingStockLitres = 9200, FuelDispensedLitres = 800, ReceiptLitres = 0 }
             }
         };
-        context.AgsShiftImports.Add(importB);
+        context.AgsShiftImports.Add(importA);
         await context.SaveChangesAsync();
 
-        // 5. Propagation is executed again starting at "B" on date D
-        var propRes = await inventoryService.PropagateInventoryCalculationsAsync(date, "B");
+        // 5. Propagation is executed again starting at "A" on date D
+        var propRes = await inventoryService.PropagateInventoryCalculationsAsync(date, "A");
         Assert.True(propRes.Success);
 
-        // 6. Shift B receives the correct tanker receipt: 10000 - 800 + 5000 = 14200
+        // 6. Shift A receives the correct tanker receipt: 10000 - 800 + 5000 = 14200
+        var postImportA = await context.AgsShiftImports.Include(i => i.TankStocks).FirstAsync(i => i.ImportDate.Date == date.Date && (i.ShiftType == "A" || i.ShiftType == "I"));
+        var tankA = postImportA.TankStocks.First(t => t.FuelType == "HSD");
+        Assert.Equal(5000, tankA.ReceiptLitres);
+        Assert.Equal(14200, tankA.ClosingStockLitres);
+
+        // 7. Shift B and Shift C are recalculated correctly:
+        // Shift B: Opening 14200, Receipts 0 (fallback cleared), Dispensed 1000 -> Closing 13200
         var postImportB = await context.AgsShiftImports.Include(i => i.TankStocks).FirstAsync(i => i.ImportDate.Date == date.Date && (i.ShiftType == "B" || i.ShiftType == "II"));
         var tankB = postImportB.TankStocks.First(t => t.FuelType == "HSD");
-        Assert.Equal(5000, tankB.ReceiptLitres);
-        Assert.Equal(14200, tankB.ClosingStockLitres);
+        Assert.Equal(0, tankB.ReceiptLitres);
+        Assert.Equal(14200, tankB.OpeningStockLitres);
+        Assert.Equal(13200, tankB.ClosingStockLitres);
 
-        // 7. Shift C and Shift A are recalculated correctly:
-        // Shift C: Opening 14200, Receipts 0 (fallback cleared), Dispensed 1000 -> Closing 13200
+        // Shift C: Opening 13200, Receipts 0, Dispensed 500 -> Closing 12700
         var postImportC = await context.AgsShiftImports.Include(i => i.TankStocks).FirstAsync(i => i.ImportDate.Date == date.Date && (i.ShiftType == "C" || i.ShiftType == "III"));
         var tankC = postImportC.TankStocks.First(t => t.FuelType == "HSD");
         Assert.Equal(0, tankC.ReceiptLitres);
-        Assert.Equal(14200, tankC.OpeningStockLitres);
-        Assert.Equal(13200, tankC.ClosingStockLitres);
-
-        // Shift A: Opening 13200, Receipts 0, Dispensed 500 -> Closing 12700
-        var postImportA = await context.AgsShiftImports.Include(i => i.TankStocks).FirstAsync(i => i.ImportDate.Date == date.Date && (i.ShiftType == "A" || i.ShiftType == "I"));
-        var tankA = postImportA.TankStocks.First(t => t.FuelType == "HSD");
-        Assert.Equal(0, tankA.ReceiptLitres);
-        Assert.Equal(13200, tankA.OpeningStockLitres);
-        Assert.Equal(12700, tankA.ClosingStockLitres);
+        Assert.Equal(13200, tankC.OpeningStockLitres);
+        Assert.Equal(12700, tankC.ClosingStockLitres);
 
         // 8. The receipt is not counted twice in stock or Tank Stock History
         var postHistoryRes = await tankStockRepo.GetDetailedHistoryAsync(date, date, "HSD");
         Assert.True(postHistoryRes.Success);
         var postDay = postHistoryRes.Data!.DailyRows.First(d => d.Date.Date == date.Date && d.FuelType == "HSD");
 
+        var rowA = postHistoryRes.Data!.ShiftRows.First(r => r.ShiftType == "A" && r.FuelType == "HSD");
         var rowB = postHistoryRes.Data!.ShiftRows.First(r => r.ShiftType == "B" && r.FuelType == "HSD");
         var rowC = postHistoryRes.Data!.ShiftRows.First(r => r.ShiftType == "C" && r.FuelType == "HSD");
-        var rowA = postHistoryRes.Data!.ShiftRows.First(r => r.ShiftType == "A" && r.FuelType == "HSD");
 
-        Assert.Equal(5000, rowB.Receipts);
+        Assert.Equal(5000, rowA.Receipts);
+        Assert.Equal(0, rowB.Receipts);
         Assert.Equal(0, rowC.Receipts);
-        Assert.Equal(0, rowA.Receipts);
         Assert.Equal(5000, postDay.DayReceipts); // Counted exactly once!
 
-        Assert.Equal(14200, rowB.BookStock);
-        Assert.Equal(14200, rowC.OpeningStock);
-        Assert.Equal(13200, rowC.BookStock);
-        Assert.Equal(13200, rowA.OpeningStock);
-        Assert.Equal(12700, rowA.BookStock);
+        Assert.Equal(14200, rowA.BookStock);
+        Assert.Equal(14200, rowB.OpeningStock);
+        Assert.Equal(13200, rowB.BookStock);
+        Assert.Equal(13200, rowC.OpeningStock);
+        Assert.Equal(12700, rowC.BookStock);
     }
 }

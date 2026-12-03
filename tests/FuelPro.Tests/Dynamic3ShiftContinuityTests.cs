@@ -25,24 +25,24 @@ public class Dynamic3ShiftContinuityTests
     }
 
     [Fact]
-    public void Test01_CalendarDateReturns_B_C_A()
+    public void Test01_CalendarDateReturns_A_B_C()
     {
         var date = new DateTime(2026, 10, 3);
         var shifts = _cycleService.GetShiftsForDate(date);
 
         Assert.Equal(3, shifts.Count);
-        Assert.Equal("B", shifts[0]);
-        Assert.Equal("C", shifts[1]);
-        Assert.Equal("A", shifts[2]);
+        Assert.Equal("A", shifts[0]);
+        Assert.Equal("B", shifts[1]);
+        Assert.Equal("C", shifts[2]);
     }
 
     [Fact]
-    public void Test02_Prev_B_D_Returns_A_DMinus1()
+    public void Test02_Prev_B_D_Returns_A_D()
     {
         var date = new DateTime(2026, 10, 3);
         var (predDate, predShift) = _cycleService.GetPreviousShift(date, "B");
 
-        Assert.Equal(date.AddDays(-1).Date, predDate.Date);
+        Assert.Equal(date.Date, predDate.Date);
         Assert.Equal("A", predShift);
     }
 
@@ -57,12 +57,12 @@ public class Dynamic3ShiftContinuityTests
     }
 
     [Fact]
-    public void Test04_Prev_A_D_Returns_C_D()
+    public void Test04_Prev_A_D_Returns_C_DMinus1()
     {
         var date = new DateTime(2026, 10, 3);
         var (predDate, predShift) = _cycleService.GetPreviousShift(date, "A");
 
-        Assert.Equal(date.Date, predDate.Date);
+        Assert.Equal(date.AddDays(-1).Date, predDate.Date);
         Assert.Equal("C", predShift);
     }
 
@@ -77,37 +77,37 @@ public class Dynamic3ShiftContinuityTests
     }
 
     [Fact]
-    public void Test06_Next_C_D_Returns_A_D()
+    public void Test06_Next_C_D_Returns_A_DPlus1()
     {
         var date = new DateTime(2026, 10, 3);
         var (nextDate, nextShift) = _cycleService.GetNextShift(date, "C");
 
-        Assert.Equal(date.Date, nextDate.Date);
+        Assert.Equal(date.AddDays(1).Date, nextDate.Date);
         Assert.Equal("A", nextShift);
     }
 
     [Fact]
-    public void Test07_Next_A_D_Returns_B_DPlus1()
+    public void Test07_Next_A_D_Returns_B_D()
     {
         var date = new DateTime(2026, 10, 3);
         var (nextDate, nextShift) = _cycleService.GetNextShift(date, "A");
 
-        Assert.Equal(date.AddDays(1).Date, nextDate.Date);
+        Assert.Equal(date.Date, nextDate.Date);
         Assert.Equal("B", nextShift);
     }
 
     [Fact]
-    public void Test08_DayOpeningShift_Returns_B()
+    public void Test08_DayOpeningShift_Returns_A()
     {
         var date = new DateTime(2026, 10, 3);
-        Assert.Equal("B", _cycleService.GetOpeningShiftForDate(date));
+        Assert.Equal("A", _cycleService.GetOpeningShiftForDate(date));
     }
 
     [Fact]
-    public void Test09_DayClosingShift_Returns_A()
+    public void Test09_DayClosingShift_Returns_C()
     {
         var date = new DateTime(2026, 10, 3);
-        Assert.Equal("A", _cycleService.GetClosingShiftForDate(date));
+        Assert.Equal("C", _cycleService.GetClosingShiftForDate(date));
     }
 
     [Fact]
@@ -552,31 +552,31 @@ public class Dynamic3ShiftContinuityTests
     }
 
     [Fact]
-    public void Test25_DayTotal_OpeningB_ClosingA()
+    public void Test25_DayTotal_OpeningA_ClosingC()
     {
         var service = new AgsDailyAggregationService();
         var date = new DateTime(2026, 10, 3);
 
+        var shiftA = new AgsShiftImport { ImportDate = date, ShiftType = "A", IsActive = true, HsdOpeningStock = 15000, HsdClosingStock = 14000 };
         var shiftB = new AgsShiftImport { ImportDate = date, ShiftType = "B", IsActive = true, HsdOpeningStock = 14000, HsdClosingStock = 13000 };
         var shiftC = new AgsShiftImport { ImportDate = date, ShiftType = "C", IsActive = true, HsdOpeningStock = 13000, HsdClosingStock = 12000 };
-        var shiftA = new AgsShiftImport { ImportDate = date, ShiftType = "A", IsActive = true, HsdOpeningStock = 15000, HsdClosingStock = 14000 };
 
-        var summary = service.Aggregate(date, new List<AgsShiftImport> { shiftB, shiftC, shiftA });
+        var summary = service.Aggregate(date, new List<AgsShiftImport> { shiftA, shiftB, shiftC });
 
-        // Day Opening Stock must strictly come from Shift B: 14000
-        Assert.Equal(14000, summary.HsdDayOpeningStock);
-        // Day Closing Stock must strictly come from Shift A: 14000
-        Assert.Equal(14000, summary.HsdDayClosingStock);
+        // Day Opening Stock must strictly come from Shift A: 15000
+        Assert.Equal(15000, summary.HsdDayOpeningStock);
+        // Day Closing Stock must strictly come from Shift C: 12000
+        Assert.Equal(12000, summary.HsdDayClosingStock);
         Assert.True(summary.ShiftAImported);
         Assert.True(summary.ShiftBImported);
         Assert.True(summary.ShiftCImported);
     }
 
     [Fact]
-    public void Test26_UiDisplayOrder_Remains_B_C_A()
+    public void Test26_UiDisplayOrder_Remains_A_B_C()
     {
         var shifts = _cycleService.GetShiftsForDate(DateTime.Today);
-        Assert.Equal(new[] { "B", "C", "A" }, shifts);
+        Assert.Equal(new[] { "A", "B", "C" }, shifts);
     }
 
     [Fact]
@@ -589,17 +589,17 @@ public class Dynamic3ShiftContinuityTests
             var simulatedTime = date.AddHours(hour);
 
             var shifts = _cycleService.GetShiftsForDate(simulatedTime);
-            Assert.Equal("B", shifts[0]);
-            Assert.Equal("C", shifts[1]);
-            Assert.Equal("A", shifts[2]);
+            Assert.Equal("A", shifts[0]);
+            Assert.Equal("B", shifts[1]);
+            Assert.Equal("C", shifts[2]);
 
+            Assert.Equal(("B", date.Date), (_cycleService.GetNextShift(simulatedTime.Date, "A").ShiftType, _cycleService.GetNextShift(simulatedTime.Date, "A").Date.Date));
             Assert.Equal(("C", date.Date), (_cycleService.GetNextShift(simulatedTime.Date, "B").ShiftType, _cycleService.GetNextShift(simulatedTime.Date, "B").Date.Date));
-            Assert.Equal(("A", date.Date), (_cycleService.GetNextShift(simulatedTime.Date, "C").ShiftType, _cycleService.GetNextShift(simulatedTime.Date, "C").Date.Date));
-            Assert.Equal(("B", date.AddDays(1).Date), (_cycleService.GetNextShift(simulatedTime.Date, "A").ShiftType, _cycleService.GetNextShift(simulatedTime.Date, "A").Date.Date));
+            Assert.Equal(("A", date.AddDays(1).Date), (_cycleService.GetNextShift(simulatedTime.Date, "C").ShiftType, _cycleService.GetNextShift(simulatedTime.Date, "C").Date.Date));
 
-            Assert.Equal(("A", date.AddDays(-1).Date), (_cycleService.GetPreviousShift(simulatedTime.Date, "B").ShiftType, _cycleService.GetPreviousShift(simulatedTime.Date, "B").Date.Date));
+            Assert.Equal(("C", date.AddDays(-1).Date), (_cycleService.GetPreviousShift(simulatedTime.Date, "A").ShiftType, _cycleService.GetPreviousShift(simulatedTime.Date, "A").Date.Date));
+            Assert.Equal(("A", date.Date), (_cycleService.GetPreviousShift(simulatedTime.Date, "B").ShiftType, _cycleService.GetPreviousShift(simulatedTime.Date, "B").Date.Date));
             Assert.Equal(("B", date.Date), (_cycleService.GetPreviousShift(simulatedTime.Date, "C").ShiftType, _cycleService.GetPreviousShift(simulatedTime.Date, "C").Date.Date));
-            Assert.Equal(("C", date.Date), (_cycleService.GetPreviousShift(simulatedTime.Date, "A").ShiftType, _cycleService.GetPreviousShift(simulatedTime.Date, "A").Date.Date));
         }
     }
 

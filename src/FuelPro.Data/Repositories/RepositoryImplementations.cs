@@ -2689,7 +2689,7 @@ public class TankDailyStockRepository : ITankDailyStockRepository
                 activeFuels = allFuelTypes.Where(f => FuelMatches(f, fuelFilter)).ToArray();
             }
 
-            var shiftOrder = new[] { "B", "C", "A" };
+            var shiftOrder = new[] { "A", "B", "C" };
 
             for (var dt = startDate.Date; dt <= endDate.Date; dt = dt.AddDays(1))
             {
@@ -2734,10 +2734,49 @@ public class TankDailyStockRepository : ITankDailyStockRepository
                         double openingStock = 0;
                         string continuity = "DirectPredecessor";
 
-                        if (shift == "B")
+                        if (shift == "A")
                         {
-                            // Predecessor is Shift A of D-1
-                            var predA = activeImports.FirstOrDefault(i => i.ImportDate.Date == dt.AddDays(-1) && (NormalizeShift(i.ShiftType) == "A" || string.Equals(i.ShiftType, "A", StringComparison.OrdinalIgnoreCase)));
+                            // Predecessor of A(D) is C(D-1)
+                            var predC = activeImports.FirstOrDefault(i => i.ImportDate.Date == dt.AddDays(-1) && (NormalizeShift(i.ShiftType) == "C" || string.Equals(i.ShiftType, "C", StringComparison.OrdinalIgnoreCase)));
+                            var predCTank = predC?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, fuel));
+                            if (predCTank != null)
+                            {
+                                openingStock = predCTank.ClosingStockLitres;
+                                continuity = "DirectPredecessor";
+                            }
+                            else
+                            {
+                                // If Shift C of D-1 is missing from AGS, reconstruct from Shift B of D-1 + Shift C DSM of D-1
+                                var predB = activeImports.FirstOrDefault(i => i.ImportDate.Date == dt.AddDays(-1) && (NormalizeShift(i.ShiftType) == "B" || string.Equals(i.ShiftType, "B", StringComparison.OrdinalIgnoreCase)));
+                                var predBTank = predB?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, fuel));
+                                var shiftCDsm = dsmEntries.Where(e => e.Shift != null && e.Shift.ShiftDate.Date == dt.AddDays(-1) && (NormalizeShift(e.Shift?.ShiftType) == "C" || string.Equals(e.Shift?.ShiftType, "C", StringComparison.OrdinalIgnoreCase))).ToList();
+
+                                if (predBTank != null && shiftCDsm.Count > 0)
+                                {
+                                    double cSales = shiftCDsm.SelectMany(e => e.NozzleReadings ?? new List<NozzleReading>())
+                                                             .Where(r => FuelMatches(r.FuelType, fuel))
+                                                             .Sum(r => r.SaleLitres);
+                                    double cTesting = shiftCDsm.SelectMany(e => e.TestingEntries ?? new List<TestingEntry>())
+                                                               .Where(t => FuelMatches(t.FuelType, fuel))
+                                                               .Sum(t => t.Litres);
+                                    openingStock = Math.Round(predBTank.ClosingStockLitres - cSales + cTesting, 2);
+                                    continuity = "Reconstructed";
+                                }
+                                else if (tankStock != null && tankStock.OpeningStockLitres > 0)
+                                {
+                                    openingStock = tankStock.OpeningStockLitres;
+                                    continuity = "Incomplete";
+                                }
+                                else
+                                {
+                                    continuity = "Incomplete";
+                                }
+                            }
+                        }
+                        else if (shift == "B")
+                        {
+                            // Predecessor of B(D) is A(D)
+                            var predA = dayImports.FirstOrDefault(i => NormalizeShift(i.ShiftType) == "A" || string.Equals(i.ShiftType, "A", StringComparison.OrdinalIgnoreCase));
                             var predATank = predA?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, fuel));
                             if (predATank != null)
                             {
@@ -2746,12 +2785,12 @@ public class TankDailyStockRepository : ITankDailyStockRepository
                             }
                             else
                             {
-                                // Case B: Shift A of D-1 is missing from AGS, reconstruct from Shift C of D-1 + Shift A DSM of D-1
-                                var predC = activeImports.FirstOrDefault(i => i.ImportDate.Date == dt.AddDays(-1) && (NormalizeShift(i.ShiftType) == "C" || string.Equals(i.ShiftType, "C", StringComparison.OrdinalIgnoreCase)));
-                                var predCTank = predC?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, fuel));
-                                var shiftADsm = dsmEntries.Where(e => e.Shift != null && e.Shift.ShiftDate.Date == dt.AddDays(-1) && (NormalizeShift(e.Shift?.ShiftType) == "A" || string.Equals(e.Shift?.ShiftType, "A", StringComparison.OrdinalIgnoreCase))).ToList();
+                                // If Shift A of D is missing from AGS, reconstruct from Shift C of D-1 + Shift A DSM of D
+                                var predC_prev = activeImports.FirstOrDefault(i => i.ImportDate.Date == dt.AddDays(-1) && (NormalizeShift(i.ShiftType) == "C" || string.Equals(i.ShiftType, "C", StringComparison.OrdinalIgnoreCase)));
+                                var predCTank_prev = predC_prev?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, fuel));
+                                var shiftADsm = dayDsm.Where(e => NormalizeShift(e.Shift?.ShiftType) == "A" || string.Equals(e.Shift?.ShiftType, "A", StringComparison.OrdinalIgnoreCase)).ToList();
 
-                                if (predCTank != null && shiftADsm.Count > 0)
+                                if (predCTank_prev != null && shiftADsm.Count > 0)
                                 {
                                     double aSales = shiftADsm.SelectMany(e => e.NozzleReadings ?? new List<NozzleReading>())
                                                              .Where(r => FuelMatches(r.FuelType, fuel))
@@ -2759,7 +2798,7 @@ public class TankDailyStockRepository : ITankDailyStockRepository
                                     double aTesting = shiftADsm.SelectMany(e => e.TestingEntries ?? new List<TestingEntry>())
                                                                .Where(t => FuelMatches(t.FuelType, fuel))
                                                                .Sum(t => t.Litres);
-                                    openingStock = Math.Round(predCTank.ClosingStockLitres - aSales + aTesting, 2);
+                                    openingStock = Math.Round(predCTank_prev.ClosingStockLitres - aSales + aTesting, 2);
                                     continuity = "Reconstructed";
                                 }
                                 else if (tankStock != null && tankStock.OpeningStockLitres > 0)
@@ -2775,7 +2814,7 @@ public class TankDailyStockRepository : ITankDailyStockRepository
                         }
                         else if (shift == "C")
                         {
-                            // Predecessor is Shift B of D
+                            // Predecessor of C(D) is B(D)
                             var predB = dayImports.FirstOrDefault(i => NormalizeShift(i.ShiftType) == "B" || string.Equals(i.ShiftType, "B", StringComparison.OrdinalIgnoreCase));
                             var predBTank = predB?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, fuel));
                             if (predBTank != null)
@@ -2783,86 +2822,37 @@ public class TankDailyStockRepository : ITankDailyStockRepository
                                 openingStock = predBTank.ClosingStockLitres;
                                 continuity = "DirectPredecessor";
                             }
-                            else if (tankStock != null && tankStock.OpeningStockLitres > 0)
-                            {
-                                openingStock = tankStock.OpeningStockLitres;
-                                continuity = "Incomplete";
-                            }
                             else
                             {
-                                continuity = "Incomplete";
-                            }
-                        }
-                        else if (shift == "A")
-                        {
-                            // Predecessor is Shift C of D
-                            var predC = dayImports.FirstOrDefault(i => NormalizeShift(i.ShiftType) == "C" || string.Equals(i.ShiftType, "C", StringComparison.OrdinalIgnoreCase));
-                            var predCTank = predC?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, fuel));
-                            if (predCTank != null)
-                            {
-                                openingStock = predCTank.ClosingStockLitres;
-                                continuity = "DirectPredecessor";
-                            }
-                            else
-                            {
-                                // If Shift C of D is missing from AGS, reconstruct from Shift B of D + Shift C DSM of D
-                                var predB = dayImports.FirstOrDefault(i => NormalizeShift(i.ShiftType) == "B" || string.Equals(i.ShiftType, "B", StringComparison.OrdinalIgnoreCase));
-                                var predBTank = predB?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, fuel));
-                                var shiftCDsm = dayDsm.Where(e => NormalizeShift(e.Shift?.ShiftType) == "C" || string.Equals(e.Shift?.ShiftType, "C", StringComparison.OrdinalIgnoreCase)).ToList();
+                                // If Shift B of D is missing from AGS, reconstruct from Shift A of D + Shift B DSM of D
+                                var predA = dayImports.FirstOrDefault(i => NormalizeShift(i.ShiftType) == "A" || string.Equals(i.ShiftType, "A", StringComparison.OrdinalIgnoreCase));
+                                var predATank = predA?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, fuel));
+                                var shiftBDsm = dayDsm.Where(e => NormalizeShift(e.Shift?.ShiftType) == "B" || string.Equals(e.Shift?.ShiftType, "B", StringComparison.OrdinalIgnoreCase)).ToList();
 
-                                if (predBTank != null && shiftCDsm.Count > 0)
+                                if (predATank != null && shiftBDsm.Count > 0)
                                 {
-                                    double cSales = shiftCDsm.SelectMany(e => e.NozzleReadings ?? new List<NozzleReading>())
+                                    double bSales = shiftBDsm.SelectMany(e => e.NozzleReadings ?? new List<NozzleReading>())
                                                              .Where(r => FuelMatches(r.FuelType, fuel))
                                                              .Sum(r => r.SaleLitres);
-                                    double cTesting = shiftCDsm.SelectMany(e => e.TestingEntries ?? new List<TestingEntry>())
+                                    double bTesting = shiftBDsm.SelectMany(e => e.TestingEntries ?? new List<TestingEntry>())
                                                                .Where(t => FuelMatches(t.FuelType, fuel))
                                                                .Sum(t => t.Litres);
-                                    openingStock = Math.Round(predBTank.ClosingStockLitres - cSales + cTesting, 2);
+                                    openingStock = Math.Round(predATank.ClosingStockLitres - bSales + bTesting, 2);
                                     continuity = "Reconstructed";
                                 }
-                                else if (predBTank != null)
+                                else if (predATank != null)
                                 {
-                                    openingStock = predBTank.ClosingStockLitres;
+                                    openingStock = predATank.ClosingStockLitres;
                                     continuity = "DirectPredecessor";
+                                }
+                                else if (tankStock != null && tankStock.OpeningStockLitres > 0)
+                                {
+                                    openingStock = tankStock.OpeningStockLitres;
+                                    continuity = "Incomplete";
                                 }
                                 else
                                 {
-                                    // Case: Backward compatibility for historical data where Shift C/B are on D-1
-                                    var predC_prev = activeImports.FirstOrDefault(i => i.ImportDate.Date == dt.AddDays(-1) && (NormalizeShift(i.ShiftType) == "C" || string.Equals(i.ShiftType, "C", StringComparison.OrdinalIgnoreCase)));
-                                    var predCTank_prev = predC_prev?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, fuel));
-                                    if (predCTank_prev != null)
-                                    {
-                                        openingStock = predCTank_prev.ClosingStockLitres;
-                                        continuity = "DirectPredecessor";
-                                    }
-                                    else
-                                    {
-                                        var predB_prev = activeImports.FirstOrDefault(i => i.ImportDate.Date == dt.AddDays(-1) && (NormalizeShift(i.ShiftType) == "B" || string.Equals(i.ShiftType, "B", StringComparison.OrdinalIgnoreCase)));
-                                        var predBTank_prev = predB_prev?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, fuel));
-                                        var shiftCDsm_prev = dsmEntries.Where(e => e.Shift != null && e.Shift.ShiftDate.Date == dt.AddDays(-1) && (NormalizeShift(e.Shift?.ShiftType) == "C" || string.Equals(e.Shift?.ShiftType, "C", StringComparison.OrdinalIgnoreCase))).ToList();
-
-                                        if (predBTank_prev != null && shiftCDsm_prev.Count > 0)
-                                        {
-                                            double cSales = shiftCDsm_prev.SelectMany(e => e.NozzleReadings ?? new List<NozzleReading>())
-                                                                         .Where(r => FuelMatches(r.FuelType, fuel))
-                                                                         .Sum(r => r.SaleLitres);
-                                            double cTesting = shiftCDsm_prev.SelectMany(e => e.TestingEntries ?? new List<TestingEntry>())
-                                                                           .Where(t => FuelMatches(t.FuelType, fuel))
-                                                                           .Sum(t => t.Litres);
-                                            openingStock = Math.Round(predBTank_prev.ClosingStockLitres - cSales + cTesting, 2);
-                                            continuity = "Reconstructed";
-                                        }
-                                        else if (tankStock != null && tankStock.OpeningStockLitres > 0)
-                                        {
-                                            openingStock = tankStock.OpeningStockLitres;
-                                            continuity = "Incomplete";
-                                        }
-                                        else
-                                        {
-                                            continuity = "Incomplete";
-                                        }
-                                    }
+                                    continuity = "Incomplete";
                                 }
                             }
                         }
@@ -2927,13 +2917,13 @@ public class TankDailyStockRepository : ITankDailyStockRepository
 
                         // 4. Receipts
                         double receipts = 0;
-                        bool isRecipient = (shift == "B") || (!hasShiftB && shift == "C") || (!hasShiftB && !hasShiftC && shift == "A");
+                        bool isRecipient = (shift == "A") || (!hasShiftA && shift == "B") || (!hasShiftA && !hasShiftB && shift == "C");
 
                         if (tankStock != null && tankStock.ReceiptLitres > 0)
                         {
                             // If this shift is not the canonical recipient because an earlier shift is present on this date,
                             // do not count stale fallback receipts to avoid double-counting
-                            bool earlierShiftExists = (shift == "C" && hasShiftB) || (shift == "A" && (hasShiftB || hasShiftC));
+                            bool earlierShiftExists = (shift == "B" && hasShiftA) || (shift == "C" && (hasShiftA || hasShiftB));
                             if (!earlierShiftExists)
                             {
                                 receipts = tankStock.ReceiptLitres;

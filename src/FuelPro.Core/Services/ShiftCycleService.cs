@@ -15,15 +15,15 @@ public enum ShiftCycleMode
 
 /// <summary>
 /// Implements the definitive 3-shift operational cycle for PyroSync / Mitali Service Station.
-/// Calendar day grouping: Shift B -> Shift C -> Shift A.
-/// Predecessors: Prev(B,D) = (D-1,A), Prev(C,D) = (D,B), Prev(A,D) = (D,C).
-/// Successors:   Next(B,D) = (D,C),   Next(C,D) = (D,A), Next(A,D) = (D+1,B).
-/// Opening shift of Date D: Shift B. Closing shift of Date D: Shift A.
+/// Calendar day grouping: Shift A -> Shift B -> Shift C.
+/// Predecessors: Prev(A,D) = (D-1,C), Prev(B,D) = (D,A), Prev(C,D) = (D,B).
+/// Successors:   Next(A,D) = (D,B),   Next(B,D) = (D,C), Next(C,D) = (D+1,A).
+/// Opening shift of Date D: Shift A. Closing shift of Date D: Shift C.
 /// </summary>
 public class ShiftCycleService : IShiftCycleService
 {
-    private static readonly string[] ThreeShifts = { "B", "C", "A" };
-    private static readonly string[] DisplayShifts = { "B", "C", "A" };
+    private static readonly string[] ThreeShifts = { "A", "B", "C" };
+    private static readonly string[] DisplayShifts = { "A", "B", "C" };
     private static readonly string[] ShiftAAliases = { "A", "a", "I", "i", "Shift A", "SHIFT A", "Shift I", "1" };
     private static readonly string[] ShiftBAliases = { "B", "b", "II", "ii", "Shift B", "SHIFT B", "Shift II", "2" };
     private static readonly string[] ShiftCAliases = { "C", "c", "III", "iii", "Shift C", "SHIFT C", "Shift III", "3" };
@@ -33,7 +33,7 @@ public class ShiftCycleService : IShiftCycleService
         if (string.IsNullOrWhiteSpace(stationName) ||
             stationName.Contains("Mitali", StringComparison.OrdinalIgnoreCase))
         {
-            return ShiftCycleMode.MitaliThreeShiftBca;
+            return ShiftCycleMode.StandardThreeShiftAbc;
         }
 
         return hasShiftC
@@ -54,7 +54,7 @@ public class ShiftCycleService : IShiftCycleService
 
     public (DateTime Date, string ShiftType) GetPreviousShift(DateTime date, string shiftType)
     {
-        return GetPreviousShift(date, shiftType, ShiftCycleMode.MitaliThreeShiftBca);
+        return GetPreviousShift(date, shiftType, ShiftCycleMode.StandardThreeShiftAbc);
     }
 
     public static (DateTime Date, string ShiftType) GetPreviousShift(DateTime date, string shiftType, ShiftCycleMode mode)
@@ -69,19 +69,19 @@ public class ShiftCycleService : IShiftCycleService
                 "C" => (date.Date, "B"),
                 _ => (date.Date.AddDays(-1), "B")
             },
-            ShiftCycleMode.StandardThreeShiftAbc => norm switch
-            {
-                "A" => (date.Date.AddDays(-1), "C"),
-                "B" => (date.Date, "A"),
-                "C" => (date.Date, "B"),
-                _ => (date.Date.AddDays(-1), "C")
-            },
-            _ => norm switch
+            ShiftCycleMode.MitaliThreeShiftBca => norm switch
             {
                 "B" => (date.Date.AddDays(-1), "A"),
                 "C" => (date.Date, "B"),
                 "A" => (date.Date, "C"),
                 _ => (date.Date.AddDays(-1), "A")
+            },
+            _ => norm switch
+            {
+                "A" => (date.Date.AddDays(-1), "C"),
+                "B" => (date.Date, "A"),
+                "C" => (date.Date, "B"),
+                _ => (date.Date.AddDays(-1), "C")
             }
         };
     }
@@ -101,21 +101,21 @@ public class ShiftCycleService : IShiftCycleService
         var norm = NormalizeShiftType(shiftType);
         return norm switch
         {
+            "A" => (date.Date, "B"),
             "B" => (date.Date, "C"),
-            "C" => (date.Date, "A"),
-            "A" => (date.Date.AddDays(1), "B"),
-            _ => (date.Date, "C")
+            "C" => (date.Date.AddDays(1), "A"),
+            _ => (date.Date, "B")
         };
     }
 
     public string GetOpeningShiftForDate(DateTime date)
     {
-        return "B";
+        return "A";
     }
 
     public string GetClosingShiftForDate(DateTime date)
     {
-        return "A";
+        return "C";
     }
 
     public string NormalizeShiftType(string shiftType) => NormalizeShiftTypeStatic(shiftType);
@@ -123,7 +123,7 @@ public class ShiftCycleService : IShiftCycleService
     private static string NormalizeShiftTypeStatic(string shiftType)
     {
         if (string.IsNullOrWhiteSpace(shiftType))
-            return "B";
+            return "A";
 
         var clean = shiftType.Trim().ToUpperInvariant();
         return clean switch

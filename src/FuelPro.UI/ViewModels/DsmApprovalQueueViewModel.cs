@@ -2011,6 +2011,12 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                                         string slot = Convert.ToString((object?)(kvp.Value?.slot ?? "")) ?? "";
                                         if (amt > 0)
                                         {
+                                            if (PaymentCollection.IsStandardCollectionCode(normCode))
+                                            {
+                                                TryHydrateStandardScalar(normCode, amt);
+                                                continue;
+                                            }
+
                                             dcvCodes.Add(normCode);
                                             _dynamicManualAmounts[normCode] = amt;
                                             _dynamicManualTids[normCode] = tid;
@@ -2036,6 +2042,12 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                                         string normCode = PaymentCollection.NormalizeCollectionTypeCode(kvp.Key);
                                         if (kvp.Value > 0)
                                         {
+                                            if (PaymentCollection.IsStandardCollectionCode(normCode))
+                                            {
+                                                TryHydrateStandardScalar(normCode, kvp.Value);
+                                                continue;
+                                            }
+
                                             _dynamicManualAmounts[normCode] = kvp.Value;
                                         }
                                     }
@@ -2100,10 +2112,18 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                                 if (mtAmt <= 0) continue;
 
                                 string normMtCode = PaymentCollection.NormalizeCollectionTypeCode(mtCode);
-                                var master = allTypes.FirstOrDefault(m => string.Equals(PaymentCollection.NormalizeCollectionTypeCode(m.Code), normMtCode, StringComparison.OrdinalIgnoreCase));
-                                bool isManualOnly = master != null && master.IsManualOnly;
-                                bool isManualScalar = (!string.IsNullOrWhiteSpace(mtTxId) && mtTxId.StartsWith("manual-scalar-", StringComparison.OrdinalIgnoreCase))
-                                    || (string.IsNullOrWhiteSpace(mtTid) && string.IsNullOrWhiteSpace(mtBatch));
+                                bool isStandardCode = PaymentCollection.IsStandardCollectionCode(normMtCode);
+                                bool isExplicitManualScalar = !string.IsNullOrWhiteSpace(mtTxId)
+                                    && mtTxId.StartsWith("manual-scalar-", StringComparison.OrdinalIgnoreCase);
+
+                                if (isStandardCode && isExplicitManualScalar)
+                                {
+                                    TryHydrateStandardScalar(normMtCode, mtAmt);
+                                    continue;
+                                }
+
+                                bool isManualScalar = !isStandardCode
+                                    && (isExplicitManualScalar || (string.IsNullOrWhiteSpace(mtTid) && string.IsNullOrWhiteSpace(mtBatch)));
 
                                 if (isManualScalar)
                                 {
@@ -2236,8 +2256,10 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                                         var master = allTypes.FirstOrDefault(m => string.Equals(PaymentCollection.NormalizeCollectionTypeCode(m.Code), normDCode, StringComparison.OrdinalIgnoreCase));
                                         bool isManualOnly = master != null && master.IsManualOnly;
                                         bool isTidConfigured = master != null && master.HasTidBatch;
-                                        bool isManualScalar = (!string.IsNullOrWhiteSpace(dTxId) && dTxId.StartsWith("manual-scalar-", StringComparison.OrdinalIgnoreCase))
-                                            || (!isTidConfigured && string.IsNullOrWhiteSpace(dTid) && string.IsNullOrWhiteSpace(dBatch));
+                                        bool isStandardCode = PaymentCollection.IsStandardCollectionCode(normDCode);
+                                        bool isExplicitManualScalar = !string.IsNullOrWhiteSpace(dTxId) && dTxId.StartsWith("manual-scalar-", StringComparison.OrdinalIgnoreCase);
+                                        bool isManualScalar = isExplicitManualScalar
+                                            || (!isStandardCode && !isTidConfigured && string.IsNullOrWhiteSpace(dTid) && string.IsNullOrWhiteSpace(dBatch));
                                         bool isTidItem = !isManualScalar;
                                         if (isTidItem)
                                         {
@@ -2277,7 +2299,11 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                                         }
                                         else
                                         {
-                                            if (!PaymentCollection.IsStandardCollectionCode(dCode))
+                                            if (isStandardCode)
+                                            {
+                                                TryHydrateStandardScalar(normDCode, dAmt);
+                                            }
+                                            else
                                             {
                                                 if (!_dynamicManualAmounts.ContainsKey(normDCode))
                                                 {
@@ -2921,6 +2947,35 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         }
     }
 
+    private bool TryHydrateStandardScalar(string normCode, double amount)
+    {
+        if (amount <= 0 || !PaymentCollection.IsStandardCollectionCode(normCode))
+            return false;
+
+        switch (normCode)
+        {
+            case "PHONEPE":
+            case "PHONEPE_CARD":
+                if (UpiAmount <= 0 && PhonePeMorning <= 0 && PhonePeDay <= 0 && PhonePeNight <= 0)
+                    UpiAmount = amount;
+                return true;
+            case "CREDIT_CARD":
+                if (CardAmount <= 0 && CreditCardMorning <= 0 && CreditCardDay <= 0 && CreditCardNight <= 0)
+                    CardAmount = amount;
+                return true;
+            case "PETROCARD":
+                if (PetroCardAmount <= 0 && PetroCardMorning <= 0 && PetroCardDay <= 0 && PetroCardNight <= 0)
+                    PetroCardAmount = amount;
+                return true;
+            case "CASH_DEPOSIT":
+                if (CashDepositAmount <= 0)
+                    CashDepositAmount = amount;
+                return true;
+            default:
+                return true;
+        }
+    }
+
     private void CleanupRedundantTotals(dynamic? metadata, dynamic? coll)
     {
         // 1. Remove rows explicitly flagged as synthetic summaries or lacking OTP
@@ -2958,6 +3013,12 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         foreach (var mRow in ManualCollections)
         {
             var norm = PaymentCollection.NormalizeCollectionTypeCode(mRow.Code);
+            if (PaymentCollection.IsStandardCollectionCode(norm))
+            {
+                _dynamicManualAmounts.Remove(norm);
+                continue;
+            }
+
             if (mRow.Amount.HasValue && mRow.Amount.Value > 0)
             {
                 _dynamicManualAmounts[norm] = mRow.Amount.Value;
@@ -3000,7 +3061,9 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             .ToList();
 
         // Calculate dynamic collections and pine labs cleanly
-        var allDynamicCodes = new HashSet<string>(_dynamicManualAmounts.Keys, StringComparer.OrdinalIgnoreCase);
+        var allDynamicCodes = new HashSet<string>(
+            _dynamicManualAmounts.Keys.Where(k => !PaymentCollection.IsStandardCollectionCode(k)),
+            StringComparer.OrdinalIgnoreCase);
         foreach (var c in CardSwipeDetails)
         {
             var norm = PaymentCollection.NormalizeCollectionTypeCode(c.Mode);
@@ -3612,16 +3675,20 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             }
             matchedCodes.Add("CASH_DEPOSIT");
 
-            var allDynamicCodes = new HashSet<string>(_dynamicManualAmounts.Keys, StringComparer.OrdinalIgnoreCase);
+            var allDynamicCodes = new HashSet<string>(
+                _dynamicManualAmounts.Keys.Where(k => !PaymentCollection.IsStandardCollectionCode(k)),
+                StringComparer.OrdinalIgnoreCase);
             foreach (var c in CardSwipeDetails)
             {
+                var norm = PaymentCollection.NormalizeCollectionTypeCode(c.Mode);
                 if (!PaymentCollection.IsStandardCollectionCode(c.Mode) && !string.IsNullOrWhiteSpace(c.Mode))
-                    allDynamicCodes.Add(PaymentCollection.NormalizeCollectionTypeCode(c.Mode));
+                    allDynamicCodes.Add(norm);
             }
             foreach (var t in ManualTidTransactions)
             {
-                if (!string.IsNullOrWhiteSpace(t.Mode))
-                    allDynamicCodes.Add(PaymentCollection.NormalizeCollectionTypeCode(t.Mode));
+                var norm = PaymentCollection.NormalizeCollectionTypeCode(t.Mode);
+                if (!string.IsNullOrWhiteSpace(t.Mode) && !PaymentCollection.IsStandardCollectionCode(t.Mode))
+                    allDynamicCodes.Add(norm);
             }
 
             var targetTypes = allTypes
@@ -4936,6 +5003,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             foreach (var kvp in _dynamicManualAmounts)
             {
                 string normCode = PaymentCollection.NormalizeCollectionTypeCode(kvp.Key);
+                if (PaymentCollection.IsStandardCollectionCode(normCode)) continue;
                 double manualAmt = kvp.Value;
                 if (manualAmt <= 0.009) continue;
 
@@ -6884,6 +6952,67 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                                 Batch = item.Batch ?? "",
                                 Otp = item.Otp ?? "",
                                 Slot = item.Slot ?? "",
+                                TransactionId = item.TransactionId,
+                                OnRowChanged = RecalculateTotals
+                            });
+                        }
+                    }
+
+                    // Preserve non-OTP itemized transactions for standard collection types (and fallback-hydrate only if scalar is 0)
+                    var standardNonOtpItems = allItems
+                        .Where(i => PaymentCollection.IsStandardCollectionCode(i.CollectionTypeCode)
+                                    && string.IsNullOrWhiteSpace(i.Otp)
+                                    && !i.IsSyntheticSummary
+                                    && i.Amount > 0)
+                        .ToList();
+                    foreach (var item in standardNonOtpItems)
+                    {
+                        string normStd = PaymentCollection.NormalizeCollectionTypeCode(item.CollectionTypeCode);
+                        bool isExplicitManualScalar = !string.IsNullOrWhiteSpace(item.TransactionId)
+                            && item.TransactionId.StartsWith("manual-scalar-", StringComparison.OrdinalIgnoreCase);
+
+                        if (isExplicitManualScalar)
+                        {
+                            TryHydrateStandardScalar(normStd, item.Amount);
+                            continue;
+                        }
+
+                        string dispMode = ResolveCollectionTypeDisplayName(item.CollectionTypeCode);
+                        string cleanTid = item.Tid ?? "";
+                        string cleanBatch = item.Batch ?? "";
+                        string cleanSlot = string.IsNullOrWhiteSpace(item.Slot) ? "General" : item.Slot;
+                        bool hasTidOrBatch = !string.IsNullOrWhiteSpace(cleanTid) || !string.IsNullOrWhiteSpace(cleanBatch);
+                        bool hasZeroScalar = normStd switch
+                        {
+                            "PHONEPE" or "PHONEPE_CARD" => UpiAmount <= 0,
+                            "CREDIT_CARD" => CardAmount <= 0,
+                            "PETROCARD" => PetroCardAmount <= 0,
+                            "CASH_DEPOSIT" => CashDepositAmount <= 0,
+                            _ => false
+                        };
+
+                        if (!hasTidOrBatch && !hasZeroScalar)
+                        {
+                            continue;
+                        }
+
+                        bool exists = ManualTidTransactions.Any(m =>
+                            (!string.IsNullOrWhiteSpace(item.TransactionId) && string.Equals(m.TransactionId, item.TransactionId, StringComparison.OrdinalIgnoreCase))
+                            || (string.Equals(PaymentCollection.NormalizeCollectionTypeCode(m.Mode), normStd, StringComparison.OrdinalIgnoreCase)
+                                && Math.Abs(m.Amount - item.Amount) < 0.001
+                                && string.Equals(m.Tid ?? "", cleanTid, StringComparison.OrdinalIgnoreCase)
+                                && string.Equals(m.Batch ?? "", cleanBatch, StringComparison.OrdinalIgnoreCase)
+                                && string.Equals(m.Slot ?? "", cleanSlot, StringComparison.OrdinalIgnoreCase)));
+
+                        if (!exists)
+                        {
+                            ManualTidTransactions.Add(new DsmCardSwipeRow
+                            {
+                                Mode = dispMode,
+                                Amount = item.Amount,
+                                Tid = cleanTid,
+                                Batch = cleanBatch,
+                                Slot = cleanSlot,
                                 TransactionId = item.TransactionId,
                                 OnRowChanged = RecalculateTotals
                             });

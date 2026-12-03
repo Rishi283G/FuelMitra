@@ -27,57 +27,57 @@ public class Stage4TankStockTests
     // ─────────────────────────────────────────────────────────────────────────────
 
     [Fact]
-    public void Test01_MitaliShiftPredecessorSequence_B_Opens_C_Follows_A_Closes()
+    public void Test01_MitaliShiftPredecessorSequence_A_Opens_B_Follows_C_Closes()
     {
         var date = new DateTime(2026, 10, 5);
 
-        // Canonical Sequence for dynamic PyroSync: Prev(B,D) = (D-1, A), Prev(C,D) = (D, B), Prev(A,D) = (D, C)
+        // Canonical Sequence for PyroSync: Prev(A,D) = (D-1, C), Prev(B,D) = (D, A), Prev(C,D) = (D, B)
+        var prevA = _cycleService.GetPreviousShift(date, "A");
+        Assert.Equal(date.AddDays(-1).Date, prevA.Date.Date);
+        Assert.Equal("C", prevA.ShiftType);
+
         var prevB = _cycleService.GetPreviousShift(date, "B");
-        Assert.Equal(date.AddDays(-1).Date, prevB.Date.Date);
+        Assert.Equal(date.Date, prevB.Date.Date);
         Assert.Equal("A", prevB.ShiftType);
 
         var prevC = _cycleService.GetPreviousShift(date, "C");
         Assert.Equal(date.Date, prevC.Date.Date);
         Assert.Equal("B", prevC.ShiftType);
 
-        var prevA = _cycleService.GetPreviousShift(date, "A");
-        Assert.Equal(date.Date, prevA.Date.Date);
-        Assert.Equal("C", prevA.ShiftType);
+        // Canonical Successor: Next(A,D) = (D, B), Next(B,D) = (D, C), Next(C,D) = (D+1, A)
+        var nextA = _cycleService.GetNextShift(date, "A");
+        Assert.Equal(date.Date, nextA.Date.Date);
+        Assert.Equal("B", nextA.ShiftType);
 
-        // Canonical Successor: Next(B,D) = (D, C), Next(C,D) = (D, A), Next(A,D) = (D+1, B)
         var nextB = _cycleService.GetNextShift(date, "B");
         Assert.Equal(date.Date, nextB.Date.Date);
         Assert.Equal("C", nextB.ShiftType);
 
         var nextC = _cycleService.GetNextShift(date, "C");
-        Assert.Equal(date.Date, nextC.Date.Date);
+        Assert.Equal(date.AddDays(1).Date, nextC.Date.Date);
         Assert.Equal("A", nextC.ShiftType);
-
-        var nextA = _cycleService.GetNextShift(date, "A");
-        Assert.Equal(date.AddDays(1).Date, nextA.Date.Date);
-        Assert.Equal("B", nextA.ShiftType);
     }
 
     // ─────────────────────────────────────────────────────────────────────────────
-    // 2. Daily opening from Shift B and closing from Shift A
+    // 2. Daily opening from Shift A and closing from Shift C
     // ─────────────────────────────────────────────────────────────────────────────
 
     [Fact]
-    public void Test02_DailyOpeningFromShiftB_DailyClosingFromShiftA()
+    public void Test02_DailyOpeningFromShiftA_DailyClosingFromShiftC()
     {
         var service = new AgsDailyAggregationService();
         var date = new DateTime(2026, 10, 5);
 
-        var shiftB = new AgsShiftImport { ImportDate = date, ShiftType = "B", IsActive = true, HsdOpeningStock = 14500, HsdClosingStock = 13500 };
-        var shiftC = new AgsShiftImport { ImportDate = date, ShiftType = "C", IsActive = true, HsdOpeningStock = 13500, HsdClosingStock = 12500 };
-        var shiftA = new AgsShiftImport { ImportDate = date, ShiftType = "A", IsActive = true, HsdOpeningStock = 12500, HsdClosingStock = 11500 };
+        var shiftA = new AgsShiftImport { ImportDate = date, ShiftType = "A", IsActive = true, HsdOpeningStock = 14500, HsdClosingStock = 13500 };
+        var shiftB = new AgsShiftImport { ImportDate = date, ShiftType = "B", IsActive = true, HsdOpeningStock = 13500, HsdClosingStock = 12500 };
+        var shiftC = new AgsShiftImport { ImportDate = date, ShiftType = "C", IsActive = true, HsdOpeningStock = 12500, HsdClosingStock = 11500 };
 
-        var summary = service.Aggregate(date, new List<AgsShiftImport> { shiftB, shiftC, shiftA });
+        var summary = service.Aggregate(date, new List<AgsShiftImport> { shiftA, shiftB, shiftC });
 
-        Assert.Equal(14500, summary.HsdDayOpeningStock); // Shift B opening
-        Assert.Equal(11500, summary.HsdDayClosingStock); // Shift A closing
-        Assert.Equal("B", _cycleService.GetOpeningShiftForDate(date));
-        Assert.Equal("A", _cycleService.GetClosingShiftForDate(date));
+        Assert.Equal(14500, summary.HsdDayOpeningStock); // Shift A opening
+        Assert.Equal(11500, summary.HsdDayClosingStock); // Shift C closing
+        Assert.Equal("A", _cycleService.GetOpeningShiftForDate(date));
+        Assert.Equal("C", _cycleService.GetClosingShiftForDate(date));
     }
 
     [Fact]
@@ -86,14 +86,14 @@ public class Stage4TankStockTests
         var service = new AgsDailyAggregationService();
         var date = new DateTime(2026, 10, 5);
 
-        // Day in progress: Only Shift B and Shift C have completed
-        var shiftB = new AgsShiftImport { ImportDate = date, ShiftType = "B", IsActive = true, HsdOpeningStock = 14500, HsdClosingStock = 13500 };
-        var shiftC = new AgsShiftImport { ImportDate = date, ShiftType = "C", IsActive = true, HsdOpeningStock = 13500, HsdClosingStock = 12500 };
+        // Day in progress: Only Shift A and Shift B have completed
+        var shiftA = new AgsShiftImport { ImportDate = date, ShiftType = "A", IsActive = true, HsdOpeningStock = 14500, HsdClosingStock = 13500 };
+        var shiftB = new AgsShiftImport { ImportDate = date, ShiftType = "B", IsActive = true, HsdOpeningStock = 13500, HsdClosingStock = 12500 };
 
-        var summary = service.Aggregate(date, new List<AgsShiftImport> { shiftB, shiftC });
+        var summary = service.Aggregate(date, new List<AgsShiftImport> { shiftA, shiftB });
 
-        Assert.Equal(14500, summary.HsdDayOpeningStock); // Shift B opening
-        Assert.Equal(12500, summary.HsdDayClosingStock); // Shift C provisional closing
+        Assert.Equal(14500, summary.HsdDayOpeningStock); // Shift A opening
+        Assert.Equal(12500, summary.HsdDayClosingStock); // Shift B provisional closing
     }
 
     // ─────────────────────────────────────────────────────────────────────────────

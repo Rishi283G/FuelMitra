@@ -309,11 +309,29 @@ public class ClientSiteShreeMahakaleshwarRemediationTests : IDisposable
         await context.SaveChangesAsync();
 
         var repo = sp.GetRequiredService<INozzleReadingRepository>();
+        // When 25 A and 24 C have no readings, canonical chain A -> B -> C walks back:
+        // 25 B -> 25 A (empty) -> 24 C (empty) -> 24 B (1000.0)
         var resFor25B = await repo.GetPreviousShiftClosingDetailsAsync(new DateTime(2026, 11, 25), "B", 3);
 
         Assert.True(resFor25B.Success, resFor25B.Error);
-        Assert.Equal(2000.0, resFor25B.Data![8].ClosingReading, 2);
-        Assert.Equal("A", resFor25B.Data[8].ShiftType);
+        Assert.Equal(1000.0, resFor25B.Data![8].ClosingReading, 2);
+        Assert.Equal("B", resFor25B.Data[8].ShiftType);
+
+        // Once 25 A is populated, 25 B immediately inherits 25 A (2500.0), not 24 A (2000.0)
+        var shift25A = new Shift { ShiftDate = new DateTime(2026, 11, 25), ShiftType = "A" };
+        context.Shifts.Add(shift25A);
+        await context.SaveChangesAsync();
+        var entry25A = new DsmEntry { ShiftId = shift25A.ShiftId, PumpId = 3 };
+        context.DsmEntries.Add(entry25A);
+        await context.SaveChangesAsync();
+        context.NozzleReadings.Add(new NozzleReading { DsmEntryId = entry25A.DsmEntryId, NozzleNumber = 8, ClosingReading = 2500.0 });
+        await context.SaveChangesAsync();
+
+        var resFor25BAfterShiftA = await repo.GetPreviousShiftClosingDetailsAsync(new DateTime(2026, 11, 25), "B", 3);
+        Assert.True(resFor25BAfterShiftA.Success, resFor25BAfterShiftA.Error);
+        Assert.Equal(2500.0, resFor25BAfterShiftA.Data![8].ClosingReading, 2);
+        Assert.Equal("A", resFor25BAfterShiftA.Data[8].ShiftType);
+        Assert.Equal(new DateTime(2026, 11, 25), resFor25BAfterShiftA.Data[8].ShiftDate.Date);
     }
 
     [Fact]
