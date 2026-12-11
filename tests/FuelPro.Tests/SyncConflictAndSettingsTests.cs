@@ -199,9 +199,14 @@ public class SyncConflictAndSettingsTests : IDisposable
             IstTimeZone);
         Assert.Equal(fromExplicitUtc, healedFromUpdatedAt);
 
-        // Non-Settings LocalInstant entity preserves offsetless local wall-clock semantics unchanged.
-        var dsmCreated = SyncTimestampHelper.ParseForPull(typeof(DsmEntry), nameof(DsmEntry.CreatedAt), "2026-11-30T12:57:55.000000", IstTimeZone);
-        Assert.Equal(DateTimeKind.Unspecified, dsmCreated.Kind);
+        // Non-Settings LocalInstant entity (Shift.CreatedAt) preserves offsetless local wall-clock semantics unchanged.
+        var shiftCreated = SyncTimestampHelper.ParseForPull(typeof(Shift), nameof(Shift.CreatedAt), "2026-11-30T12:57:55.000000", IstTimeZone);
+        Assert.Equal(DateTimeKind.Unspecified, shiftCreated.Kind);
+        Assert.Equal(new DateTime(2026, 11, 30, 12, 57, 55), shiftCreated);
+
+        // v1.3.85 Defect 3: DsmEntry.CreatedAt is stored as UTC TIMESTAMP WITHOUT TIME ZONE in Supabase and converts cleanly to IST.
+        var dsmCreated = SyncTimestampHelper.ParseAuthorityTimestampForPull(typeof(DsmEntry), nameof(DsmEntry.CreatedAt), "2026-11-30T07:27:55.000000", null, IstTimeZone);
+        Assert.Equal(DateTimeKind.Local, dsmCreated.Kind);
         Assert.Equal(new DateTime(2026, 11, 30, 12, 57, 55), dsmCreated);
     }
 
@@ -781,8 +786,8 @@ public class SyncConflictAndSettingsTests : IDisposable
         await syncEngine.QueueAllHistoricalRecordsForStationAsync("pump-0f4313d8c892");
         await InvokePerformPushAsync(syncEngine, initialSettings);
 
-        Assert.Equal(2, remoteTables["PumpMappings"].Values.Count(r => r["station_id"]!.ToString() == "pump-0f4313d8c892"));
-        Assert.Equal(2, remoteTables["ProductMasters"].Values.Count(r => r["station_id"]!.ToString() == "pump-0f4313d8c892"));
+        Assert.Equal(2, remoteTables["PumpMappings"].Values.Count(r => r["station_id"]!.ToString() == "PUMP-0F4313D8C892"));
+        Assert.Equal(2, remoteTables["ProductMasters"].Values.Count(r => r["station_id"]!.ToString() == "PUMP-0F4313D8C892"));
 
         // 2. Simulate Oil & DEF purchase recorded while ProductMasters still lacked DEFOIL mapping (legacy bug repair case)
         using (var db = sp.GetRequiredService<FuelProDbContext>())
@@ -828,13 +833,13 @@ public class SyncConflictAndSettingsTests : IDisposable
 
         // Verify DEFOIL created its own distinct PumpMappings and ProductMasters remotely without touching pump-0f4313d8c892
         var defoilPumps = remoteTables["PumpMappings"].Values.Where(r => r["station_id"]!.ToString() == "DEFOIL").ToList();
-        var oldPumps = remoteTables["PumpMappings"].Values.Where(r => r["station_id"]!.ToString() == "pump-0f4313d8c892").ToList();
+        var oldPumps = remoteTables["PumpMappings"].Values.Where(r => r["station_id"]!.ToString() == "PUMP-0F4313D8C892").ToList();
         Assert.Equal(2, defoilPumps.Count);
         Assert.Equal(2, oldPumps.Count);
         Assert.Empty(defoilPumps.Select(r => r["SyncGuid"]!.ToString()).Intersect(oldPumps.Select(r => r["SyncGuid"]!.ToString())));
 
         var defoilProducts = remoteTables["ProductMasters"].Values.Where(r => r["station_id"]!.ToString() == "DEFOIL").ToList();
-        var oldProducts = remoteTables["ProductMasters"].Values.Where(r => r["station_id"]!.ToString() == "pump-0f4313d8c892").ToList();
+        var oldProducts = remoteTables["ProductMasters"].Values.Where(r => r["station_id"]!.ToString() == "PUMP-0F4313D8C892").ToList();
         Assert.Equal(2, defoilProducts.Count);
         Assert.Equal(2, oldProducts.Count);
 

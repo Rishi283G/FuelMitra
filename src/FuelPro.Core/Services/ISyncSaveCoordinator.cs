@@ -27,6 +27,13 @@ public interface ISyncSaveCoordinator
     Task<IAsyncDisposable> BeginSaveScopeAsync(CancellationToken cancellationToken = default);
 
     /// <summary>
+    /// Enters a re-entrant save coordination scope, optionally cancelling any in-flight HTTP wait
+    /// if background sync holds the lock longer than a brief drain window (for urgent local DSM saves).
+    /// </summary>
+    Task<IAsyncDisposable> BeginSaveScopeAsync(CancellationToken cancellationToken, bool preemptInFlightSyncHttp)
+        => BeginSaveScopeAsync(cancellationToken);
+
+    /// <summary>
     /// Gets whether at least one DSM save scope is currently active.
     /// </summary>
     bool IsSaveInProgress { get; }

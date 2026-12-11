@@ -17,28 +17,69 @@ public class FeatureToggleService : IFeatureToggleService
     private readonly ILogger _logger = Log.ForContext<FeatureToggleService>();
     private readonly ConcurrentDictionary<string, bool> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _nameCache = new(StringComparer.OrdinalIgnoreCase);
-    private bool _initialized;
+    private readonly object _initLock = new();
+    private volatile bool _initialized;
 
     public event Action? FeatureConfigurationChanged;
 
     public FeatureToggleService(IServiceProvider serviceProvider)
     {
         _serviceProvider = serviceProvider;
+        EnsureInitializedSync();
+    }
+
+    private void EnsureInitializedSync()
+    {
+        if (_initialized) return;
+        lock (_initLock)
+        {
+            if (_initialized) return;
+            try
+            {
+                using var scope = _serviceProvider.CreateScope();
+                var db = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
+                var all = db.AppFeatureSettings.AsNoTracking().ToList();
+                if (all.Count == 0)
+                {
+                    Setting? setting = null;
+                    try { setting = db.Settings.AsNoTracking().FirstOrDefault(); } catch { }
+                    var restored = (setting != null && !string.IsNullOrWhiteSpace(setting.AppFeatureSettingsJson))
+                        ? TryDeserializeAndValidateFeatures(setting.AppFeatureSettingsJson)
+                        : null;
+                    all = (restored != null && restored.Count > 0)
+                        ? restored
+                        : AppFeatureSetting.GetCanonicalDefaults(DateTime.Now);
+                }
+
+                foreach (var item in all)
+                {
+                    _cache[item.FeatureKey] = item.IsEnabled;
+                    if (!string.IsNullOrWhiteSpace(item.DisplayName))
+                    {
+                        _nameCache[item.FeatureKey] = item.DisplayName;
+                    }
+                }
+                _initialized = true;
+            }
+            catch (Exception ex)
+            {
+                _logger.Debug(ex, "Deferred synchronous FeatureToggleService initialization until database is ready");
+            }
+        }
     }
 
     public bool IsFeatureEnabled(string featureKey, bool defaultIfMissing = true)
     {
         if (string.IsNullOrWhiteSpace(featureKey)) return defaultIfMissing;
 
+        if (!_initialized)
+        {
+            EnsureInitializedSync();
+        }
+
         if (_cache.TryGetValue(featureKey, out var enabled))
         {
             return enabled;
-        }
-
-        // If not initialized yet, kick off background load and return default
-        if (!_initialized)
-        {
-            _ = RefreshCacheAsync();
         }
 
         return defaultIfMissing;
@@ -48,14 +89,14 @@ public class FeatureToggleService : IFeatureToggleService
     {
         if (string.IsNullOrWhiteSpace(featureKey)) return defaultName;
 
+        if (!_initialized)
+        {
+            EnsureInitializedSync();
+        }
+
         if (_nameCache.TryGetValue(featureKey, out var customName) && !string.IsNullOrWhiteSpace(customName))
         {
             return customName;
-        }
-
-        if (!_initialized)
-        {
-            _ = RefreshCacheAsync();
         }
 
         return defaultName;
@@ -280,18 +321,39 @@ public class FeatureToggleService : IFeatureToggleService
 
             await db.SaveChangesAsync();
 
-            // Sync updated features to Settings.AppFeatureSettingsJson for cloud synchronization
+            // Sync updated features to Settings.AppFeatureSettingsJson for cloud synchronization (always ensure Setting exists so SyncChangeLog is queued offline)
             try
             {
                 var allFeatures = await db.AppFeatureSettings.ToListAsync();
-                var setting = await db.Settings.FirstOrDefaultAsync();
+                var featuresJson = System.Text.Json.JsonSerializer.Serialize(allFeatures);
+                var setting = await db.Settings.OrderBy(s => s.SettingId).FirstOrDefaultAsync();
                 if (setting != null)
                 {
-                    setting.AppFeatureSettingsJson = System.Text.Json.JsonSerializer.Serialize(allFeatures);
+                    setting.AppFeatureSettingsJson = featuresJson;
                     setting.LastUpdated = DateTime.Now;
                     db.Entry(setting).State = EntityState.Modified;
                     await db.SaveChangesAsync();
                 }
+                else
+                {
+                    db.Settings.Add(new Setting
+                    {
+                        AppFeatureSettingsJson = featuresJson,
+                        LastUpdated = DateTime.Now
+                    });
+                    await db.SaveChangesAsync();
+                }
+
+                // Update in-memory cache immediately before firing notification
+                foreach (var item in allFeatures)
+                {
+                    _cache[item.FeatureKey] = item.IsEnabled;
+                    if (!string.IsNullOrWhiteSpace(item.DisplayName))
+                    {
+                        _nameCache[item.FeatureKey] = item.DisplayName;
+                    }
+                }
+                _initialized = true;
             }
             catch (Exception ex)
             {
@@ -299,7 +361,6 @@ public class FeatureToggleService : IFeatureToggleService
             }
 
             await RefreshCacheAsync();
-            FeatureConfigurationChanged?.Invoke();
             return true;
         }
         catch (Exception ex)
@@ -327,10 +388,13 @@ public class FeatureToggleService : IFeatureToggleService
             }
 
             _initialized = true;
+            FeatureConfigurationChanged?.Invoke();
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to refresh feature toggle cache");
         }
     }
+
+    public void NotifyFeatureConfigurationChanged() => FeatureConfigurationChanged?.Invoke();
 }

@@ -38,4 +38,9 @@ public class SyncChangeLog
 
     [MaxLength(100)]
     public string? RecordGuid { get; set; }
+
+    public bool NeedsReview { get; set; } = false;
+
+    [MaxLength(500)]
+    public string? ReviewReason { get; set; }
 }

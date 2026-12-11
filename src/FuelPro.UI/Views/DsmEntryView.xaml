@@ -50,10 +50,17 @@
                               Margin="0,0,12,0"
                               materialDesign:HintAssist.Hint="Pump" materialDesign:HintAssist.IsFloating="True"
                               Style="{StaticResource MaterialDesignOutlinedComboBox}" MinWidth="200"/>
-                    <ComboBox Grid.Row="0" Grid.Column="4" ItemsSource="{Binding ConnectablePumpOptions}" SelectedItem="{Binding SelectedConnectedPump}"
+                    <ComboBox x:Name="ConnectPumpComboBox" Grid.Row="0" Grid.Column="4"
+                              ItemsSource="{Binding ConnectablePumpOptions}" SelectedItem="{Binding SelectedConnectedPump}"
                               DisplayMemberPath="DisplayText"
-                              materialDesign:HintAssist.Hint="Connect Pump (Optional)" materialDesign:HintAssist.IsFloating="True"
-                              Style="{StaticResource MaterialDesignOutlinedComboBox}" MinWidth="220"/>
+                              materialDesign:HintAssist.Hint="Connect Pump (Optional — click again to detach)" materialDesign:HintAssist.IsFloating="True"
+                              Style="{StaticResource MaterialDesignOutlinedComboBox}" MinWidth="220">
+                        <ComboBox.ItemContainerStyle>
+                            <Style TargetType="ComboBoxItem" BasedOn="{StaticResource {x:Type ComboBoxItem}}">
+                                <EventSetter Event="PreviewMouseLeftButtonDown" Handler="ConnectPumpComboBoxItem_PreviewMouseLeftButtonDown"/>
+                            </Style>
+                        </ComboBox.ItemContainerStyle>
+                    </ComboBox>
                 </Grid>
             </materialDesign:Card>
 
@@ -112,10 +119,23 @@
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
                                         <TextBox Width="140" Text="{Binding OpeningReading, UpdateSourceTrigger=LostFocus, StringFormat=0.00}"
+                                                 IsReadOnly="{Binding DataContext.IsOpeningReadingReadOnly, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                  PreviewTextInput="DecimalTextBox_PreviewTextInput"
                                                  DataObject.Pasting="DecimalTextBox_Pasting"
                                                  GotKeyboardFocus="DecimalTextBox_GotKeyboardFocus"
-                                                 LostKeyboardFocus="DecimalTextBox_LostKeyboardFocus"/>
+                                                 LostKeyboardFocus="DecimalTextBox_LostKeyboardFocus">
+                                            <TextBox.Style>
+                                                <Style TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding DataContext.IsOpeningReadingReadOnly, RelativeSource={RelativeSource AncestorType=UserControl}}" Value="True">
+                                                            <Setter Property="Background" Value="#F5F5F5"/>
+                                                            <Setter Property="Foreground" Value="#616161"/>
+                                                            <Setter Property="ToolTip" Value="Opening reading editing is locked for Manager users by Developer settings."/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBox.Style>
+                                        </TextBox>
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
@@ -957,7 +977,7 @@
                                     <TextBlock Text="₹ 500" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center"/>
                                 </Border>
                                 <TextBox Grid.Column="1" Margin="0,0,4,0"
-                                         Text="{Binding Cash2.Denom500, UpdateSourceTrigger=LostFocus}"
+                                         Text="{Binding Cash2.Denom500, UpdateSourceTrigger=PropertyChanged, TargetNullValue=''}"
                                          materialDesign:HintAssist.Hint="Qty" materialDesign:HintAssist.IsFloating="True"
                                          Style="{StaticResource MaterialDesignOutlinedTextBox}"
                                          PreviewTextInput="IntegerTextBox_PreviewTextInput"
@@ -977,7 +997,7 @@
                                     <TextBlock Text="₹ 200" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center"/>
                                 </Border>
                                 <TextBox Grid.Column="1" Margin="0,0,4,0"
-                                         Text="{Binding Cash2.Denom200, UpdateSourceTrigger=LostFocus}"
+                                         Text="{Binding Cash2.Denom200, UpdateSourceTrigger=PropertyChanged, TargetNullValue=''}"
                                          materialDesign:HintAssist.Hint="Qty" materialDesign:HintAssist.IsFloating="True"
                                          Style="{StaticResource MaterialDesignOutlinedTextBox}"
                                          PreviewTextInput="IntegerTextBox_PreviewTextInput"
@@ -997,7 +1017,7 @@
                                     <TextBlock Text="₹ 100" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center"/>
                                 </Border>
                                 <TextBox Grid.Column="1" Margin="0,0,4,0"
-                                         Text="{Binding Cash2.Denom100, UpdateSourceTrigger=LostFocus}"
+                                         Text="{Binding Cash2.Denom100, UpdateSourceTrigger=PropertyChanged, TargetNullValue=''}"
                                          materialDesign:HintAssist.Hint="Qty" materialDesign:HintAssist.IsFloating="True"
                                          Style="{StaticResource MaterialDesignOutlinedTextBox}"
                                          PreviewTextInput="IntegerTextBox_PreviewTextInput"
@@ -1052,7 +1072,7 @@
                                     <TextBlock Text="₹ 500" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center"/>
                                 </Border>
                                 <TextBox Grid.Column="1" Margin="0,0,4,0"
-                                         Text="{Binding Cash3.Denom500, UpdateSourceTrigger=LostFocus}"
+                                         Text="{Binding Cash3.Denom500, UpdateSourceTrigger=PropertyChanged, TargetNullValue=''}"
                                          materialDesign:HintAssist.Hint="Qty" materialDesign:HintAssist.IsFloating="True"
                                          Style="{StaticResource MaterialDesignOutlinedTextBox}"
                                          PreviewTextInput="IntegerTextBox_PreviewTextInput"
@@ -1072,7 +1092,7 @@
                                     <TextBlock Text="₹ 200" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center"/>
                                 </Border>
                                 <TextBox Grid.Column="1" Margin="0,0,4,0"
-                                         Text="{Binding Cash3.Denom200, UpdateSourceTrigger=LostFocus}"
+                                         Text="{Binding Cash3.Denom200, UpdateSourceTrigger=PropertyChanged, TargetNullValue=''}"
                                          materialDesign:HintAssist.Hint="Qty" materialDesign:HintAssist.IsFloating="True"
                                          Style="{StaticResource MaterialDesignOutlinedTextBox}"
                                          PreviewTextInput="IntegerTextBox_PreviewTextInput"
@@ -1092,7 +1112,7 @@
                                     <TextBlock Text="₹ 100" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center"/>
                                 </Border>
                                 <TextBox Grid.Column="1" Margin="0,0,4,0"
-                                         Text="{Binding Cash3.Denom100, UpdateSourceTrigger=LostFocus}"
+                                         Text="{Binding Cash3.Denom100, UpdateSourceTrigger=PropertyChanged, TargetNullValue=''}"
                                          materialDesign:HintAssist.Hint="Qty" materialDesign:HintAssist.IsFloating="True"
                                          Style="{StaticResource MaterialDesignOutlinedTextBox}"
                                          PreviewTextInput="IntegerTextBox_PreviewTextInput"
@@ -1112,7 +1132,7 @@
                                     <TextBlock Text="₹ 50" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center"/>
                                 </Border>
                                 <TextBox Grid.Column="1" Margin="0,0,4,0"
-                                         Text="{Binding Cash3.Denom50, UpdateSourceTrigger=LostFocus}"
+                                         Text="{Binding Cash3.Denom50, UpdateSourceTrigger=PropertyChanged, TargetNullValue=''}"
                                          materialDesign:HintAssist.Hint="Qty" materialDesign:HintAssist.IsFloating="True"
                                          Style="{StaticResource MaterialDesignOutlinedTextBox}"
                                          PreviewTextInput="IntegerTextBox_PreviewTextInput"
@@ -1132,7 +1152,7 @@
                                     <TextBlock Text="₹ 20" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center"/>
                                 </Border>
                                 <TextBox Grid.Column="1" Margin="0,0,4,0"
-                                         Text="{Binding Cash3.Denom20, UpdateSourceTrigger=LostFocus}"
+                                         Text="{Binding Cash3.Denom20, UpdateSourceTrigger=PropertyChanged, TargetNullValue=''}"
                                          materialDesign:HintAssist.Hint="Qty" materialDesign:HintAssist.IsFloating="True"
                                          Style="{StaticResource MaterialDesignOutlinedTextBox}"
                                          PreviewTextInput="IntegerTextBox_PreviewTextInput"
@@ -1152,7 +1172,7 @@
                                     <TextBlock Text="₹ 10" FontWeight="SemiBold" FontSize="12" HorizontalAlignment="Center"/>
                                 </Border>
                                 <TextBox Grid.Column="1" Margin="0,0,4,0"
-                                         Text="{Binding Cash3.Denom10, UpdateSourceTrigger=LostFocus}"
+                                         Text="{Binding Cash3.Denom10, UpdateSourceTrigger=PropertyChanged, TargetNullValue=''}"
                                          materialDesign:HintAssist.Hint="Qty" materialDesign:HintAssist.IsFloating="True"
                                          Style="{StaticResource MaterialDesignOutlinedTextBox}"
                                          PreviewTextInput="IntegerTextBox_PreviewTextInput"
@@ -1345,6 +1365,7 @@
                         Style="{StaticResource MaterialDesignRaisedButton}"
                         Command="{Binding SaveEntryCommand}"
                         IsEnabled="{Binding CanSaveCurrentEntry}"
+                        PreviewMouseLeftButtonDown="SaveEntryButton_PreviewMouseLeftButtonDown"
                         Margin="0,0,12,0"/>
                 <Button Grid.Column="1" Content="🔄 Clear Form" Height="44" Padding="24,0"
                         Style="{StaticResource MaterialDesignOutlinedButton}"
@@ -1355,8 +1376,14 @@
                 <Button Grid.Column="3" Content="🖨️ Print DSM Sheet" Height="44" Padding="20,0"
                         Style="{StaticResource MaterialDesignOutlinedButton}"
                         Command="{Binding PrintDsmCommand}" Margin="0,0,12,0"/>
+                <Button Grid.Column="4" Content="🔓 Verify &amp; Retry Save" Height="44" Padding="16,0"
+                        Style="{StaticResource MaterialDesignOutlinedButton}"
+                        Foreground="#E65100" BorderBrush="#FFB74D"
+                        Command="{Binding RecoverSaveOutcomeCommand}"
+                        Visibility="{Binding IsSaveOutcomeUncertain, Converter={StaticResource BooleanToVisibilityConverter}}"
+                        Margin="0,0,12,0"/>
                 <TextBlock Grid.Column="5" Text="{Binding StatusMessage}" FontSize="14" FontWeight="SemiBold"
-                           VerticalAlignment="Center" HorizontalAlignment="Right"/>
+                           VerticalAlignment="Center" HorizontalAlignment="Right" TextWrapping="Wrap"/>
             </Grid>
 
             <!-- Shift Entries List -->

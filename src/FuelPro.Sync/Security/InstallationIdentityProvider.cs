@@ -71,7 +71,8 @@ public sealed class InstallationIdentityProvider : IInstallationIdentityProvider
                         ? cleanDbMachineId
                         : existingLocal.MachineId;
 
-                    if (!string.Equals(existingLocal.MachineId, stableMachineId, StringComparison.Ordinal))
+                    if (!string.Equals(existingLocal.MachineId, stableMachineId, StringComparison.Ordinal) ||
+                        EnsureKeyPairInitialized(existingLocal))
                     {
                         existingLocal.MachineId = stableMachineId;
                         SaveLocalIdentity(existingLocal);
@@ -118,7 +119,8 @@ public sealed class InstallationIdentityProvider : IInstallationIdentityProvider
                 if (legacyMatchesHostOrUnset && (!hasEncryptedApiKey || dpapiDecryptionSucceeded))
                 {
                     var adoptedId = !string.IsNullOrEmpty(cleanDbMachineId) ? cleanDbMachineId : existingLocal.MachineId;
-                    if (!string.Equals(existingLocal.MachineId, adoptedId, StringComparison.Ordinal))
+                    if (!string.Equals(existingLocal.MachineId, adoptedId, StringComparison.Ordinal) ||
+                        EnsureKeyPairInitialized(existingLocal))
                     {
                         existingLocal.MachineId = adoptedId;
                         SaveLocalIdentity(existingLocal);
@@ -247,10 +249,120 @@ public sealed class InstallationIdentityProvider : IInstallationIdentityProvider
             {
                 InstallationId = installId,
                 MachineId = trimmed,
-                BindingDigest = ComputeBindingDigest(env, installId)
+                BindingDigest = ComputeBindingDigest(env, installId),
+                DevicePrivateKeyPkcs8Base64 = current?.DevicePrivateKeyPkcs8Base64 ?? string.Empty,
+                DevicePublicKeySpkiBase64 = current?.DevicePublicKeySpkiBase64 ?? string.Empty,
+                DeviceKeyThumbprint = current?.DeviceKeyThumbprint ?? string.Empty,
+                DeviceKeyVersion = current?.DeviceKeyVersion > 0 ? current.DeviceKeyVersion : 1
             };
+            EnsureKeyPairInitialized(identity);
             SaveLocalIdentity(identity);
         }
+    }
+
+    public DeviceKeyInfo GetOrCreateDeviceKeyInfo()
+    {
+        lock (_fileLock)
+        {
+            var env = _environmentProvider();
+            var existing = TryLoadLocalIdentity(env);
+            if (existing == null)
+            {
+                existing = CreateNewLocalIdentity(env);
+            }
+            else if (EnsureKeyPairInitialized(existing))
+            {
+                SaveLocalIdentity(existing);
+            }
+
+            return new DeviceKeyInfo(
+                existing.DevicePublicKeySpkiBase64,
+                existing.DeviceKeyThumbprint,
+                Math.Max(1, existing.DeviceKeyVersion));
+        }
+    }
+
+    public (DeviceKeyInfo PublicInfo, string PrivateKeyPkcs8Base64) GenerateCandidateKeyPair(int nextVersion)
+    {
+        var (priv, pub) = DeviceRequestSigner.GenerateKeyPair(Math.Max(1, nextVersion));
+        return (pub, priv);
+    }
+
+    public DeviceKeyInfo CreatePendingRotationKeyPair()
+    {
+        lock (_fileLock)
+        {
+            var current = GetOrCreateDeviceKeyInfo();
+            var (_, pub) = DeviceRequestSigner.GenerateKeyPair(current.KeyVersion + 1);
+            return pub;
+        }
+    }
+
+    public void CommitRotatedDeviceKeyPair(DeviceKeyInfo publicInfo, string privateKeyPkcs8Base64, int newVersion)
+    {
+        lock (_fileLock)
+        {
+            var env = _environmentProvider();
+            var existing = TryLoadLocalIdentity(env) ?? CreateNewLocalIdentity(env);
+            existing.DevicePrivateKeyPkcs8Base64 = privateKeyPkcs8Base64;
+            existing.DevicePublicKeySpkiBase64 = publicInfo.PublicKeySpkiBase64;
+            existing.DeviceKeyThumbprint = publicInfo.KeyThumbprint;
+            existing.DeviceKeyVersion = Math.Max(1, newVersion);
+            SaveLocalIdentity(existing);
+        }
+    }
+
+    public SignedDeviceRequest SignEdgeRequest(
+        string functionPath,
+        string action,
+        string stationId,
+        string machineId,
+        string rawUtf8Body,
+        long? timestampUnixSecondsOverride = null,
+        string? nonceOverride = null)
+    {
+        lock (_fileLock)
+        {
+            var env = _environmentProvider();
+            var existing = TryLoadLocalIdentity(env);
+            if (existing == null)
+            {
+                existing = CreateNewLocalIdentity(env);
+            }
+            else if (EnsureKeyPairInitialized(existing))
+            {
+                SaveLocalIdentity(existing);
+            }
+
+            return DeviceRequestSigner.SignRequest(
+                existing.DevicePrivateKeyPkcs8Base64,
+                Math.Max(1, existing.DeviceKeyVersion),
+                functionPath,
+                action,
+                stationId,
+                machineId,
+                rawUtf8Body,
+                timestampUnixSecondsOverride,
+                nonceOverride);
+        }
+    }
+
+    private static bool EnsureKeyPairInitialized(LocalInstallationIdentity identity)
+    {
+        if (!string.IsNullOrWhiteSpace(identity.DevicePrivateKeyPkcs8Base64) &&
+            !string.IsNullOrWhiteSpace(identity.DevicePublicKeySpkiBase64) &&
+            !string.IsNullOrWhiteSpace(identity.DeviceKeyThumbprint) &&
+            identity.DeviceKeyVersion >= 1)
+        {
+            return false;
+        }
+
+        var (privB64, pubInfo) = DeviceRequestSigner.GenerateKeyPair(Math.Max(1, identity.DeviceKeyVersion));
+        identity.DevicePrivateKeyPkcs8Base64 = privB64;
+        identity.DevicePublicKeySpkiBase64 = pubInfo.PublicKeySpkiBase64;
+        identity.DeviceKeyThumbprint = pubInfo.KeyThumbprint;
+        identity.DeviceKeyVersion = pubInfo.KeyVersion;
+        return true;
     }
 
     private LocalInstallationIdentity? TryLoadLocalIdentity(InstallationEnvironmentSnapshot env)
@@ -319,6 +431,7 @@ public sealed class InstallationIdentityProvider : IInstallationIdentityProvider
             MachineId = machineId,
             BindingDigest = ComputeBindingDigest(env, effectiveInstallId)
         };
+        EnsureKeyPairInitialized(identity);
         SaveLocalIdentity(identity);
         return identity;
     }

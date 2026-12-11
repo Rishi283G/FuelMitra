@@ -65,7 +65,7 @@ public class AppFeatureSetting
 
     /// <summary>
     /// Returns the single canonical source of truth for all default application feature definitions.
-    /// Total: 45 features (16 Manager, 15 Owner, 14 Global).
+    /// Total: 46 features (17 Manager, 15 Owner, 14 Global).
     /// </summary>
     public static List<AppFeatureSetting> GetCanonicalDefaults(DateTime? timestamp = null)
     {
@@ -73,7 +73,7 @@ public class AppFeatureSetting
         return new List<AppFeatureSetting>
         {
             // ───────────────────────────────────────────────
-            // MANAGER (ADMIN) FEATURES (16 items)
+            // MANAGER (ADMIN) FEATURES (17 items)
             // ───────────────────────────────────────────────
             new() { FeatureKey = "Admin_DsmEntry", TargetRole = "Manager", DisplayName = "DSM Entry", Category = "Operations", DisplayOrder = 1, IsEnabled = true, Description = "Physical nozzle meter readings, cash/digital remittances, and daily shift entries.", UpdatedAt = now },
             new() { FeatureKey = "Admin_OilDefDailyLog", TargetRole = "Manager", DisplayName = "Oil & DEF Daily Log", Category = "Operations", DisplayOrder = 2, IsEnabled = true, Description = "Daily logs and tracking for Lubricant Oils and DEF sales.", UpdatedAt = now },
@@ -91,6 +91,7 @@ public class AppFeatureSetting
             new() { FeatureKey = "Admin_Settings", TargetRole = "Manager", DisplayName = "Settings", Category = "General", DisplayOrder = 14, IsEnabled = true, Description = "General station preferences, fuel rates, printer settings, and local database management.", UpdatedAt = now },
             new() { FeatureKey = "Operations_CrossDsmQr", TargetRole = "Manager", DisplayName = "Cross-DSM QR Payments", Category = "Collections", DisplayOrder = 15, IsEnabled = true, Description = "Allow shift remittances to record QR payments accepted on behalf of other operators.", UpdatedAt = now },
             new() { FeatureKey = "Operations_PersonalLedger", TargetRole = "Manager", DisplayName = "Personal Ledger", Category = "Operations", DisplayOrder = 16, IsEnabled = true, Description = "Station personal drawing ledger and miscellaneous staff advances.", UpdatedAt = now },
+            new() { FeatureKey = "Operations_AllowManagerEditOpeningReadings", TargetRole = "Manager", DisplayName = "Allow Manager to Edit Opening Readings", Category = "Operations", DisplayOrder = 17, IsEnabled = false, Description = "Allow Manager users to manually edit nozzle Opening Readings in DSM Entry and Approval Queue; disabled keeps automatic shift continuity locked.", UpdatedAt = now },
 
             // ───────────────────────────────────────────────
             // OWNER FEATURES (15 items)

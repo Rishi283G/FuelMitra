@@ -141,9 +141,12 @@ public class AuthService
         }
     }
 
+    public event Action? LoggedOut;
+
     public void Logout()
     {
         _logger.Information("User {Username} logged out", CurrentUser?.Username);
         CurrentUser = null;
+        LoggedOut?.Invoke();
     }
 }

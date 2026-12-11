@@ -11,7 +11,7 @@
         Background="{DynamicResource MaterialDesign.Brush.Background}"
         TextElement.Foreground="{DynamicResource MaterialDesign.Brush.Foreground}"
         FontFamily="{materialDesign:MaterialDesignFont}"
-        Icon="pack://application:,,,/Resources/fuel-pump-icon.ico">
+        Icon="pack://application:,,,/FuelPro.UI;component/Resources/fuel-pump-icon.ico">
 
     <Window.Resources>
         <DataTemplate DataType="{x:Type vm:DsmEntryViewModel}">
@@ -369,10 +369,35 @@
                             <ColumnDefinition Width="Auto"/>
                         </Grid.ColumnDefinitions>
 
-                        <!-- Left: Station Name -->
+                        <!-- Left: Station Name & Workstation Role -->
                         <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
                             <materialDesign:PackIcon Kind="GasStation" Width="20" Height="20" Foreground="{DynamicResource MaterialDesign.Brush.Primary}" Margin="0,0,8,0"/>
                             <TextBlock Text="{Binding StationName}" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                            <Border CornerRadius="10" Padding="8,2" Margin="10,0,0,0" VerticalAlignment="Center"
+                                    ToolTip="{Binding WorkstationCapabilityBanner}">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="Background" Value="#E3F2FD"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsTertiaryReadOnly}" Value="True">
+                                                <Setter Property="Background" Value="#FFF3E0"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <TextBlock Text="{Binding WorkstationRoleDisplay}" FontSize="11" FontWeight="SemiBold">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="#1565C0"/>
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding IsTertiaryReadOnly}" Value="True">
+                                                    <Setter Property="Foreground" Value="#E65100"/>
+                                                </DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                            </Border>
                         </StackPanel>
 
                         <!-- Right: Sync status indicator & Force Sync button -->
@@ -385,6 +410,9 @@
                                             <DataTrigger Binding="{Binding SyncVisualState}" Value="Synced">
                                                 <Setter Property="Fill" Value="#4CAF50"/>
                                             </DataTrigger>
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Online">
+                                                <Setter Property="Fill" Value="#4CAF50"/>
+                                            </DataTrigger>
                                             <DataTrigger Binding="{Binding SyncVisualState}" Value="Syncing">
                                                 <Setter Property="Fill" Value="#FFEB3B"/>
                                             </DataTrigger>
@@ -394,10 +422,29 @@
                                             <DataTrigger Binding="{Binding SyncVisualState}" Value="Error">
                                                 <Setter Property="Fill" Value="#FF9800"/>
                                             </DataTrigger>
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Disabled">
+                                                <Setter Property="Fill" Value="#9E9E9E"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Revoked">
+                                                <Setter Property="Fill" Value="#D32F2F"/>
+                                            </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
                                 </Ellipse.Style>
                             </Ellipse>
+                            <Border Background="#FFF3E0" BorderBrush="#FFB74D" BorderThickness="1" CornerRadius="10" Padding="8,2" Margin="0,0,10,0" VerticalAlignment="Center">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsOfflineBannerVisible}" Value="True">
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <TextBlock Text="{Binding OfflineSyncBanner}" FontSize="11" FontWeight="SemiBold" Foreground="#E65100"/>
+                            </Border>
                             <TextBlock Text="{Binding SyncStatusText}" ToolTip="{Binding SyncStatusToolTip}" FontSize="12" FontWeight="Medium" VerticalAlignment="Center" Margin="0,0,16,0" Opacity="0.8" TextTrimming="CharacterEllipsis" TextWrapping="NoWrap" MaxWidth="260"/>
 
                             <Button Command="{Binding ForceSyncCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Height="32" Padding="12,0" Margin="0,0,8,0">

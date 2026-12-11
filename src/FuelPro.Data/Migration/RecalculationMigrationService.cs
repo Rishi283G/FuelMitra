@@ -35,7 +35,13 @@ public class AuditApprovedDataDto
 {
     public int DsmEntryId { get; set; }
     public int dsmEntryId { get; set; }
+    public string? DsmEntrySyncGuid { get; set; }
+    public string? dsmEntrySyncGuid { get; set; }
+    public List<AuditNozzleReadingDto>? Readings { get; set; }
+    public List<AuditNozzleReadingDto>? readings { get; set; }
     public int GetDsmEntryId() => DsmEntryId > 0 ? DsmEntryId : dsmEntryId;
+    public string? GetDsmEntrySyncGuid() => !string.IsNullOrWhiteSpace(DsmEntrySyncGuid) ? DsmEntrySyncGuid : dsmEntrySyncGuid;
+    public List<AuditNozzleReadingDto>? GetReadings() => Readings ?? readings;
 }
 
 public class RecalculationMigrationService
@@ -161,14 +167,16 @@ public class RecalculationMigrationService
                     continue;
 
                 int approvedEntryId = 0;
+                AuditApprovedDataDto? appObj = null;
                 try
                 {
-                    var appObj = JsonConvert.DeserializeObject<AuditApprovedDataDto>(audit.ApprovedDataJson);
+                    appObj = JsonConvert.DeserializeObject<AuditApprovedDataDto>(audit.ApprovedDataJson);
                     approvedEntryId = appObj?.GetDsmEntryId() ?? 0;
                 }
                 catch {}
 
-                if (approvedEntryId <= 0) continue;
+                string? approvedEntrySyncGuid = appObj?.GetDsmEntrySyncGuid();
+                if (approvedEntryId <= 0 && string.IsNullOrWhiteSpace(approvedEntrySyncGuid)) continue;
 
                 AuditOriginalDataDto? origObj = null;
                 try
@@ -177,7 +185,10 @@ public class RecalculationMigrationService
                 }
                 catch {}
 
-                var rawReadings = origObj?.Readings ?? origObj?.nozzleReadings;
+                var approvedReadings = appObj?.GetReadings();
+                var rawReadings = (approvedReadings != null && approvedReadings.Any())
+                    ? approvedReadings
+                    : (origObj?.Readings ?? origObj?.nozzleReadings);
                 if (rawReadings == null || !rawReadings.Any()) continue;
 
                 var expectedReadings = rawReadings
@@ -187,12 +198,31 @@ public class RecalculationMigrationService
 
                 if (!expectedReadings.Any()) continue;
 
-                // Find primary entry matching this audit by entry ID or matching DSM name and shift
-                var entry = await _dbContext.DsmEntries
-                    .Include(e => e.NozzleReadings)
-                    .Include(e => e.TestingEntries)
-                    .Include(e => e.Shift)
-                    .FirstOrDefaultAsync(e => e.DsmEntryId == approvedEntryId);
+                DsmEntry? entry = null;
+                if (!string.IsNullOrWhiteSpace(approvedEntrySyncGuid))
+                {
+                    var guidMap = await _dbContext.SyncIdMappings
+                        .AsNoTracking()
+                        .FirstOrDefaultAsync(m => m.TableName == "DsmEntries" && m.RemoteGuid == approvedEntrySyncGuid);
+                    if (guidMap != null)
+                    {
+                        entry = await _dbContext.DsmEntries
+                            .Include(e => e.NozzleReadings)
+                            .Include(e => e.TestingEntries)
+                            .Include(e => e.Shift)
+                            .FirstOrDefaultAsync(e => e.DsmEntryId == guidMap.LocalId);
+                    }
+                }
+
+                // Fallback to integer DsmEntryId only when no SyncGuid was recorded in ApprovedDataJson
+                if (entry == null && string.IsNullOrWhiteSpace(approvedEntrySyncGuid) && approvedEntryId > 0)
+                {
+                    entry = await _dbContext.DsmEntries
+                        .Include(e => e.NozzleReadings)
+                        .Include(e => e.TestingEntries)
+                        .Include(e => e.Shift)
+                        .FirstOrDefaultAsync(e => e.DsmEntryId == approvedEntryId);
+                }
 
                 if (entry == null) continue;
 
@@ -208,65 +238,185 @@ public class RecalculationMigrationService
 
                     if (realPrimary == null)
                     {
-                        // Convert entry to primary
-                        entry.ReconciledToPumpId = null;
-                        entry.PumpId = 1;
-                        entry.ConnectedPumpId = 2;
-                        realPrimary = entry;
+                        continue;
                     }
                     primaryEntry = realPrimary;
                 }
 
-                if (!primaryEntry.ConnectedPumpId.HasValue)
-                {
-                    primaryEntry.ConnectedPumpId = 2;
-                }
-
                 DateTime? shiftDate = primaryEntry.Shift?.ShiftDate ?? (primaryEntry.CreatedAt != default ? primaryEntry.CreatedAt.Date : (DateTime?)null);
 
-                // Look for slave entry linked to primaryEntry.DsmEntryId
-                DsmEntry? slaveEntry = await _dbContext.DsmEntries
-                    .Include(e => e.NozzleReadings)
-                    .Include(e => e.TestingEntries)
-                    .FirstOrDefaultAsync(e => e.ShiftId == primaryEntry.ShiftId
-                        && e.PumpId == primaryEntry.ConnectedPumpId.Value
-                        && e.ReconciledToPumpId == primaryEntry.DsmEntryId);
+                // Protect against cross-PC integer DsmEntryId collisions and post-approval manual edits.
+                var configuredPrimaryNozzlesPrecheck = shiftDate.HasValue
+                    ? (PumpConfiguration.GetNozzlesForPump(primaryEntry.PumpId, shiftDate.Value) ?? Array.Empty<int>())
+                    : Array.Empty<int>();
+                if (configuredPrimaryNozzlesPrecheck.Length > 0
+                    && !expectedReadings.Any(r => configuredPrimaryNozzlesPrecheck.Contains(r.NozzleId)))
+                {
+                    _logger.Warning(
+                        "Skipping startup nozzle heal for DsmEntry {EntryId} (Pump {PumpId}): audit nozzles do not match pump configuration (possible cross-PC ID mismatch).",
+                        primaryEntry.DsmEntryId, primaryEntry.PumpId);
+                    continue;
+                }
+
+                // Look for slave entry linked to primaryEntry.DsmEntryId if connected pump exists (or infer ONLY from audit nozzles)
+                int? effectiveConnectedPumpId = primaryEntry.ConnectedPumpId;
+                if (!effectiveConnectedPumpId.HasValue && shiftDate.HasValue)
+                {
+                    var foreignPumpIds = expectedReadings
+                        .Select(r => PumpConfiguration.GetPumpIdForNozzle(r.NozzleId, shiftDate.Value))
+                        .Where(p => p > 0 && p != primaryEntry.PumpId)
+                        .Distinct()
+                        .ToList();
+                    if (foreignPumpIds.Count == 1)
+                    {
+                        effectiveConnectedPumpId = foreignPumpIds[0];
+                    }
+                }
+
+                DsmEntry? slaveEntry = effectiveConnectedPumpId.HasValue
+                    ? await _dbContext.DsmEntries
+                        .Include(e => e.NozzleReadings)
+                        .Include(e => e.TestingEntries)
+                        .FirstOrDefaultAsync(e => e.ShiftId == primaryEntry.ShiftId
+                            && e.PumpId == effectiveConnectedPumpId.Value
+                            && e.ReconciledToPumpId == primaryEntry.DsmEntryId)
+                    : null;
+
+                if (audit.ApprovedAt != default)
+                {
+                    static DateTime ToUtcComparable(DateTime dt) => dt.Kind == DateTimeKind.Utc
+                        ? dt
+                        : DateTime.SpecifyKind(dt, DateTimeKind.Local).ToUniversalTime();
+
+                    var approvedUtc = ToUtcComparable(audit.ApprovedAt);
+                    var primaryUpdatedUtc = primaryEntry.UpdatedAt != default
+                        ? ToUtcComparable(primaryEntry.UpdatedAt)
+                        : DateTime.MinValue;
+                    var slaveUpdatedUtc = slaveEntry != null && slaveEntry.UpdatedAt != default
+                        ? ToUtcComparable(slaveEntry.UpdatedAt)
+                        : DateTime.MinValue;
+                    if (primaryUpdatedUtc > approvedUtc.AddSeconds(2) || slaveUpdatedUtc > approvedUtc.AddSeconds(2))
+                    {
+                        _logger.Information(
+                            "Skipping startup nozzle heal for DsmEntry {EntryId}: entry was edited after approval (EntryUpdated={Updated:o}, ApprovedAt={Approved:o}).",
+                            primaryEntry.DsmEntryId, primaryUpdatedUtc, approvedUtc);
+                        continue;
+                    }
+                }
+
+                // Skip entries already explicitly repaired by DsmHistoricalIntegrityService so older snapshots cannot undo repairs.
+                var repairMarkerKey = !string.IsNullOrWhiteSpace(approvedEntrySyncGuid)
+                    ? $"HistoricalIntegrityRepaired.DsmEntry:{approvedEntrySyncGuid.Trim()}"
+                    : $"HistoricalIntegrityRepaired.DsmEntryId:{primaryEntry.DsmEntryId}";
+                bool isHistoricalRepairLocked = await _dbContext.AppMeta.AsNoTracking()
+                    .AnyAsync(m => m.Key == repairMarkerKey
+                        || m.Key == $"HistoricalIntegrityRepaired.DsmEntryId:{primaryEntry.DsmEntryId}");
+                if (isHistoricalRepairLocked)
+                {
+                    _logger.Information(
+                        "Skipping startup nozzle heal for DsmEntry {EntryId}: protected by historical integrity repair marker.",
+                        primaryEntry.DsmEntryId);
+                    continue;
+                }
+
+                // Respect any deleted/tombstoned NozzleReadings for nozzles in this audit so startup heal never resurrects deleted foreign/duplicate nozzles.
+                var localNrGuids = await _dbContext.SyncIdMappings.AsNoTracking()
+                    .Where(m => m.TableName == "NozzleReadings")
+                    .ToListAsync();
+                bool hasNozzleTombstoneForEntry = false;
+                if (primaryEntry.NozzleReadings != null)
+                {
+                    var nrIds = primaryEntry.NozzleReadings.Select(n => n.NozzleReadingId).ToHashSet();
+                    var nrGuids = localNrGuids.Where(m => nrIds.Contains(m.LocalId)).Select(m => m.RemoteGuid).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                    if (nrGuids.Count > 0)
+                    {
+                        hasNozzleTombstoneForEntry = await _dbContext.SyncTombstones.AsNoTracking()
+                            .AnyAsync(t => t.TableName == "NozzleReadings" && nrGuids.Contains(t.RecordGuid));
+                    }
+                }
+                if (hasNozzleTombstoneForEntry)
+                {
+                    continue;
+                }
 
                 bool nozzleReadingsHealed = false;
                 bool slaveEntryCreated = false;
                 bool slaveLinkRepaired = false;
 
-                // If slave entry missing or incorrectly linked, repair link or create it
-                if (slaveEntry == null)
+                // If slave entry missing or incorrectly linked, repair link or create it safely
+                if (slaveEntry == null && effectiveConnectedPumpId.HasValue)
                 {
-                    var connNozzles = PumpConfiguration.GetNozzlesForPump(primaryEntry.ConnectedPumpId.Value, shiftDate);
-                    var targetNozzleIds = connNozzles != null && connNozzles.Length > 0 ? connNozzles : (primaryEntry.ConnectedPumpId.Value == 2 ? new int[] { 2, 4 } : Array.Empty<int>());
+                    var connNozzles = PumpConfiguration.GetNozzlesForPump(effectiveConnectedPumpId.Value, shiftDate);
+                    var targetNozzleIds = connNozzles != null && connNozzles.Length > 0 ? connNozzles : (effectiveConnectedPumpId.Value == 2 ? new int[] { 2, 4 } : Array.Empty<int>());
 
                     var connReadings = expectedReadings.Where(r => targetNozzleIds.Contains(r.NozzleId)).ToList();
                     if (connReadings.Any())
                     {
-                        // Check if there is an unlinked/mismatched slave entry we can re-assign
-                        slaveEntry = await _dbContext.DsmEntries
+                        var primaryIdsInShift = await _dbContext.DsmEntries
+                            .AsNoTracking()
+                            .Where(e => e.ShiftId == primaryEntry.ShiftId && !e.ReconciledToPumpId.HasValue)
+                            .Select(e => e.DsmEntryId)
+                            .ToListAsync();
+                        var primaryIdSetInShift = primaryIdsInShift.ToHashSet();
+
+                        var competingPrimaryCount = await _dbContext.DsmEntries
+                            .AsNoTracking()
+                            .CountAsync(e => e.ShiftId == primaryEntry.ShiftId
+                                && !e.ReconciledToPumpId.HasValue
+                                && e.PumpId == primaryEntry.PumpId
+                                && e.DsmName.ToLower() == primaryEntry.DsmName.ToLower());
+
+                        var candidateSlaves = await _dbContext.DsmEntries
                             .Include(e => e.NozzleReadings)
                             .Include(e => e.TestingEntries)
-                            .FirstOrDefaultAsync(e => e.ShiftId == primaryEntry.ShiftId
-                                && e.PumpId == primaryEntry.ConnectedPumpId.Value
+                            .Where(e => e.ShiftId == primaryEntry.ShiftId
+                                && e.PumpId == effectiveConnectedPumpId.Value
                                 && e.ReconciledToPumpId.HasValue
-                                && e.DsmName.ToLower() == primaryEntry.DsmName.ToLower());
+                                && e.DsmName.ToLower() == primaryEntry.DsmName.ToLower())
+                            .ToListAsync();
+
+                        var unownedCandidates = candidateSlaves
+                            .Where(e => !primaryIdSetInShift.Contains(e.ReconciledToPumpId!.Value))
+                            .ToList();
+                        var ownedByCompetingPrimary = candidateSlaves
+                            .Where(e => primaryIdSetInShift.Contains(e.ReconciledToPumpId!.Value) && e.ReconciledToPumpId.Value != primaryEntry.DsmEntryId)
+                            .ToList();
+
+                        if (competingPrimaryCount > 1 || unownedCandidates.Count > 1 || (unownedCandidates.Count == 0 && ownedByCompetingPrimary.Count > 0))
+                        {
+                            _logger.Warning(
+                                "Ambiguous primary/slave DsmEntry ownership in ShiftId={ShiftId} for PrimaryEntryId={PrimaryId} (PumpId={PumpId}, ConnectedPumpId={ConnPumpId}, DsmName={DsmName}, CompetingPrimaries={PrimaryCount}, OwnedSlaves={OwnedCount}, UnownedCandidates={UnownedCount}). Skipping automatic slave re-link or creation.",
+                                primaryEntry.ShiftId, primaryEntry.DsmEntryId, primaryEntry.PumpId, effectiveConnectedPumpId.Value, primaryEntry.DsmName,
+                                competingPrimaryCount, ownedByCompetingPrimary.Count, unownedCandidates.Count);
+                            continue;
+                        }
+
+                        // Re-assign only an unambiguously unowned/orphan slave entry
+                        slaveEntry = unownedCandidates.FirstOrDefault();
+
+                        if (!primaryEntry.ConnectedPumpId.HasValue)
+                        {
+                            primaryEntry.ConnectedPumpId = effectiveConnectedPumpId.Value;
+                            _dbContext.Entry(primaryEntry).State = EntityState.Modified;
+                        }
 
                         if (slaveEntry != null)
                         {
-                            slaveEntry.ReconciledToPumpId = primaryEntry.DsmEntryId;
-                            _dbContext.Entry(slaveEntry).State = EntityState.Modified;
-                            slaveLinkRepaired = true;
-                            anyRepaired = true;
+                            if (slaveEntry.ReconciledToPumpId != primaryEntry.DsmEntryId)
+                            {
+                                slaveEntry.ReconciledToPumpId = primaryEntry.DsmEntryId;
+                                slaveEntry.UpdatedAt = DateTime.Now;
+                                _dbContext.Entry(slaveEntry).State = EntityState.Modified;
+                                slaveLinkRepaired = true;
+                                anyRepaired = true;
+                            }
                         }
                         else
                         {
                             slaveEntry = new DsmEntry
                             {
                                 ShiftId = primaryEntry.ShiftId,
-                                PumpId = primaryEntry.ConnectedPumpId.Value,
+                                PumpId = effectiveConnectedPumpId.Value,
                                 ReconciledToPumpId = primaryEntry.DsmEntryId,
                                 DsmName = primaryEntry.DsmName,
                                 GrossSales = 0m,
@@ -325,11 +475,13 @@ public class RecalculationMigrationService
                             }
                         }
                         slaveEntry.GrossSales = (decimal)slaveEntry.NozzleReadings.Sum(r => r.Amount);
+                        slaveEntry.UpdatedAt = DateTime.Now;
                         await _dbContext.SaveChangesAsync();
                     }
                 }
 
                 bool slaveHealed = false;
+                bool primaryNozzlesHealed = false;
 
                 // Fix slave entry readings if slave exists
                 if (slaveEntry != null && slaveEntry.NozzleReadings != null)
@@ -351,13 +503,23 @@ public class RecalculationMigrationService
                             }
                         }
                     }
+                    if (slaveHealed)
+                    {
+                        slaveEntry.UpdatedAt = DateTime.Now;
+                    }
                 }
 
-                // Fix primary entry readings
+                // Fix primary entry readings (strictly within primaryEntry's own physical pump)
                 if (primaryEntry.NozzleReadings != null)
                 {
                     foreach (var pReading in primaryEntry.NozzleReadings)
                     {
+                        int nrPump = shiftDate.HasValue
+                            ? PumpConfiguration.GetPumpIdForNozzle(pReading.NozzleNumber, shiftDate.Value)
+                            : 0;
+                        if (nrPump > 0 && nrPump != primaryEntry.PumpId)
+                            continue;
+
                         var exp = expectedReadings.FirstOrDefault(x => x.NozzleId == pReading.NozzleNumber);
                         if (exp.NozzleId > 0)
                         {
@@ -367,6 +529,7 @@ public class RecalculationMigrationService
                                 pReading.ClosingReading = exp.Closing;
                                 pReading.SaleLitres = pReading.ClosingReading - pReading.OpeningReading;
                                 pReading.Amount = pReading.SaleLitres * pReading.Rate;
+                                primaryNozzlesHealed = true;
                                 nozzleReadingsHealed = true;
                                 anyRepaired = true;
                             }
@@ -379,8 +542,8 @@ public class RecalculationMigrationService
                     ? (PumpConfiguration.GetNozzlesForPump(primaryEntry.PumpId, shiftDate.Value) ?? Array.Empty<int>())
                     : Array.Empty<int>();
 
-                int[] configuredSlaveNozzles = (shiftDate.HasValue && primaryEntry.ConnectedPumpId.HasValue)
-                    ? (PumpConfiguration.GetNozzlesForPump(primaryEntry.ConnectedPumpId.Value, shiftDate.Value) ?? Array.Empty<int>())
+                int[] configuredSlaveNozzles = (shiftDate.HasValue && effectiveConnectedPumpId.HasValue)
+                    ? (PumpConfiguration.GetNozzlesForPump(effectiveConnectedPumpId.Value, shiftDate.Value) ?? Array.Empty<int>())
                     : Array.Empty<int>();
 
                 var auditNozzleIds = expectedReadings.Select(r => r.NozzleId).ToList();
@@ -394,7 +557,7 @@ public class RecalculationMigrationService
 
                 var auditSlaveIds = auditNozzleIds.Where(id => configuredSlaveNozzles.Contains(id)).Distinct().ToList();
                 bool auditSlaveExact = !auditHasDuplicates 
-                    && (!primaryEntry.ConnectedPumpId.HasValue || (configuredSlaveNozzles.Length > 0 && auditSlaveIds.Count == configuredSlaveNozzles.Length && configuredSlaveNozzles.All(id => auditSlaveIds.Contains(id))));
+                    && (!effectiveConnectedPumpId.HasValue || (configuredSlaveNozzles.Length > 0 && auditSlaveIds.Count == configuredSlaveNozzles.Length && configuredSlaveNozzles.All(id => auditSlaveIds.Contains(id))));
 
                 var allConfiguredNozzles = configuredPrimaryNozzles.Concat(configuredSlaveNozzles).ToHashSet();
                 bool auditHasUnexpected = auditNozzleIds.Any(id => !allConfiguredNozzles.Contains(id));
@@ -409,7 +572,7 @@ public class RecalculationMigrationService
 
                 bool slaveValidAndComplete = true;
                 List<NozzleReading> actualSlaveNozzles = new();
-                if (primaryEntry.ConnectedPumpId.HasValue)
+                if (effectiveConnectedPumpId.HasValue)
                 {
                     actualSlaveNozzles = slaveEntry?.NozzleReadings?.ToList() ?? new List<NozzleReading>();
                     bool slaveHasDuplicates = actualSlaveNozzles.GroupBy(n => n.NozzleNumber).Any(g => g.Count() > 1);
@@ -422,7 +585,7 @@ public class RecalculationMigrationService
 
                 bool hasCompleteNozzleData = shiftDate.HasValue
                     && configuredPrimaryNozzles.Length > 0
-                    && (!primaryEntry.ConnectedPumpId.HasValue || (configuredSlaveNozzles.Length > 0 && !configuredPrimaryNozzles.Intersect(configuredSlaveNozzles).Any()))
+                    && (!effectiveConnectedPumpId.HasValue || (configuredSlaveNozzles.Length > 0 && !configuredPrimaryNozzles.Intersect(configuredSlaveNozzles).Any()))
                     && !auditHasDuplicates
                     && auditPrimaryExact
                     && auditSlaveExact
@@ -431,7 +594,7 @@ public class RecalculationMigrationService
                     && slaveValidAndComplete;
 
                 decimal primaryGross = hasCompleteNozzleData ? (decimal)actualPrimaryNozzles.Sum(n => n.Amount) : 0m;
-                decimal slaveGross = (hasCompleteNozzleData && primaryEntry.ConnectedPumpId.HasValue) ? (decimal)actualSlaveNozzles.Sum(n => n.Amount) : 0m;
+                decimal slaveGross = (hasCompleteNozzleData && effectiveConnectedPumpId.HasValue) ? (decimal)actualSlaveNozzles.Sum(n => n.Amount) : 0m;
                 decimal combinedNozzleGross = primaryGross + slaveGross;
 
                 bool grossDiscrepancy = hasCompleteNozzleData && Math.Abs(primaryEntry.GrossSales - combinedNozzleGross) > 0.01m;
@@ -439,19 +602,23 @@ public class RecalculationMigrationService
                 if (!hasCompleteNozzleData)
                 {
                     _logger.Warning("Incomplete nozzle dataset for approved entry {EntryId} (ShiftDate: {ShiftDate}, Pump: {PumpId}, ConnectedPump: {ConnectedPumpId}). Skipping financial recalculation.",
-                        primaryEntry.DsmEntryId, shiftDate, primaryEntry.PumpId, primaryEntry.ConnectedPumpId);
+                        primaryEntry.DsmEntryId, shiftDate, primaryEntry.PumpId, effectiveConnectedPumpId);
                 }
 
                 if (hasCompleteNozzleData && (nozzleReadingsHealed || slaveEntryCreated || grossDiscrepancy))
                 {
                     if (slaveEntry != null && (slaveHealed || slaveEntryCreated))
                     {
-                        slaveEntry.GrossSales = slaveGross;
-                        slaveEntry.Mismatch = 0m;
-                        _dbContext.Entry(slaveEntry).State = EntityState.Modified;
+                        bool slaveTotalsChanged = Math.Abs(slaveEntry.GrossSales - slaveGross) > 0.01m || Math.Abs(slaveEntry.Mismatch) > 0.01m;
+                        if (slaveTotalsChanged)
+                        {
+                            slaveEntry.GrossSales = slaveGross;
+                            slaveEntry.Mismatch = 0m;
+                            slaveEntry.UpdatedAt = DateTime.Now;
+                            _dbContext.Entry(slaveEntry).State = EntityState.Modified;
+                            anyRepaired = true;
+                        }
                     }
-
-                    primaryEntry.GrossSales = combinedNozzleGross;
 
                     // Aggregate testing entries across primary and slave exactly once
                     var groupTestingList = new List<TestingEntry>();
@@ -472,10 +639,19 @@ public class RecalculationMigrationService
                     }
 
                     decimal groupTesting = (decimal)groupTestingList.Sum(t => t.Amount);
-                    decimal netSales = primaryEntry.GrossSales - groupTesting;
-                    primaryEntry.Mismatch = primaryEntry.TotalCollection - netSales;
-                    _dbContext.Entry(primaryEntry).State = EntityState.Modified;
-                    anyRepaired = true;
+                    decimal netSales = combinedNozzleGross - groupTesting;
+                    decimal newMismatch = primaryEntry.TotalCollection - netSales;
+                    bool primaryTotalsChanged = Math.Abs(primaryEntry.GrossSales - combinedNozzleGross) > 0.01m
+                        || Math.Abs(primaryEntry.Mismatch - newMismatch) > 0.01m;
+
+                    if (primaryTotalsChanged || primaryNozzlesHealed)
+                    {
+                        primaryEntry.GrossSales = combinedNozzleGross;
+                        primaryEntry.Mismatch = newMismatch;
+                        primaryEntry.UpdatedAt = DateTime.Now;
+                        _dbContext.Entry(primaryEntry).State = EntityState.Modified;
+                        anyRepaired = true;
+                    }
                 }
             }
 

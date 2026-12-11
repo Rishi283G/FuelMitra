@@ -130,10 +130,10 @@ public class MultiComputerArchitectureTests : IDisposable
     {
         var handler = new MockHttpMessageHandler((req) =>
         {
-            if (req.RequestUri!.ToString().Contains("rpc/redeem_station_pairing_code"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/station-device-admin"))
             {
                 var rpcResult = new { success = false, error = "This pairing code has expired. Please generate a new code on the primary PC." };
-                return new HttpResponseMessage(HttpStatusCode.OK)
+                return new HttpResponseMessage(HttpStatusCode.BadRequest)
                 {
                     Content = new StringContent(JsonConvert.SerializeObject(rpcResult), Encoding.UTF8, "application/json")
                 };
@@ -146,6 +146,13 @@ public class MultiComputerArchitectureTests : IDisposable
         subClient.Configure("https://mock.supabase.co", "key");
         var sp = CreateServiceProvider();
         var configService = new SyncConfigService(sp);
+        await configService.SaveSettingsAsync(new SyncSettings
+        {
+            StationId = "TEST-STATION",
+            MachineId = "REVOKED-MACHINE-ID",
+            SupabaseUrl = "https://mock.supabase.co",
+            SupabaseApiKey = "key"
+        });
         var pairingService = new StationPairingService(configService, subClient);
 
         var result = await pairingService.RedeemPairingCodeAsync("PYRO-ABCD-2345", "Office-PC-2", "https://mock.supabase.co", "key");
@@ -159,10 +166,10 @@ public class MultiComputerArchitectureTests : IDisposable
     {
         var handler = new MockHttpMessageHandler((req) =>
         {
-            if (req.RequestUri!.ToString().Contains("rpc/redeem_station_pairing_code"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/station-device-admin"))
             {
                 var rpcResult = new { success = false, error = "This pairing code has already been used. Please generate a new code on the primary PC." };
-                return new HttpResponseMessage(HttpStatusCode.OK)
+                return new HttpResponseMessage(HttpStatusCode.BadRequest)
                 {
                     Content = new StringContent(JsonConvert.SerializeObject(rpcResult), Encoding.UTF8, "application/json")
                 };
@@ -175,6 +182,13 @@ public class MultiComputerArchitectureTests : IDisposable
         subClient.Configure("https://mock.supabase.co", "key");
         var sp = CreateServiceProvider();
         var configService = new SyncConfigService(sp);
+        await configService.SaveSettingsAsync(new SyncSettings
+        {
+            StationId = "TEST-STATION",
+            MachineId = "REVOKED-MACHINE-ID",
+            SupabaseUrl = "https://mock.supabase.co",
+            SupabaseApiKey = "key"
+        });
         var pairingService = new StationPairingService(configService, subClient);
 
         var result = await pairingService.RedeemPairingCodeAsync("PYRO-WXYZ-6789", "Office-PC-3", "https://mock.supabase.co", "key");
@@ -198,9 +212,16 @@ public class MultiComputerArchitectureTests : IDisposable
 
         var handler = new MockHttpMessageHandler((req) =>
         {
-            if (req.RequestUri!.ToString().Contains("StationDevices"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/station-device-admin"))
             {
-                var json = JsonConvert.SerializeObject(new[] { revokedDevice });
+                var json = JsonConvert.SerializeObject(new
+                {
+                    success = true,
+                    registered = true,
+                    is_authorized = false,
+                    role = "Secondary",
+                    revocation_reason = "Decommissioned machine"
+                });
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent(json, Encoding.UTF8, "application/json")
@@ -214,6 +235,13 @@ public class MultiComputerArchitectureTests : IDisposable
         subClient.Configure("https://mock.supabase.co", "key");
         var sp = CreateServiceProvider();
         var configService = new SyncConfigService(sp);
+        await configService.SaveSettingsAsync(new SyncSettings
+        {
+            StationId = "TEST-STATION",
+            MachineId = "REVOKED-MACHINE-ID",
+            SupabaseUrl = "https://mock.supabase.co",
+            SupabaseApiKey = "key"
+        });
         var pairingService = new StationPairingService(configService, subClient);
 
         var (isAuth, reason) = await pairingService.CheckDeviceAuthorizationAsync("TEST-STATION", "REVOKED-MACHINE-ID");
@@ -284,9 +312,16 @@ public class MultiComputerArchitectureTests : IDisposable
 
         var handler = new MockHttpMessageHandler((req) =>
         {
-            if (req.RequestUri!.ToString().Contains("StationDevices"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/station-device-admin"))
             {
-                var json = JsonConvert.SerializeObject(new[] { revokedDevice });
+                var json = JsonConvert.SerializeObject(new
+                {
+                    success = true,
+                    registered = true,
+                    is_authorized = false,
+                    role = "Secondary",
+                    revocation_reason = "Decommissioned by Owner"
+                });
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
                     Content = new StringContent(json, Encoding.UTF8, "application/json")
@@ -520,10 +555,9 @@ public class MultiComputerArchitectureTests : IDisposable
         // Supabase returns 200 OK with empty array representation (0 updated rows due to status != Pending).
         var handler = new MockHttpMessageHandler((req) =>
         {
-            // RPC endpoint returns conflict
-            if (req.RequestUri!.ToString().Contains("rpc/claim_dsm_submission") || req.RequestUri!.ToString().Contains("rpc/approve_dsm_submission"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/dsm-submission-admin"))
             {
-                return new HttpResponseMessage(HttpStatusCode.OK)
+                return new HttpResponseMessage(HttpStatusCode.Conflict)
                 {
                     Content = new StringContent(JsonConvert.SerializeObject(new
                     {
@@ -534,7 +568,6 @@ public class MultiComputerArchitectureTests : IDisposable
                 };
             }
 
-            // Fallback for non-RPC requests
             return new HttpResponseMessage(HttpStatusCode.OK)
             {
                 Content = new StringContent("[]", Encoding.UTF8, "application/json")
@@ -591,12 +624,19 @@ public class MultiComputerArchitectureTests : IDisposable
         subClient.Configure("https://mock.supabase.co", "anon-key");
         var sp = CreateServiceProvider();
         var configService = new SyncConfigService(sp);
+        await configService.SaveSettingsAsync(new SyncSettings
+        {
+            StationId = "TEST-STATION",
+            MachineId = "REVOKED-MACHINE-ID",
+            SupabaseUrl = "https://mock.supabase.co",
+            SupabaseApiKey = "key"
+        });
         var pairingService = new StationPairingService(configService, subClient);
 
         var result = await pairingService.RedeemPairingCodeAsync("PYRO-TEST-CODE", "Client-PC", "https://mock.supabase.co", "anon-key");
 
         Assert.False(result.Success);
-        Assert.Contains("redeem_station_pairing_code", result.Error);
+        Assert.Contains("station-device-admin", result.Error);
         Assert.False(queriedDirectTable, "Security guarantee violated: StationPairingCodes table was queried directly without RPC protection!");
     }
 
@@ -605,10 +645,10 @@ public class MultiComputerArchitectureTests : IDisposable
     {
         var handler = new MockHttpMessageHandler((req) =>
         {
-            if (req.RequestUri!.ToString().Contains("rpc/redeem_station_pairing_code"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/station-device-admin"))
             {
                 var rpcResult = new { success = false, error = "Rate limit exceeded: Too many failed pairing attempts. Please wait 10 minutes before retrying." };
-                return new HttpResponseMessage(HttpStatusCode.OK)
+                return new HttpResponseMessage(HttpStatusCode.TooManyRequests)
                 {
                     Content = new StringContent(JsonConvert.SerializeObject(rpcResult), Encoding.UTF8, "application/json")
                 };
@@ -621,6 +661,13 @@ public class MultiComputerArchitectureTests : IDisposable
         subClient.Configure("https://mock.supabase.co", "anon-key");
         var sp = CreateServiceProvider();
         var configService = new SyncConfigService(sp);
+        await configService.SaveSettingsAsync(new SyncSettings
+        {
+            StationId = "TEST-STATION",
+            MachineId = "REVOKED-MACHINE-ID",
+            SupabaseUrl = "https://mock.supabase.co",
+            SupabaseApiKey = "key"
+        });
         var pairingService = new StationPairingService(configService, subClient);
 
         var result = await pairingService.RedeemPairingCodeAsync("PYRO-RATE-TEST", "Client-PC", "https://mock.supabase.co", "anon-key");
@@ -637,21 +684,24 @@ public class MultiComputerArchitectureTests : IDisposable
         var subId = Guid.NewGuid();
         var handler = new MockHttpMessageHandler((req) =>
         {
-            if (req.RequestUri!.ToString().Contains("rpc/claim_dsm_submission"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/dsm-submission-admin"))
             {
-                var claimResult = new { success = true, message = "Claimed successfully" };
-                return new HttpResponseMessage(HttpStatusCode.OK)
+                var body = req.Content?.ReadAsStringAsync().GetAwaiter().GetResult() ?? "{}";
+                var action = Newtonsoft.Json.Linq.JObject.Parse(body)["action"]?.ToString();
+                if (action == "claim")
                 {
-                    Content = new StringContent(JsonConvert.SerializeObject(claimResult), Encoding.UTF8, "application/json")
-                };
-            }
-            if (req.RequestUri!.ToString().Contains("rpc/complete_dsm_approval"))
-            {
-                var compResult = new { success = true, message = "Completed successfully" };
-                return new HttpResponseMessage(HttpStatusCode.OK)
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(JsonConvert.SerializeObject(new { success = true, message = "Claimed successfully", claim_token = "tok", claim_version = 1 }), Encoding.UTF8, "application/json")
+                    };
+                }
+                if (action == "complete")
                 {
-                    Content = new StringContent(JsonConvert.SerializeObject(compResult), Encoding.UTF8, "application/json")
-                };
+                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(JsonConvert.SerializeObject(new { success = true, message = "Completed successfully" }), Encoding.UTF8, "application/json")
+                    };
+                }
             }
             return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") };
         });
@@ -708,7 +758,7 @@ public class MultiComputerArchitectureTests : IDisposable
         bool completeCalled = false;
         var handler = new MockHttpMessageHandler((req) =>
         {
-            if (req.RequestUri!.ToString().Contains("rpc/complete_dsm_approval"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/dsm-submission-admin"))
             {
                 completeCalled = true;
                 return new HttpResponseMessage(HttpStatusCode.OK)
@@ -822,9 +872,9 @@ public class MultiComputerArchitectureTests : IDisposable
         var subId = Guid.NewGuid();
         var handler = new MockHttpMessageHandler((req) =>
         {
-            if (req.RequestUri!.ToString().Contains("rpc/renew_dsm_lease"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/dsm-submission-admin"))
             {
-                return new HttpResponseMessage(HttpStatusCode.OK)
+                return new HttpResponseMessage(HttpStatusCode.Conflict)
                 {
                     Content = new StringContent(JsonConvert.SerializeObject(new
                     {
@@ -850,9 +900,9 @@ public class MultiComputerArchitectureTests : IDisposable
         var subId = Guid.NewGuid();
         var handler = new MockHttpMessageHandler((req) =>
         {
-            if (req.RequestUri!.ToString().Contains("rpc/complete_dsm_approval"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/dsm-submission-admin"))
             {
-                return new HttpResponseMessage(HttpStatusCode.OK)
+                return new HttpResponseMessage(HttpStatusCode.Conflict)
                 {
                     Content = new StringContent(JsonConvert.SerializeObject(new
                     {
@@ -878,9 +928,9 @@ public class MultiComputerArchitectureTests : IDisposable
         var subId = Guid.NewGuid();
         var handler = new MockHttpMessageHandler((req) =>
         {
-            if (req.RequestUri!.ToString().Contains("rpc/complete_dsm_approval"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/dsm-submission-admin"))
             {
-                return new HttpResponseMessage(HttpStatusCode.OK)
+                return new HttpResponseMessage(HttpStatusCode.Conflict)
                 {
                     Content = new StringContent(JsonConvert.SerializeObject(new
                     {
@@ -911,7 +961,7 @@ public class MultiComputerArchitectureTests : IDisposable
         int step = 0;
         var handler = new MockHttpMessageHandler((req) =>
         {
-            if (req.RequestUri!.ToString().Contains("rpc/renew_dsm_lease"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/dsm-submission-admin"))
             {
                 step++;
                 if (step == 1)
@@ -925,7 +975,7 @@ public class MultiComputerArchitectureTests : IDisposable
                 else
                 {
                     // PC A attempts renewal after PC B reclaimed -> Fencing violation!
-                    return new HttpResponseMessage(HttpStatusCode.OK)
+                    return new HttpResponseMessage(HttpStatusCode.Conflict)
                     {
                         Content = new StringContent(JsonConvert.SerializeObject(new
                         {
@@ -1088,7 +1138,7 @@ public class MultiComputerArchitectureTests : IDisposable
         var subId = Guid.NewGuid();
         var handler = new MockHttpMessageHandler((req) =>
         {
-            if (req.RequestUri!.ToString().Contains("rpc/complete_dsm_approval"))
+            if (req.RequestUri!.ToString().Contains("functions/v1/dsm-submission-admin"))
             {
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {

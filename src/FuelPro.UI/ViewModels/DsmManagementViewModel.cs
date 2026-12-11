@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
+using System.IO;
 using System.Linq;
+using System.Net.Http;
+using System.Net.Sockets;
 using System.Threading.Tasks;
 using System.Windows;
 using CommunityToolkit.Mvvm.ComponentModel;
@@ -11,6 +14,7 @@ using FuelPro.Core.Models;
 using FuelPro.Core.Services;
 using FuelPro.Data;
 using FuelPro.Sync;
+using FuelPro.Sync.Security;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using Serilog;
@@ -38,10 +42,13 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
     private readonly DsmAuthAdminService _authAdminService;
     private readonly ILogger _logger = Log.ForContext<DsmManagementViewModel>();
     private readonly Action _profileChangedHandler;
+    private readonly AuthService? _authService;
+    private readonly Action? _loggedOutHandler;
     private int _activeLoadSequence;
     private int _activeAssignmentSyncSequence;
     private int? _selectedDsmUserId;
     private bool _isRefreshingDsmOptions;
+    private bool _isSelfRaisingProfileChange;
     private bool _disposed;
 
     // DSM Accounts
@@ -51,7 +58,16 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _newEmail = "";
     [ObservableProperty] private string _newMobileNumber = "";
     [ObservableProperty] private string _newPassword = "";
-    [ObservableProperty] private string _accountStatusMessage = "";
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(AccountStatusForeground))]
+    private string _accountStatusMessage = "";
+    public string AccountStatusForeground =>
+        string.IsNullOrWhiteSpace(AccountStatusMessage) ? "#37474F"
+        : AccountStatusMessage.StartsWith("✅", StringComparison.Ordinal) ? "#2E7D32"
+        : (AccountStatusMessage.StartsWith("ℹ️", StringComparison.Ordinal) ||
+           AccountStatusMessage.StartsWith("⏳", StringComparison.Ordinal) ||
+           AccountStatusMessage.StartsWith("⚠️", StringComparison.Ordinal)) ? "#E65100"
+        : "#D32F2F";
     [ObservableProperty] private bool _isCreatingAccount;
     [ObservableProperty] private bool _isEditingUser;
     [ObservableProperty] private DsmUser? _editingUser;
@@ -60,7 +76,7 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _editingMobileNumber = "";
     [ObservableProperty] private string _editingEmail = "";
 
-    // Password Editing (Locked by default, unlocked with Admin/Manager PIN)
+    // Password Editing (Locked by default, unlocked with Admin/Manager/Owner PIN)
     [ObservableProperty] private bool _isPasswordEditUnlocked;
     [ObservableProperty] private string _adminUnlockPin = "";
     [ObservableProperty] private string _editingNewPassword = "";
@@ -98,9 +114,14 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
     [ObservableProperty] private int? _nozzleConfigPumpId;
     [ObservableProperty] private string _nozzleConfigStatusMessage = "";
 
-    public DsmManagementViewModel()
+    public DsmManagementViewModel() : this(App.Services)
     {
-        _serviceProvider = App.Services;
+    }
+
+    [ActivatorUtilitiesConstructor]
+    public DsmManagementViewModel(IServiceProvider? serviceProvider)
+    {
+        _serviceProvider = serviceProvider ?? App.Services;
         _authAdminService = _serviceProvider.GetRequiredService<DsmAuthAdminService>();
         _supabaseDsmService = _serviceProvider.GetRequiredService<SupabaseDsmService>();
 
@@ -108,7 +129,7 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
 
         _profileChangedHandler = () =>
         {
-            if (_disposed) return;
+            if (_disposed || _isSelfRaisingProfileChange) return;
             var dispatcher = Application.Current?.Dispatcher;
             if (dispatcher != null && !dispatcher.CheckAccess())
             {
@@ -120,6 +141,13 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
             }
         };
         FuelPro.Core.Services.DsmEntryService.DsmProfileChanged += _profileChangedHandler;
+
+        _authService = _serviceProvider.GetService<AuthService>();
+        if (_authService != null)
+        {
+            _loggedOutHandler = ResetSessionUnlockState;
+            _authService.LoggedOut += _loggedOutHandler;
+        }
 
         _ = LoadDataAsync();
         _ = LoadAllNozzleConfigsAsync();
@@ -217,7 +245,7 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
         {
             using var context = _serviceProvider.GetRequiredService<FuelProDbContext>();
 
-            // Load DsmUsers
+            // Load DsmUsers (preserving any pending offline cloud-auth provisioning rows)
             var users = await context.DsmUsers.AsNoTracking().OrderBy(u => u.FullName).ToListAsync();
 
             // Load Assignments
@@ -296,99 +324,160 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
     [RelayCommand]
     private async Task CreateAccountAsync()
     {
-        if (string.IsNullOrWhiteSpace(NewEmployeeCode) || 
-            string.IsNullOrWhiteSpace(NewFullName) || 
-            string.IsNullOrWhiteSpace(NewEmail) || 
-            string.IsNullOrWhiteSpace(NewMobileNumber) || 
-            string.IsNullOrWhiteSpace(NewPassword))
+        var capCheck = _serviceProvider?.GetService<IComputerCapabilityService>()?.EnsureCanManageDsmAccounts("Provision DSM account");
+        if (capCheck != null && !capCheck.Success)
         {
-            AccountStatusMessage = "❌ All fields are required.";
+            AccountStatusMessage = $"❌ {capCheck.Error}";
             return;
         }
 
-        if (string.IsNullOrWhiteSpace(NewEmail) || NewEmail.Trim().Length < 3)
+        if (string.IsNullOrWhiteSpace(NewEmployeeCode) || string.IsNullOrWhiteSpace(NewFullName))
+        {
+            AccountStatusMessage = "❌ Employee Code / ID and DSM Full Name are required.";
+            return;
+        }
+
+        bool hasPassword = !string.IsNullOrEmpty(NewPassword);
+        var trimmedMobile = NewMobileNumber?.Trim() ?? string.Empty;
+        var mobileDigits = new string(trimmedMobile.Where(char.IsDigit).ToArray());
+        var trimmedEmail = NewEmail?.Trim() ?? string.Empty;
+
+        if (!string.IsNullOrEmpty(trimmedEmail) && trimmedEmail.Length < 3)
         {
             AccountStatusMessage = "❌ Invalid email address or username (min 3 characters).";
             return;
         }
 
-        if (NewMobileNumber.Trim().Length < 10)
-        {
-            AccountStatusMessage = "❌ Invalid mobile number (min 10 digits).";
-            return;
-        }
-
-        if (NewPassword.Trim().Length < 6)
+        if (hasPassword && NewPassword.Length < 6)
         {
             AccountStatusMessage = "❌ Password must be at least 6 characters.";
             return;
         }
 
+        if (!string.IsNullOrEmpty(trimmedMobile) && mobileDigits.Length < 10)
+        {
+            AccountStatusMessage = "❌ Invalid mobile number (min 10 digits).";
+            return;
+        }
+
+        if (hasPassword && string.IsNullOrEmpty(trimmedEmail) && mobileDigits.Length < 10)
+        {
+            AccountStatusMessage = "❌ Enter an Email/Username or Mobile Number (min 10 digits) when setting a PWA password.";
+            return;
+        }
+
         IsCreatingAccount = true;
-        AccountStatusMessage = "⏳ Provisioning Supabase Auth account...";
+        AccountStatusMessage = hasPassword ? "⏳ Creating DSM profile & PWA login..." : "⏳ Creating DSM profile...";
 
         try
         {
-            // 1. Provision user via Admin API
-            var authResult = await _authAdminService.CreateDsmAuthUserAsync(
-                NewEmail.Trim(),
-                NewMobileNumber.Trim(),
-                NewPassword.Trim(),
-                NewFullName.Trim(),
-                NewEmployeeCode.Trim()
-            );
-
-            if (!authResult.Success)
-            {
-                AccountStatusMessage = $"❌ {authResult.Error}";
-                return;
-            }
-
-            string authUserId = authResult.Data!;
-
-            // 2. Save DsmUser in local SQLite
             using var context = _serviceProvider.GetRequiredService<FuelProDbContext>();
-            
-            // Check for local duplicate mobile number
-            var dupMobile = await context.DsmUsers.FirstOrDefaultAsync(u => u.MobileNumber == NewMobileNumber.Trim());
-            if (dupMobile != null)
+
+            var trimmedEmpCode = NewEmployeeCode.Trim();
+
+            var dupEmpCode = await context.DsmUsers.AsNoTracking()
+                .AnyAsync(u => u.EmployeeCode.ToLower() == trimmedEmpCode.ToLower());
+            if (dupEmpCode)
             {
-                AccountStatusMessage = "❌ A user with this mobile number already exists locally.";
+                AccountStatusMessage = $"❌ A DSM with Employee Code '{trimmedEmpCode}' already exists locally.";
                 return;
             }
 
-            // Check for local duplicate email
-            var dupEmail = await context.DsmUsers.FirstOrDefaultAsync(u => u.Email == NewEmail.Trim());
-            if (dupEmail != null)
+            if (!string.IsNullOrWhiteSpace(trimmedMobile))
             {
-                AccountStatusMessage = "❌ A user with this email address already exists locally.";
-                return;
+                var dupMobile = await context.DsmUsers.AsNoTracking().FirstOrDefaultAsync(u => u.MobileNumber == trimmedMobile);
+                if (dupMobile != null)
+                {
+                    AccountStatusMessage = "❌ A user with this mobile number already exists locally.";
+                    return;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(trimmedEmail))
+            {
+                var dupEmail = await context.DsmUsers.AsNoTracking().FirstOrDefaultAsync(u => u.Email.ToLower() == trimmedEmail.ToLower());
+                if (dupEmail != null)
+                {
+                    AccountStatusMessage = "❌ A user with this email address already exists locally.";
+                    return;
+                }
+            }
+
+            string authUserId = string.Empty;
+            string? pendingPasswordProtected = null;
+            bool isCloudAuthSynced = true;
+            string? deferredReason = null;
+
+            if (hasPassword)
+            {
+                var cloudRes = await _authAdminService.CreateDsmAuthUserDetailedAsync(
+                    trimmedEmail,
+                    trimmedMobile,
+                    NewPassword,
+                    NewFullName.Trim(),
+                    trimmedEmpCode);
+
+                if (cloudRes.Success && !string.IsNullOrWhiteSpace(cloudRes.Data))
+                {
+                    authUserId = cloudRes.Data;
+                    isCloudAuthSynced = true;
+                    pendingPasswordProtected = null;
+                }
+                else if (IsDeferrableCloudFailure(cloudRes.FailureKind))
+                {
+                    pendingPasswordProtected = OfflineCredentialProtector.Protect(NewPassword);
+                    isCloudAuthSynced = false;
+                    deferredReason = DescribeDeferredCloudReason(cloudRes.FailureKind);
+                }
+                else
+                {
+                    AccountStatusMessage = $"❌ {cloudRes.Error}";
+                    return;
+                }
             }
 
             var dsmUser = new DsmUser
             {
-                EmployeeCode = NewEmployeeCode.Trim(),
+                EmployeeCode = trimmedEmpCode,
                 FullName = NewFullName.Trim(),
-                Email = NewEmail.Trim(),
-                MobileNumber = NewMobileNumber.Trim(),
+                Email = trimmedEmail,
+                MobileNumber = trimmedMobile,
                 AuthUserId = authUserId,
                 IsActive = true,
-                CreatedAt = DateTime.Now
+                CreatedAt = DateTime.Now,
+                LocalPasswordHash = hasPassword ? BCrypt.Net.BCrypt.HashPassword(NewPassword) : null,
+                PendingSyncPasswordProtected = pendingPasswordProtected,
+                IsCloudAuthSynced = isCloudAuthSynced
             };
 
             context.DsmUsers.Add(dsmUser);
             await context.SaveChangesAsync();
 
-            // Clear inputs
             NewEmployeeCode = "";
             NewFullName = "";
             NewEmail = "";
             NewMobileNumber = "";
             NewPassword = "";
 
-            AccountStatusMessage = $"✅ Account created! Share password with {dsmUser.FullName}.";
-            FuelPro.Core.Services.DsmEntryService.RaiseDsmProfileChanged();
+            NotifyOtherViewsOfDsmProfileChange();
             await LoadDataAsync();
+
+            if (hasPassword && !string.IsNullOrWhiteSpace(authUserId))
+            {
+                var syncState = await PushDsmUserNowAsync(dsmUser.DsmUserId);
+                AccountStatusMessage = syncState == FuelPro.Sync.RecordSyncVerificationState.Synced
+                    ? $"✅ DSM profile '{dsmUser.FullName}' created successfully and synced to cloud (PWA ready)."
+                    : $"✅ DSM profile '{dsmUser.FullName}' created successfully (PWA auth ready; table sync pending).";
+            }
+            else if (hasPassword && !isCloudAuthSynced)
+            {
+                AccountStatusMessage = $"✅ DSM profile '{dsmUser.FullName}' created successfully ({deferredReason}).";
+            }
+            else
+            {
+                await PushDsmUserNowAsync(dsmUser.DsmUserId);
+                AccountStatusMessage = $"✅ DSM profile '{dsmUser.FullName}' created successfully.";
+            }
         }
         catch (Exception ex)
         {
@@ -406,31 +495,39 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
     {
         if (user == null) return;
 
+        var capCheck = _serviceProvider?.GetService<IComputerCapabilityService>()?.EnsureCanManageDsmAccounts("Update DSM account status");
+        if (capCheck != null && !capCheck.Success)
+        {
+            AccountStatusMessage = $"❌ {capCheck.Error}";
+            return;
+        }
+
         try
         {
             AccountStatusMessage = "⏳ Updating account status...";
             var nextActiveState = !user.IsActive;
 
-            // 1. Update in Supabase Auth
-            var authResult = await _authAdminService.ToggleDsmAuthUserActiveAsync(user.AuthUserId, nextActiveState);
-            if (!authResult.Success)
-            {
-                AccountStatusMessage = $"❌ Auth update failed: {authResult.Error}";
-                return;
-            }
-
-            // 2. Update local SQLite DB
             using var context = _serviceProvider.GetRequiredService<FuelProDbContext>();
             var dbUser = await context.DsmUsers.FirstOrDefaultAsync(u => u.DsmUserId == user.DsmUserId);
             if (dbUser != null)
             {
+                bool hasPendingPw = !string.IsNullOrEmpty(dbUser.PendingSyncPasswordProtected);
+                bool isCloudSynced = !hasPendingPw && dbUser.IsCloudAuthSynced;
+                if (!string.IsNullOrWhiteSpace(dbUser.AuthUserId))
+                {
+                    var cloudToggle = await _authAdminService.ToggleDsmAuthUserActiveDetailedAsync(dbUser.AuthUserId, nextActiveState);
+                    isCloudSynced = cloudToggle.Success && !hasPendingPw;
+                }
+
                 dbUser.IsActive = nextActiveState;
+                dbUser.IsCloudAuthSynced = isCloudSynced;
                 context.Entry(dbUser).State = EntityState.Modified;
                 await context.SaveChangesAsync();
+                await PushDsmUserNowAsync(dbUser.DsmUserId);
             }
 
             AccountStatusMessage = $"✅ Account active state updated to: {nextActiveState}";
-            FuelPro.Core.Services.DsmEntryService.RaiseDsmProfileChanged();
+            NotifyOtherViewsOfDsmProfileChange();
             await LoadDataAsync();
         }
         catch (Exception ex)
@@ -444,6 +541,13 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
     private async Task CreateAssignmentAsync()
     {
         if (IsAssigning) return;
+
+        var capCheck = _serviceProvider?.GetService<IComputerCapabilityService>()?.EnsureCanModifyOperationalData("Assign DSM pump");
+        if (capCheck != null && !capCheck.Success)
+        {
+            AssignmentStatusMessage = $"❌ {capCheck.Error}";
+            return;
+        }
 
         if (SelectedDsmUser == null)
         {
@@ -769,6 +873,14 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
         PasswordUnlockError = "";
     }
 
+    private void ResetSessionUnlockState()
+    {
+        IsPasswordEditUnlocked = false;
+        AdminUnlockPin = "";
+        EditingNewPassword = "";
+        PasswordUnlockError = "";
+    }
+
     [RelayCommand]
     private async Task UnlockPasswordEditAsync()
     {
@@ -776,56 +888,40 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
         var pin = AdminUnlockPin?.Trim() ?? "";
         if (string.IsNullOrWhiteSpace(pin))
         {
-            PasswordUnlockError = "❌ Please enter Admin / Manager PIN.";
+            PasswordUnlockError = "❌ Please enter Admin / Manager / Owner PIN.";
             return;
         }
 
         try
         {
             using var context = _serviceProvider.GetRequiredService<FuelProDbContext>();
-            var activeUsers = await context.Users
-                .AsNoTracking()
-                .Where(u => u.IsActive)
-                .ToListAsync();
+            var (matchedCandidates, matchError) = await FindMatchingLocalOperatorsAsync(context, pin, allowDeveloper: true);
 
-            var eligibleUsers = activeUsers
-                .Where(u => u.Role == "Owner" || u.Role == "Admin" || u.Role == "Manager" || u.Role == "Developer" || u.IsDeveloper || u.IsOwner || u.IsManager)
-                .ToList();
-
-            bool isVerified = false;
-            foreach (var user in eligibleUsers)
+            if (matchedCandidates.Count == 0)
             {
-                if (!string.IsNullOrEmpty(user.PinHash) && BCrypt.Net.BCrypt.Verify(pin, user.PinHash))
-                {
-                    isVerified = true;
-                    break;
-                }
+                PasswordUnlockError = $"❌ {matchError ?? "Invalid Admin / Manager / Owner PIN."}";
+                return;
             }
 
-            var authService = _serviceProvider.GetService<AuthService>();
-            if (!isVerified && authService?.CurrentUser != null && !string.IsNullOrEmpty(authService.CurrentUser.PinHash))
+            var nonDevOperator = matchedCandidates.FirstOrDefault(u => !u.IsDeveloper && !string.Equals(u.Role, "Developer", StringComparison.OrdinalIgnoreCase));
+            if (nonDevOperator != null)
             {
-                if (BCrypt.Net.BCrypt.Verify(pin, authService.CurrentUser.PinHash))
-                {
-                    isVerified = true;
-                }
+                var syncCfg = _serviceProvider.GetService<SyncConfigService>();
+                var operatorSessions = _serviceProvider.GetService<IOperatorSessionService>() ?? syncCfg?.OperatorSessionService;
+                operatorSessions?.SetDesktopOperatorCredential(nonDevOperator.Username, pin, nonDevOperator.Role);
             }
 
-            if (isVerified)
-            {
-                IsPasswordEditUnlocked = true;
-                AdminUnlockPin = "";
-                PasswordUnlockError = "";
-            }
-            else
-            {
-                PasswordUnlockError = "❌ Invalid Admin / Manager PIN.";
-            }
+            IsPasswordEditUnlocked = true;
+            PasswordUnlockError = "";
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to verify admin PIN for password unlock");
             PasswordUnlockError = $"❌ Verification error: {ex.Message}";
+        }
+        finally
+        {
+            AdminUnlockPin = "";
         }
     }
 
@@ -843,6 +939,13 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
     {
         if (EditingUser == null) return;
 
+        var capCheck = _serviceProvider?.GetService<IComputerCapabilityService>()?.EnsureCanManageDsmAccounts("Update DSM account");
+        if (capCheck != null && !capCheck.Success)
+        {
+            AccountStatusMessage = $"❌ {capCheck.Error}";
+            return;
+        }
+
         var newEmpCode = EditingEmployeeCode?.Trim() ?? "";
         if (string.IsNullOrWhiteSpace(newEmpCode))
         {
@@ -857,13 +960,31 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
             return;
         }
 
+        var newMobile = EditingMobileNumber?.Trim() ?? "";
+        var newEmail = EditingEmail?.Trim() ?? "";
+        var requestedPassword = IsPasswordEditUnlocked && !string.IsNullOrEmpty(EditingNewPassword)
+            ? EditingNewPassword
+            : null;
+
+        if (requestedPassword != null && requestedPassword.Length < 6)
+        {
+            AccountStatusMessage = "❌ Password must be at least 6 characters.";
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(newEmail) && newEmail.Length < 3)
+        {
+            AccountStatusMessage = "❌ Invalid email address (min 3 characters).";
+            return;
+        }
+
         try
         {
-            AccountStatusMessage = "⏳ Updating DSM profile...";
+            AccountStatusMessage = "⏳ Saving DSM profile...";
             using var context = _serviceProvider.GetRequiredService<FuelProDbContext>();
 
-            // Duplicate check for EmployeeCode among other active users (case-insensitive)
             var empCodeDuplicate = await context.DsmUsers
+                .AsNoTracking()
                 .AnyAsync(u => u.DsmUserId != EditingUser.DsmUserId && u.EmployeeCode.ToLower() == newEmpCode.ToLower() && u.IsActive);
             if (empCodeDuplicate)
             {
@@ -871,8 +992,8 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            // Duplicate check among other active users
             var duplicateExists = await context.DsmUsers
+                .AsNoTracking()
                 .AnyAsync(u => u.DsmUserId != EditingUser.DsmUserId && u.FullName.ToLower() == newName.ToLower() && u.IsActive);
             if (duplicateExists)
             {
@@ -880,33 +1001,149 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            var oldName = EditingUser.FullName;
+            if (!string.IsNullOrWhiteSpace(newMobile))
+            {
+                var mobileDup = await context.DsmUsers
+                    .AsNoTracking()
+                    .AnyAsync(u => u.DsmUserId != EditingUser.DsmUserId && u.MobileNumber == newMobile);
+                if (mobileDup)
+                {
+                    AccountStatusMessage = $"❌ Mobile number '{newMobile}' is already assigned to another DSM.";
+                    return;
+                }
+            }
+
+            if (!string.IsNullOrWhiteSpace(newEmail))
+            {
+                var emailDup = await context.DsmUsers
+                    .AsNoTracking()
+                    .AnyAsync(u => u.DsmUserId != EditingUser.DsmUserId && u.Email.ToLower() == newEmail.ToLower());
+                if (emailDup)
+                {
+                    AccountStatusMessage = $"❌ Email '{newEmail}' is already assigned to another DSM.";
+                    return;
+                }
+            }
+
+            var oldName = EditingUser.FullName ?? "";
+            bool passwordChanged = requestedPassword != null;
+            var effectiveMobile = !string.IsNullOrWhiteSpace(newMobile) ? newMobile : (EditingUser.MobileNumber ?? "");
+            var effectiveMobileDigits = new string(effectiveMobile.Where(char.IsDigit).ToArray());
+
+            if (passwordChanged && string.IsNullOrWhiteSpace(newEmail) && effectiveMobileDigits.Length < 10)
+            {
+                AccountStatusMessage = "❌ Enter an Email/Username or Mobile Number (min 10 digits) before setting a PWA password.";
+                return;
+            }
+
+            var targetAuthUserId = EditingUser.AuthUserId?.Trim() ?? string.Empty;
+            bool isCloudSynced = true;
+            string? pendingPasswordProtected = EditingUser.PendingSyncPasswordProtected;
+            string? deferredReason = null;
+
+            if (string.IsNullOrWhiteSpace(targetAuthUserId) && requestedPassword != null)
+            {
+                var cloudCreate = await _authAdminService.CreateDsmAuthUserDetailedAsync(
+                    newEmail,
+                    effectiveMobile,
+                    requestedPassword,
+                    newName,
+                    newEmpCode);
+
+                if (cloudCreate.Success && !string.IsNullOrWhiteSpace(cloudCreate.Data))
+                {
+                    targetAuthUserId = cloudCreate.Data;
+                    isCloudSynced = true;
+                    pendingPasswordProtected = null;
+                }
+                else if (IsDeferrableCloudFailure(cloudCreate.FailureKind))
+                {
+                    pendingPasswordProtected = OfflineCredentialProtector.Protect(requestedPassword);
+                    isCloudSynced = false;
+                    deferredReason = DescribeDeferredCloudReason(cloudCreate.FailureKind);
+                }
+                else
+                {
+                    AccountStatusMessage = $"❌ {cloudCreate.Error}";
+                    return;
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(targetAuthUserId))
+            {
+                var cloudUpdate = await _authAdminService.UpdateDsmAuthUserProfileDetailedAsync(
+                    targetAuthUserId,
+                    newName,
+                    newEmpCode,
+                    effectiveMobile,
+                    newEmail,
+                    requestedPassword);
+
+                if (cloudUpdate.Success)
+                {
+                    isCloudSynced = true;
+                    if (requestedPassword != null)
+                    {
+                        pendingPasswordProtected = null;
+                    }
+                }
+                else if (IsDeferrableCloudFailure(cloudUpdate.FailureKind))
+                {
+                    isCloudSynced = false;
+                    if (requestedPassword != null)
+                    {
+                        pendingPasswordProtected = OfflineCredentialProtector.Protect(requestedPassword);
+                    }
+                    deferredReason = DescribeDeferredCloudReason(cloudUpdate.FailureKind);
+                }
+                else
+                {
+                    AccountStatusMessage = $"❌ {cloudUpdate.Error}";
+                    return;
+                }
+            }
+
+            await using var tx = await context.Database.BeginTransactionAsync();
             var dbUser = await context.DsmUsers.FirstOrDefaultAsync(u => u.DsmUserId == EditingUser.DsmUserId);
             if (dbUser != null)
             {
                 dbUser.EmployeeCode = newEmpCode;
                 dbUser.FullName = newName;
-                if (!string.IsNullOrWhiteSpace(EditingMobileNumber))
+                if (!string.IsNullOrWhiteSpace(newMobile))
                 {
-                    dbUser.MobileNumber = EditingMobileNumber.Trim();
+                    dbUser.MobileNumber = newMobile;
                 }
+                dbUser.Email = newEmail;
+                if (!string.IsNullOrWhiteSpace(targetAuthUserId))
+                {
+                    dbUser.AuthUserId = targetAuthUserId;
+                }
+                if (requestedPassword != null)
+                {
+                    dbUser.LocalPasswordHash = BCrypt.Net.BCrypt.HashPassword(requestedPassword);
+                }
+                dbUser.PendingSyncPasswordProtected = pendingPasswordProtected;
+                dbUser.IsCloudAuthSynced = isCloudSynced;
                 context.Entry(dbUser).State = EntityState.Modified;
                 await context.SaveChangesAsync();
             }
 
-            // Propagate across profile repository (which updates DsmProfiles, DsmPersonalDebtors, OpeningBalances, DsmEntries, DsmSalaryAdjustments, DsmQrPayments, KhandharePetroleumEntries)
-            var profileRepo = _serviceProvider.GetService<Core.Repositories.IDsmProfileRepository>();
-            if (profileRepo != null && !string.IsNullOrWhiteSpace(oldName) && !string.Equals(oldName, newName, StringComparison.OrdinalIgnoreCase))
+            if (!string.IsNullOrWhiteSpace(oldName) && !string.Equals(oldName, newName, StringComparison.OrdinalIgnoreCase))
             {
                 var profile = await context.DsmProfiles.FirstOrDefaultAsync(p => p.DsmName.ToLower() == oldName.ToLower());
                 if (profile != null)
                 {
                     profile.DsmName = newName;
-                    await profileRepo.UpdateAsync(profile);
+                    var scopedProfileRepo = new FuelPro.Data.Repositories.DsmProfileRepository(context);
+                    var propagateResult = await scopedProfileRepo.UpdateAsync(profile);
+                    if (!propagateResult.Success)
+                    {
+                        await tx.RollbackAsync();
+                        AccountStatusMessage = $"❌ {propagateResult.Error}";
+                        return;
+                    }
                 }
                 else
                 {
-                    // If no DsmProfile exists, propagate manually to ensure historical entries and balances stay consistent
                     var entries = await context.DsmEntries.Where(e => e.DsmName.ToLower() == oldName.ToLower()).ToListAsync();
                     foreach (var e in entries) e.DsmName = newName;
 
@@ -922,46 +1159,42 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
                 }
             }
 
-            // Update DSM Password in Supabase Auth if unlocked and a new password was provided
-            bool passwordChanged = false;
-            if (IsPasswordEditUnlocked && !string.IsNullOrWhiteSpace(EditingNewPassword))
-            {
-                var newPw = EditingNewPassword.Trim();
-                if (newPw.Length < 6)
-                {
-                    AccountStatusMessage = "❌ Password must be at least 6 characters.";
-                    return;
-                }
+            await tx.CommitAsync();
 
-                if (!string.IsNullOrWhiteSpace(EditingUser.AuthUserId))
-                {
-                    AccountStatusMessage = "⏳ Updating Supabase Auth password...";
-                    var pwResult = await _authAdminService.UpdateDsmAuthUserPasswordAsync(EditingUser.AuthUserId, newPw);
-                    if (!pwResult.Success)
-                    {
-                        AccountStatusMessage = $"❌ Password update failed: {pwResult.Error}";
-                        return;
-                    }
-                    passwordChanged = true;
-                }
-                else
-                {
-                    AccountStatusMessage = "❌ Cannot update password: No Supabase Auth ID linked.";
-                    return;
-                }
-            }
-
+            var editedId = dbUser?.DsmUserId ?? EditingUser.DsmUserId;
             IsEditingUser = false;
             EditingUser = null;
             IsPasswordEditUnlocked = false;
             AdminUnlockPin = "";
             EditingNewPassword = "";
             PasswordUnlockError = "";
-            AccountStatusMessage = passwordChanged
-                ? $"✅ DSM profile and password updated for '{newName}'."
-                : $"✅ DSM profile updated for '{newName}'.";
-            FuelPro.Core.Services.DsmEntryService.RaiseDsmProfileChanged();
+            NotifyOtherViewsOfDsmProfileChange();
             await LoadDataAsync();
+
+            if (isCloudSynced && !string.IsNullOrWhiteSpace(targetAuthUserId))
+            {
+                var syncState = await PushDsmUserNowAsync(editedId);
+                AccountStatusMessage = syncState == FuelPro.Sync.RecordSyncVerificationState.Synced
+                    ? (passwordChanged
+                        ? $"✅ DSM profile and password updated for '{newName}' and synced to cloud (PWA ready)."
+                        : $"✅ DSM profile updated for '{newName}' and synced to cloud.")
+                    : (passwordChanged
+                        ? $"✅ DSM profile and password updated for '{newName}' (PWA auth ready; table sync pending)."
+                        : $"✅ DSM profile updated for '{newName}' (table sync pending).");
+            }
+            else if (!isCloudSynced)
+            {
+                AccountStatusMessage = passwordChanged
+                    ? $"✅ DSM profile and password updated locally for '{newName}' ({deferredReason})."
+                    : $"✅ DSM profile updated locally for '{newName}' ({deferredReason}).";
+            }
+            else
+            {
+                await PushDsmUserNowAsync(editedId);
+                AccountStatusMessage = passwordChanged
+                    ? $"✅ DSM profile and password updated for '{newName}'."
+                    : $"✅ DSM profile updated for '{newName}'.";
+            }
         }
         catch (Exception ex)
         {
@@ -970,41 +1203,104 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
         }
     }
 
+    private void NotifyOtherViewsOfDsmProfileChange()
+    {
+        _isSelfRaisingProfileChange = true;
+        try
+        {
+            FuelPro.Core.Services.DsmEntryService.RaiseDsmProfileChanged();
+        }
+        finally
+        {
+            _isSelfRaisingProfileChange = false;
+        }
+    }
+
+    private async Task<(List<User> MatchedUsers, string? ErrorMessage)> FindMatchingLocalOperatorsAsync(
+        FuelProDbContext context,
+        string pin,
+        bool allowDeveloper)
+    {
+        var activeUsers = await context.Users
+            .AsNoTracking()
+            .Where(u => u.IsActive)
+            .OrderBy(u => u.UserId)
+            .ToListAsync();
+
+        var orderedCandidates = new List<User>();
+        var seenUserIds = new HashSet<int>();
+
+        bool IsEligibleOperator(User u) =>
+            u.Role == "Owner" || u.Role == "Admin" || u.Role == "Manager" || u.IsOwner || u.IsManager ||
+            (allowDeveloper && (u.Role == "Developer" || u.IsDeveloper));
+
+        var currentUser = _authService?.CurrentUser;
+        if (currentUser != null && currentUser.IsActive && IsEligibleOperator(currentUser) &&
+            !string.IsNullOrEmpty(currentUser.PinHash) && BCrypt.Net.BCrypt.Verify(pin, currentUser.PinHash))
+        {
+            orderedCandidates.Add(currentUser);
+            seenUserIds.Add(currentUser.UserId);
+        }
+
+        foreach (var user in activeUsers.Where(IsEligibleOperator))
+        {
+            if (seenUserIds.Contains(user.UserId)) continue;
+            if (!string.IsNullOrEmpty(user.PinHash) && BCrypt.Net.BCrypt.Verify(pin, user.PinHash))
+            {
+                orderedCandidates.Add(user);
+                seenUserIds.Add(user.UserId);
+            }
+        }
+
+        if (orderedCandidates.Count > 0)
+        {
+            return (orderedCandidates, null);
+        }
+
+        return (orderedCandidates, "Invalid Admin / Manager / Owner PIN.");
+    }
+
     [RelayCommand]
-    private async Task DeleteUserAsync(DsmUser? user)
+    private Task DeleteUserAsync(DsmUser? user)
+        => DeleteUserCoreAsync(user, skipConfirmation: false);
+
+    internal Task DeleteUserWithoutConfirmationAsync(DsmUser? user)
+        => DeleteUserCoreAsync(user, skipConfirmation: true);
+
+    private async Task DeleteUserCoreAsync(DsmUser? user, bool skipConfirmation)
     {
         if (user == null) return;
 
-        var result = MessageBox.Show(
-            $"Are you sure you want to permanently delete DSM: {user.FullName}?\nThis will delete their local user record, active assignments, registered devices, and attendance, and delete their account from Supabase Auth.",
-            "Confirm Delete",
-            MessageBoxButton.YesNo,
-            MessageBoxImage.Warning);
+        var capCheck = _serviceProvider?.GetService<IComputerCapabilityService>()?.EnsureCanManageDsmAccounts("Delete DSM account");
+        if (capCheck != null && !capCheck.Success)
+        {
+            AccountStatusMessage = $"❌ {capCheck.Error}";
+            return;
+        }
 
-        if (result != MessageBoxResult.Yes) return;
+        if (!skipConfirmation)
+        {
+            var result = MessageBox.Show(
+                $"Are you sure you want to permanently delete DSM: {user.FullName}?\nThis will delete their local user record, active assignments, registered devices, and attendance.",
+                "Confirm Delete",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+
+            if (result != MessageBoxResult.Yes) return;
+        }
 
         try
         {
-            AccountStatusMessage = "⏳ Deleting Supabase Auth account...";
-            
-            // 1. Delete from Supabase Auth
-            var authResult = await _authAdminService.DeleteDsmAuthUserAsync(user.AuthUserId);
-            if (!authResult.Success)
+            if (!string.IsNullOrWhiteSpace(user.AuthUserId))
             {
-                var localResult = MessageBox.Show(
-                    $"Supabase deletion failed: {authResult.Error}\nDo you still want to delete the user profile locally?",
-                    "Supabase Deletion Failed",
-                    MessageBoxButton.YesNo,
-                    MessageBoxImage.Question);
-                
-                if (localResult != MessageBoxResult.Yes)
+                var delCloud = await _authAdminService.DeleteDsmAuthUserDetailedAsync(user.AuthUserId);
+                if (!delCloud.Success)
                 {
-                    AccountStatusMessage = $"❌ Deletion cancelled: {authResult.Error}";
-                    return;
+                    _logger.Warning("Cloud auth delete skipped/deferred for DSM {FullName} ({Kind}): {Error}",
+                        user.FullName, delCloud.FailureKind, delCloud.Error);
                 }
             }
 
-            // 2. Delete local records
             using var context = _serviceProvider.GetRequiredService<FuelProDbContext>();
 
             var assignments = await context.DsmPumpAssignments.Where(a => a.DsmUserId == user.DsmUserId).ToListAsync();
@@ -1023,7 +1319,9 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
             }
             await context.SaveChangesAsync();
 
+            await PushDsmUserNowAsync(user.DsmUserId);
             AccountStatusMessage = $"✅ Successfully deleted user {user.FullName}.";
+            NotifyOtherViewsOfDsmProfileChange();
             await LoadDataAsync();
         }
         catch (Exception ex)
@@ -1206,10 +1504,59 @@ public partial class DsmManagementViewModel : ObservableObject, IDisposable
         }
     }
 
+    private static bool IsDeferrableCloudFailure(DsmCloudAuthFailureKind kind) =>
+        kind is DsmCloudAuthFailureKind.NetworkUnavailable
+            or DsmCloudAuthFailureKind.SyncDisabled
+            or DsmCloudAuthFailureKind.Unconfigured
+            or DsmCloudAuthFailureKind.CloudServiceNotConfigured
+            or DsmCloudAuthFailureKind.OperatorSessionMissingOrExpired
+            or DsmCloudAuthFailureKind.DeveloperSessionRequired;
+
+    private static string DescribeDeferredCloudReason(DsmCloudAuthFailureKind kind) => kind switch
+    {
+        DsmCloudAuthFailureKind.SyncDisabled or DsmCloudAuthFailureKind.Unconfigured => "pending cloud PWA sync (sync disabled)",
+        DsmCloudAuthFailureKind.NetworkUnavailable => "offline — PWA login will sync automatically when online",
+        _ => "saved locally — pending cloud PWA provisioning"
+    };
+
+    private async Task<FuelPro.Sync.RecordSyncVerificationState> PushDsmUserNowAsync(int dsmUserId)
+    {
+        try
+        {
+            var syncConfig = _serviceProvider.GetService(typeof(FuelPro.Sync.SyncConfigService)) as FuelPro.Sync.SyncConfigService
+                ?? App.Services?.GetService(typeof(FuelPro.Sync.SyncConfigService)) as FuelPro.Sync.SyncConfigService;
+            var settings = syncConfig != null ? await syncConfig.GetSettingsAsync() : null;
+            var syncEngine = _serviceProvider.GetService(typeof(FuelPro.Sync.SyncEngine)) as FuelPro.Sync.SyncEngine
+                ?? App.Services?.GetService(typeof(FuelPro.Sync.SyncEngine)) as FuelPro.Sync.SyncEngine;
+            if (syncEngine == null || settings == null || !settings.SyncEnabled ||
+                string.IsNullOrWhiteSpace(settings.SupabaseUrl) || string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
+            {
+                return FuelPro.Sync.RecordSyncVerificationState.Failed;
+            }
+
+            var res = await syncEngine.ForceSyncAndVerifyRecordDetailedAsync(
+                "DsmUsers",
+                dsmUserId,
+                TimeSpan.FromMilliseconds(250));
+            return res.State;
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "Immediate push for DsmUsers LocalId={Id} deferred to background sync", dsmUserId);
+            return FuelPro.Sync.RecordSyncVerificationState.Failed;
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
         _disposed = true;
+        ResetSessionUnlockState();
+
+        if (_authService != null && _loggedOutHandler != null)
+        {
+            _authService.LoggedOut -= _loggedOutHandler;
+        }
 
         if (_profileChangedHandler != null)
         {

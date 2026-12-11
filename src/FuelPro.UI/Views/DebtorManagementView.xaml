@@ -432,8 +432,15 @@
                                     <Border Visibility="{Binding LedgerDebtorName, Converter={StaticResource StringToVis}}"
                                             Background="{DynamicResource MaterialDesign.Brush.Primary.Light}" CornerRadius="4" Padding="10,4" Margin="16,0,0,0">
                                         <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="All-Time Outstanding: " FontSize="13" Foreground="White" Opacity="0.9"/>
+                                            <TextBlock Text="All-Time Outstanding (All Dates): " FontSize="13" Foreground="White" Opacity="0.9"/>
                                             <TextBlock Text="{Binding SelectedLedgerDebtorAllTimeOutstanding, Converter={StaticResource CurrencyConverter}}" FontSize="14" FontWeight="Bold" Foreground="White"/>
+                                        </StackPanel>
+                                    </Border>
+                                    <Border Visibility="{Binding LedgerDebtorName, Converter={StaticResource StringToVis}}"
+                                            Background="#2E7D32" CornerRadius="4" Padding="10,4" Margin="8,0,0,0">
+                                        <StackPanel Orientation="Horizontal">
+                                            <TextBlock Text="{Binding LedgerEndDate, StringFormat={}Balance as of {0:dd-MMM-yyyy}: }" FontSize="13" Foreground="White" Opacity="0.9"/>
+                                            <TextBlock Text="{Binding LedgerOutstandingBalance, Converter={StaticResource CurrencyConverter}}" FontSize="14" FontWeight="Bold" Foreground="White"/>
                                         </StackPanel>
                                     </Border>
                                     <TextBlock Text="{Binding LedgerStatus}" Foreground="Red" FontSize="13" VerticalAlignment="Center" Margin="10,0,0,0"/>
@@ -564,7 +571,7 @@
                             </StackPanel>
 
                             <StackPanel Grid.Column="3" Orientation="Horizontal" HorizontalAlignment="Center">
-                                <TextBlock Text="Net Outstanding: " Foreground="White" FontSize="14" Opacity="0.8"/>
+                                <TextBlock Text="{Binding LedgerEndDate, StringFormat={}As of {0:dd-MMM-yyyy}: }" Foreground="White" FontSize="14" Opacity="0.8"/>
                                 <TextBlock Text="{Binding LedgerOutstandingBalance, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="16" FontWeight="Bold"/>
                             </StackPanel>
                         </Grid>

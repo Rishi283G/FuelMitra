@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
 using System.Net.Http;
+using System.Net.NetworkInformation;
 using System.Runtime.CompilerServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -12,6 +13,7 @@ using Newtonsoft.Json;
 using FuelPro.Core.Models;
 using FuelPro.Core.Services;
 using FuelPro.Data;
+using FuelPro.Sync.Security;
 using Serilog;
 
 [assembly: InternalsVisibleTo("FuelPro.Tests")]
@@ -50,6 +52,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
     private TaskCompletionSource<bool> _savesDrainedTcs = CreateCompletedDrainTcs();
     private readonly AsyncLocal<SaveFlowState?> _saveFlowState = new();
     private static readonly TimeSpan SaveCoordinationTimeout = TimeSpan.FromSeconds(15);
+    private static readonly TimeSpan SavePreemptWaitTimeout = TimeSpan.FromMilliseconds(750);
+    private readonly object _activeSyncCycleCtsLock = new();
+    private CancellationTokenSource? _activeSyncCycleCts;
+    private bool _networkSubscribed;
     private volatile string? _lastPushErrorMessage;
     private volatile bool _lastPushWasConflict;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (string Message, bool IsConflict)> _lastPushErrorsByTable = new(StringComparer.OrdinalIgnoreCase);
@@ -89,9 +95,13 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
     private readonly TimeSpan _syncInterval = TimeSpan.FromSeconds(3);
     private DateTime _lastPullTime = DateTime.MinValue;
     private readonly System.Collections.Concurrent.ConcurrentDictionary<string, HashSet<string>> _knownMissingColumnsByTable = new(StringComparer.OrdinalIgnoreCase);
+    private readonly HashSet<string> _loggedDeferralKeys = new(StringComparer.OrdinalIgnoreCase);
 
     internal static readonly TimeSpan DefaultConflictRetryCooldown = TimeSpan.FromSeconds(60);
     private TimeSpan _conflictRetryCooldown = DefaultConflictRetryCooldown;
+    internal static readonly TimeSpan DefaultTransientRetryBaseDelay = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan MaxTransientRetryDelay = TimeSpan.FromSeconds(300);
+    private TimeSpan _transientRetryBaseDelay = DefaultTransientRetryBaseDelay;
     private Func<DateTime> _utcNowProvider = () => DateTime.UtcNow;
     private string? _lastActiveStationId;
 
@@ -104,14 +114,28 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         string ErrorMessage,
         DateTime NextRetryUtc);
 
+    private sealed record TransientBackoffState(
+        string StationId,
+        int ConsecutiveFailures,
+        DateTime NextRetryUtc,
+        string ErrorMessage,
+        int? StatusCode);
+
     private readonly System.Collections.Concurrent.ConcurrentDictionary<(string TableName, int RecordId), DeferredConflictState> _deferredConflictCooldowns = new();
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, TransientBackoffState> _transientTableBackoffs = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _schemaCacheLock = new();
+    private readonly object _statusEmitLock = new();
+    private (DateTime LastSyncTime, int PendingRecords, bool IsConnected, string StatusMessage)? _lastEmittedStatusKey;
     private string? _absentRemoteTablesBaseUrl;
     private readonly HashSet<string> _absentRemoteTables = new(StringComparer.OrdinalIgnoreCase);
 
-    internal void ConfigureConflictRetryForTesting(TimeSpan cooldown, Func<DateTime>? utcNowProvider = null)
+    internal void ConfigureConflictRetryForTesting(TimeSpan cooldown, Func<DateTime>? utcNowProvider = null, TimeSpan? transientBaseDelay = null)
     {
         _conflictRetryCooldown = cooldown;
+        if (transientBaseDelay.HasValue)
+        {
+            _transientRetryBaseDelay = transientBaseDelay.Value;
+        }
         if (utcNowProvider != null)
         {
             _utcNowProvider = utcNowProvider;
@@ -191,6 +215,8 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
     public event Action? PullCompleted;
     public event Action? OperationalDataPulled;
     internal void RaisePullCompleted() => PullCompleted?.Invoke();
+
+    private readonly HashSet<string> _missingReconciledToPumpGuidUrls = new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly HashSet<string> OperationalDsmNotificationTables = new(StringComparer.OrdinalIgnoreCase)
     {
@@ -350,7 +376,6 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         new TableSyncConfig("DsmUsers", Array.Empty<FkMapping>()),
         new TableSyncConfig("DsmDevices", new[] { new FkMapping("DsmUserId", "DsmUsers") }),
         new TableSyncConfig("DsmPumpAssignments", new[] { new FkMapping("DsmUserId", "DsmUsers") }),
-        new TableSyncConfig("DsmApprovalAudits", Array.Empty<FkMapping>()),
         new TableSyncConfig("DsmAttendance", new[] { new FkMapping("DsmUserId", "DsmUsers") }),
         new TableSyncConfig("Creditors", Array.Empty<FkMapping>()),
         new TableSyncConfig("DebtorVehicles", new[] { new FkMapping("CreditorId", "Creditors") }),
@@ -368,7 +393,8 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         }),
         new TableSyncConfig("ShiftOtherCash", new[] { new FkMapping("ShiftId", "Shifts") }),
         new TableSyncConfig("ShiftFuelRates", new[] { new FkMapping("ShiftId", "Shifts") }),
-        new TableSyncConfig("DsmEntries", new[] { new FkMapping("ShiftId", "Shifts") }),
+        new TableSyncConfig("DsmEntries", new[] { new FkMapping("ShiftId", "Shifts"), new FkMapping("ReconciledToPumpId", "DsmEntries") }),
+        new TableSyncConfig("DsmApprovalAudits", Array.Empty<FkMapping>()),
         new TableSyncConfig("NozzleReadings", new[] { new FkMapping("DsmEntryId", "DsmEntries") }),
         new TableSyncConfig("PaymentCollections", new[] { new FkMapping("DsmEntryId", "DsmEntries") }),
         new TableSyncConfig("DebitEntries", new[] { new FkMapping("DsmEntryId", "DsmEntries") }),
@@ -428,6 +454,11 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
     {
         _logger.Information("Starting background sync engine...");
         _isStopped = false;
+        if (!_networkSubscribed)
+        {
+            NetworkChange.NetworkAvailabilityChanged += OnNetworkAvailabilityChanged;
+            _networkSubscribed = true;
+        }
         _syncTimer?.Dispose();
         _syncTimer = new Timer(async _ => await OnTimerTickAsync(), null, TimeSpan.FromSeconds(2), Timeout.InfiniteTimeSpan);
     }
@@ -436,9 +467,58 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
     {
         _logger.Information("Stopping background sync engine...");
         _isStopped = true;
+        if (_networkSubscribed)
+        {
+            NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+            _networkSubscribed = false;
+        }
+        CancelActiveSyncCycleHttp();
         _syncTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         _syncTimer?.Dispose();
         _syncTimer = null;
+    }
+
+    private void OnNetworkAvailabilityChanged(object? sender, NetworkAvailabilityEventArgs e)
+    {
+        if (e.IsAvailable)
+        {
+            _ = HandleConnectivityRestoredAsync();
+        }
+    }
+
+    /// <summary>
+    /// Automatically triggers an immediate sync cycle when connectivity returns while offline or when pending changes exist.
+    /// </summary>
+    public async Task HandleConnectivityRestoredAsync()
+    {
+        if (_isStopped || _isDisposed || IsSaveInProgress || _isSyncing) return;
+        try
+        {
+            bool shouldTrigger = !CurrentStatus.IsConnected
+                || await GetPendingCountAsync().ConfigureAwait(false) > 0
+                || await HasPendingOfflineDsmUsersAsync().ConfigureAwait(false);
+            if (shouldTrigger)
+            {
+                _logger.Information("Network connectivity restored; triggering immediate auto-sync cycle.");
+                await RunSyncCycleAsync(forcePull: false, waitForLock: false).ConfigureAwait(false);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Debug(ex, "Reconnect auto-sync attempt deferred cleanly");
+        }
+    }
+
+    private void CancelActiveSyncCycleHttp()
+    {
+        lock (_activeSyncCycleCtsLock)
+        {
+            try
+            {
+                _activeSyncCycleCts?.Cancel();
+            }
+            catch (ObjectDisposedException) { }
+        }
     }
 
     public void Dispose()
@@ -454,6 +534,9 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
     /// so nested save calls never deadlock, while awaiting active sync completion only at the outermost scope.
     /// </summary>
     public Task<IAsyncDisposable> BeginSaveScopeAsync(CancellationToken cancellationToken = default)
+        => BeginSaveScopeAsync(cancellationToken, preemptInFlightSyncHttp: false);
+
+    public Task<IAsyncDisposable> BeginSaveScopeAsync(CancellationToken cancellationToken, bool preemptInFlightSyncHttp)
     {
         var currentFlow = _saveFlowState.Value;
         if (currentFlow != null && currentFlow.Depth > 0)
@@ -464,10 +547,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
         var state = new SaveFlowState();
         _saveFlowState.Value = state;
-        return EnterOuterSaveScopeAsync(state, cancellationToken);
+        return EnterOuterSaveScopeAsync(state, cancellationToken, preemptInFlightSyncHttp);
     }
 
-    private async Task<IAsyncDisposable> EnterOuterSaveScopeAsync(SaveFlowState state, CancellationToken cancellationToken)
+    private async Task<IAsyncDisposable> EnterOuterSaveScopeAsync(SaveFlowState state, CancellationToken cancellationToken, bool preemptInFlightSyncHttp)
     {
         IncrementActiveSaveCount();
         Interlocked.Increment(ref _priorityWaiterCount);
@@ -476,7 +559,21 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             bool acquired;
             try
             {
-                acquired = await _syncLock.WaitAsync(SaveCoordinationTimeout, cancellationToken).ConfigureAwait(false);
+                if (preemptInFlightSyncHttp)
+                {
+                    // Short drain wait first; if background sync is stalled on an offline/slow HTTP call,
+                    // cancel its in-flight HTTP wait immediately so local SQLite saves never hang or fail.
+                    acquired = await _syncLock.WaitAsync(SavePreemptWaitTimeout, cancellationToken).ConfigureAwait(false);
+                    if (!acquired)
+                    {
+                        CancelActiveSyncCycleHttp();
+                        acquired = await _syncLock.WaitAsync(SaveCoordinationTimeout, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                else
+                {
+                    acquired = await _syncLock.WaitAsync(SaveCoordinationTimeout, cancellationToken).ConfigureAwait(false);
+                }
             }
             finally
             {
@@ -568,11 +665,44 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
     {
         var pendingTableNames = await context.SyncChangeLogs
             .AsNoTracking()
-            .Where(l => !l.IsSynced)
+            .Where(l => !l.IsSynced && !l.NeedsReview)
             .Select(l => l.TableName)
             .ToListAsync()
             .ConfigureAwait(false);
         return pendingTableNames.Count(t => SyncedTables.Contains(t));
+    }
+
+    public async Task<int> GetNeedsReviewCountAsync()
+    {
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            using var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
+            var names = await context.SyncChangeLogs
+                .AsNoTracking()
+                .Where(l => !l.IsSynced && l.NeedsReview)
+                .Select(l => l.TableName)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            return names.Count(t => SyncedTables.Contains(t));
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to get needs-review sync count");
+            return 0;
+        }
+    }
+
+    public async Task<List<SyncChangeLog>> GetNeedsReviewLogsAsync()
+    {
+        using var scope = _serviceProvider.CreateScope();
+        using var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
+        return await context.SyncChangeLogs
+            .AsNoTracking()
+            .Where(l => !l.IsSynced && l.NeedsReview)
+            .OrderByDescending(l => l.Id)
+            .ToListAsync()
+            .ConfigureAwait(false);
     }
 
     internal static SyncIdMapping? SelectStationScopedSettingsMapping(
@@ -628,6 +758,57 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         }
 
         return string.IsNullOrEmpty(normStation) ? list[0] : null;
+    }
+
+    /// <summary>
+    /// Selects <see cref="SyncIdMapping"/> rows to remove during deletion cleanup strictly scoped
+    /// to <paramref name="activeStationId"/>. Never removes mappings explicitly belonging to another station
+    /// or legacy null-StationId mappings owned by another station or mapping a different SyncGuid.
+    /// </summary>
+    public static List<SyncIdMapping> SelectStationOwnedMappingsForRemoval(
+        IEnumerable<SyncIdMapping> mappings,
+        string tableName,
+        int localId,
+        string? targetRecordGuid,
+        string? activeStationId,
+        IReadOnlyCollection<SyncChangeLog>? changeLogs = null)
+    {
+        var normStation = (activeStationId ?? string.Empty).Trim();
+        var normGuid = (targetRecordGuid ?? string.Empty).Trim();
+        var result = new List<SyncIdMapping>();
+
+        foreach (var mapping in mappings)
+        {
+            if (!string.Equals(mapping.TableName, tableName, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            bool idMatch = mapping.LocalId == localId;
+            bool guidMatch = !string.IsNullOrEmpty(normGuid) &&
+                string.Equals((mapping.RemoteGuid ?? string.Empty).Trim(), normGuid, StringComparison.OrdinalIgnoreCase);
+            if (!idMatch && !guidMatch)
+                continue;
+
+            if (!string.IsNullOrWhiteSpace(mapping.StationId))
+            {
+                if (!string.IsNullOrEmpty(normStation) &&
+                    string.Equals(mapping.StationId.Trim(), normStation, StringComparison.OrdinalIgnoreCase))
+                {
+                    result.Add(mapping);
+                }
+                continue;
+            }
+
+            if (IsLegacyMappingOwnedByDifferentStation(mapping, normStation, changeLogs))
+                continue;
+
+            if (!string.IsNullOrEmpty(normGuid) &&
+                !string.Equals((mapping.RemoteGuid ?? string.Empty).Trim(), normGuid, StringComparison.OrdinalIgnoreCase))
+                continue;
+
+            result.Add(mapping);
+        }
+
+        return result;
     }
 
     public static bool IsLegacyMappingOwnedByDifferentStation(
@@ -824,6 +1005,320 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                 _deferredConflictCooldowns.TryRemove((tableName, recordId), out _);
             }
         }
+    }
+
+    private bool TryGetActiveTransientBackoff(string tableName, string stationId, DateTime utcNow, out TransientBackoffState state)
+    {
+        if (_transientTableBackoffs.TryGetValue(tableName, out state!))
+        {
+            if (utcNow < state.NextRetryUtc &&
+                string.Equals(state.StationId, stationId, StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private TimeSpan RecordTransientTableBackoff(
+        string tableName,
+        string stationId,
+        int statusCode,
+        string errorMessage,
+        DateTime utcNow,
+        HttpResponseMessage? response = null)
+    {
+        int failures = 1;
+        if (_transientTableBackoffs.TryGetValue(tableName, out var prev) &&
+            string.Equals(prev.StationId, stationId, StringComparison.OrdinalIgnoreCase))
+        {
+            failures = prev.ConsecutiveFailures + 1;
+        }
+
+        TimeSpan delay;
+        if (response?.Headers?.RetryAfter?.Delta is { } retryDelta && retryDelta > TimeSpan.Zero)
+        {
+            delay = retryDelta > MaxTransientRetryDelay ? MaxTransientRetryDelay : retryDelta;
+        }
+        else if (response?.Headers?.RetryAfter?.Date is { } retryDate && retryDate.UtcDateTime > utcNow)
+        {
+            var delta = retryDate.UtcDateTime - utcNow;
+            delay = delta > MaxTransientRetryDelay ? MaxTransientRetryDelay : delta;
+        }
+        else
+        {
+            var factor = Math.Pow(2, Math.Min(6, failures - 1));
+            var baseMs = _transientRetryBaseDelay.TotalMilliseconds * factor;
+            var cappedMs = Math.Min(MaxTransientRetryDelay.TotalMilliseconds, baseMs);
+            var jitterMs = cappedMs > 0 ? Random.Shared.NextDouble() * (cappedMs * 0.25) : 0;
+            delay = TimeSpan.FromMilliseconds(cappedMs + jitterMs);
+        }
+
+        _transientTableBackoffs[tableName] = new TransientBackoffState(
+            stationId,
+            failures,
+            utcNow.Add(delay),
+            errorMessage,
+            statusCode);
+
+        return delay;
+    }
+
+    private static bool IsTransientHttpStatus(System.Net.HttpStatusCode statusCode)
+    {
+        int code = (int)statusCode;
+        return code == 429 || code == 408 || code >= 500;
+    }
+
+    private static bool IsSchemaOrAuthWideFailure(System.Net.HttpStatusCode statusCode, string error)
+    {
+        if (statusCode == System.Net.HttpStatusCode.Unauthorized ||
+            statusCode == System.Net.HttpStatusCode.Forbidden ||
+            statusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(error))
+            return false;
+
+        return error.Contains("PGRST205", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("PGRST204", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("PGRST200", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("PGRST202", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("\"42703\"", StringComparison.OrdinalIgnoreCase)
+            || IsMissingReconciledToPumpGuidColumnError("DsmEntries", error)
+            || error.Contains("\"42P01\"", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("\"42501\"", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("Could not find the table", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("row-level security", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("permission denied", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsRecordLevelConflictOrDataError(System.Net.HttpStatusCode statusCode, string error)
+    {
+        if (statusCode == System.Net.HttpStatusCode.Conflict ||
+            error.Contains("duplicate key", StringComparison.OrdinalIgnoreCase) ||
+            error.Contains("23505", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        if (statusCode == System.Net.HttpStatusCode.BadRequest ||
+            statusCode == System.Net.HttpStatusCode.UnprocessableEntity)
+        {
+            return !IsSchemaOrAuthWideFailure(statusCode, error);
+        }
+
+        return error.Contains("23503", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("23502", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("23514", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("22P02", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsMissingReconciledToPumpGuidColumnError(string tableName, string error)
+    {
+        if (!string.Equals(tableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) || string.IsNullOrWhiteSpace(error))
+            return false;
+
+        bool isMissingColCode = error.Contains("42703", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("PGRST204", StringComparison.OrdinalIgnoreCase);
+        return isMissingColCode && error.Contains("ReconciledToPumpGuid", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool IsDsmSlavePayload(Dictionary<string, object?> row)
+    {
+        if (TryGetDictValue(row, "ReconciledToPumpGuid", out var rg) && rg != null && !string.IsNullOrWhiteSpace(rg.ToString()))
+            return true;
+
+        if (TryGetDictValue(row, "ReconciledToPumpId", out var ri) && ri != null)
+        {
+            var raw = ri.ToString()?.Trim();
+            if (!string.IsNullOrWhiteSpace(raw) && !string.Equals(raw, "0", StringComparison.Ordinal))
+                return true;
+        }
+
+        return false;
+    }
+
+    private static async Task<int?> ResolveUniqueLocalPrimaryDsmEntryIdAsync(
+        FuelProDbContext context,
+        int? localShiftId,
+        string? dsmName)
+    {
+        var trimmedName = dsmName?.Trim() ?? string.Empty;
+        if (!localShiftId.HasValue || localShiftId.Value <= 0 || string.IsNullOrEmpty(trimmedName))
+            return null;
+
+        var matchingIds = await context.DsmEntries
+            .AsNoTracking()
+            .Where(e => e.ShiftId == localShiftId.Value
+                        && e.ReconciledToPumpId == null
+                        && e.DsmName.Trim().ToLower() == trimmedName.ToLower())
+            .Select(e => e.DsmEntryId)
+            .ToListAsync()
+            .ConfigureAwait(false);
+
+        foreach (var local in context.DsmEntries.Local)
+        {
+            if (local.ShiftId == localShiftId.Value
+                && local.ReconciledToPumpId == null
+                && local.DsmEntryId > 0
+                && string.Equals((local.DsmName ?? string.Empty).Trim(), trimmedName, StringComparison.OrdinalIgnoreCase)
+                && !matchingIds.Contains(local.DsmEntryId))
+            {
+                matchingIds.Add(local.DsmEntryId);
+            }
+        }
+
+        return matchingIds.Count == 1 ? matchingIds[0] : null;
+    }
+
+    private static async Task<bool> ValidateResolvedPrimaryDsmEntryAsync(
+        FuelProDbContext context,
+        int primaryLocalId,
+        int? slaveShiftId,
+        string? slaveDsmName)
+    {
+        if (primaryLocalId <= 0)
+            return false;
+
+        var primary = context.DsmEntries.Local.FirstOrDefault(e => e.DsmEntryId == primaryLocalId)
+            ?? await context.DsmEntries.AsNoTracking()
+                .FirstOrDefaultAsync(e => e.DsmEntryId == primaryLocalId)
+                .ConfigureAwait(false);
+        if (primary == null || primary.ReconciledToPumpId.HasValue)
+            return false;
+
+        if (slaveShiftId.HasValue && slaveShiftId.Value > 0 && primary.ShiftId != slaveShiftId.Value)
+            return false;
+
+        var trimmedSlaveName = (slaveDsmName ?? string.Empty).Trim();
+        var trimmedPrimaryName = (primary.DsmName ?? string.Empty).Trim();
+        if (!string.IsNullOrEmpty(trimmedSlaveName) &&
+            !string.Equals(trimmedPrimaryName, trimmedSlaveName, StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    private async Task<bool> IsIncomingNozzleReadingPumpCompatibleAsync(
+        FuelProDbContext context,
+        Dictionary<string, object?> dict,
+        string remoteGuid,
+        Dictionary<string, int> tableMap)
+    {
+        if (!TryGetDictValue(dict, "DsmEntryId", out var dsmObj) || dsmObj == null ||
+            !int.TryParse(dsmObj.ToString(), out var localDsmEntryId) || localDsmEntryId <= 0)
+        {
+            return true;
+        }
+
+        int nozzleNumber = 0;
+        if (TryGetDictValue(dict, "NozzleNumber", out var nrObj) && nrObj != null)
+        {
+            int.TryParse(nrObj.ToString(), out nozzleNumber);
+        }
+        else if (tableMap.TryGetValue(remoteGuid, out var existingNrId))
+        {
+            var existingNr = context.NozzleReadings.Local.FirstOrDefault(n => n.NozzleReadingId == existingNrId)
+                ?? await context.NozzleReadings.AsNoTracking().FirstOrDefaultAsync(n => n.NozzleReadingId == existingNrId).ConfigureAwait(false);
+            if (existingNr != null)
+                nozzleNumber = existingNr.NozzleNumber;
+        }
+
+        if (nozzleNumber <= 0)
+            return true;
+
+        var parentEntry = context.DsmEntries.Local.FirstOrDefault(e => e.DsmEntryId == localDsmEntryId)
+            ?? await context.DsmEntries.AsNoTracking()
+                .Include(e => e.Shift)
+                .FirstOrDefaultAsync(e => e.DsmEntryId == localDsmEntryId)
+                .ConfigureAwait(false);
+        if (parentEntry == null)
+            return true;
+
+        DateTime? shiftDate = parentEntry.Shift?.ShiftDate;
+        if (!shiftDate.HasValue && parentEntry.ShiftId > 0)
+        {
+            var shift = context.Shifts.Local.FirstOrDefault(s => s.ShiftId == parentEntry.ShiftId)
+                ?? await context.Shifts.AsNoTracking().FirstOrDefaultAsync(s => s.ShiftId == parentEntry.ShiftId).ConfigureAwait(false);
+            shiftDate = shift?.ShiftDate;
+        }
+
+        // Use this database's own PumpMappings as authoritative station pump-nozzle ownership
+        // (avoiding cross-test / cross-layout false positives from static PumpConfiguration defaults).
+        int mappedPumpId = 0;
+        if (shiftDate.HasValue && shiftDate.Value.Date < FuelPro.Core.Common.PumpConfiguration.Legacy22PumpCutoffDate)
+        {
+            mappedPumpId = FuelPro.Core.Common.PumpConfiguration.GetPumpIdForNozzle(nozzleNumber, shiftDate);
+        }
+        else
+        {
+            var dbMappings = await context.PumpMappings.AsNoTracking()
+                .Where(m => m.NozzleNumber == nozzleNumber)
+                .Select(m => new { m.PumpId, m.IsActive })
+                .ToListAsync()
+                .ConfigureAwait(false);
+            if (dbMappings.Count == 0)
+            {
+                bool anyDbMappings = await context.PumpMappings.AsNoTracking().AnyAsync().ConfigureAwait(false);
+                if (!anyDbMappings)
+                    return true;
+            }
+            else
+            {
+                var activeMatch = dbMappings.FirstOrDefault(m => m.IsActive) ?? dbMappings[0];
+                mappedPumpId = activeMatch.PumpId;
+            }
+        }
+
+        if (mappedPumpId <= 0)
+            return true;
+
+        var allowedPumps = new HashSet<int>();
+        if (parentEntry.PumpId > 0) allowedPumps.Add(parentEntry.PumpId);
+        foreach (var cp in parentEntry.GetEffectiveConnectedPumpIds())
+        {
+            if (cp > 0) allowedPumps.Add(cp);
+        }
+
+        if (parentEntry.ReconciledToPumpId == null)
+        {
+            var slavePumps = await context.DsmEntries.AsNoTracking()
+                .Where(s => s.ShiftId == parentEntry.ShiftId && s.ReconciledToPumpId == parentEntry.DsmEntryId)
+                .Select(s => s.PumpId)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            foreach (var sp in slavePumps)
+            {
+                if (sp > 0) allowedPumps.Add(sp);
+            }
+        }
+
+        if (allowedPumps.Count == 0 || allowedPumps.Contains(mappedPumpId))
+            return true;
+
+        if (_loggedDeferralKeys.Add($"pull-nr-foreign-pump:{remoteGuid}:{localDsmEntryId}:{nozzleNumber}"))
+        {
+            _logger.Warning(
+                "Pull: Blocked foreign-pump NozzleReading SyncGuid={Guid} (Nozzle {NozzleNo}, physical Pump {NozzlePump}) from attaching to DsmEntry LocalId={EntryId} (Pump {EntryPump}, AllowedPumps=[{Allowed}]).",
+                remoteGuid, nozzleNumber, mappedPumpId, localDsmEntryId, parentEntry.PumpId, string.Join(",", allowedPumps));
+        }
+
+        return false;
+    }
+
+    private static bool IsForeignKeyViolationError(string? error)
+    {
+        if (string.IsNullOrWhiteSpace(error))
+            return false;
+
+        return error.Contains("\"23503\"", StringComparison.OrdinalIgnoreCase)
+            || error.Contains("violates foreign key constraint", StringComparison.OrdinalIgnoreCase);
     }
 
     private bool IsTableKnownAbsentRemote(string? baseUrl, string tableName)
@@ -1030,15 +1525,16 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     !string.IsNullOrWhiteSpace(tablePushError) ? tablePushError : CurrentStatus.StatusMessage);
             }
 
-            if (!CurrentStatus.IsConnected)
+            bool pushedInThisCall = confirmedPushedRecords.Any(r =>
+                string.Equals(r.TableName, tableName, StringComparison.OrdinalIgnoreCase) && r.RecordId == localRecordId);
+
+            if (!pushedInThisCall && !CurrentStatus.IsConnected)
             {
                 return new RecordSyncVerificationResult(RecordSyncVerificationState.Offline, CurrentStatus.StatusMessage);
             }
 
             // If this call did not directly push the record (e.g. an earlier cycle had already marked it synced),
             // verify the exact remote record exists for this station before confirming success.
-            bool pushedInThisCall = confirmedPushedRecords.Any(r =>
-                string.Equals(r.TableName, tableName, StringComparison.OrdinalIgnoreCase) && r.RecordId == localRecordId);
 
             if (!pushedInThisCall)
             {
@@ -1208,6 +1704,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         catch (Exception ex) when (ex is HttpRequestException ||
                                    ex is System.Net.Sockets.SocketException ||
                                    ex is TaskCanceledException ||
+                                   ex is OperationCanceledException ||
                                    ex is System.IO.IOException ||
                                    ex.InnerException is HttpRequestException ||
                                    ex.InnerException is System.Net.Sockets.SocketException ||
@@ -1449,7 +1946,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
         foreach (var tableName in SyncedTables)
         {
-            if (tableName == "SyncChangeLogs") continue;
+            if (tableName == "SyncChangeLogs" || tableName == "Users") continue;
 
             var entityType = context.Model.GetEntityTypes().FirstOrDefault(t => t.GetTableName() == tableName);
             if (entityType == null) continue;
@@ -1681,6 +2178,12 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         }
 
         _isSyncing = true;
+        using var cycleCts = new CancellationTokenSource();
+        lock (_activeSyncCycleCtsLock)
+        {
+            _activeSyncCycleCts = cycleCts;
+        }
+        using var httpCancelScope = _httpClient.BeginCancellationScope(cycleCts.Token);
         try
         {
             var settings = await _configService.GetSettingsAsync().ConfigureAwait(false);
@@ -1704,10 +2207,11 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             {
                 _lastActiveStationId = activeStationNorm;
                 _deferredConflictCooldowns.Clear();
+                _transientTableBackoffs.Clear();
             }
 
-            // In Multi-Computer mode, verify device authorization before proceeding
-            if (settings.MultiComputerEnabled)
+            // In Multi-Computer mode (or non-Primary role), verify device authorization & authoritative role before proceeding
+            if (settings.MultiComputerEnabled || !string.Equals(settings.ComputerRole, "Primary", StringComparison.OrdinalIgnoreCase))
             {
                 var (isAuthorized, reason) = await _pairingService.CheckDeviceAuthorizationAsync(settings.StationId, settings.MachineId).ConfigureAwait(false);
                 if (!isAuthorized)
@@ -1717,17 +2221,29 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     _logger.Warning("Sync cycle aborted: Machine {MachineId} is revoked for station {StationId}: {Reason}", settings.MachineId, settings.StationId, reason);
                     return;
                 }
+
+                // Refresh settings in case CheckDeviceAuthorizationAsync synced a role update (Primary/Secondary/Tertiary)
+                settings = await _configService.GetSettingsAsync().ConfigureAwait(false);
             }
 
             var authService = _serviceProvider.GetRequiredService<AuthService>();
-            
-            bool isOwner = authService.IsOwner;
-            bool shouldPull = forcePull || isOwner || settings.MultiComputerEnabled || (DateTime.Now - _lastPullTime).TotalMinutes >= 1;
+            var capabilityService = _serviceProvider.GetService<IComputerCapabilityService>();
+            bool isTertiaryReadOnly = string.Equals(settings.ComputerRole, "Tertiary", StringComparison.OrdinalIgnoreCase)
+                || (capabilityService != null && !capabilityService.CanPushCloudSync && !authService.IsOwner);
 
-            // Check roles and route accordingly
-            if (authService.IsOwner)
+            bool isOwner = authService.IsOwner;
+            bool shouldPull = forcePull || isOwner || isTertiaryReadOnly || settings.MultiComputerEnabled || (DateTime.Now - _lastPullTime).TotalMinutes >= 1;
+
+            // Check roles and route accordingly: Owners and Tertiary read-only workstations NEVER push local mutations
+            if (authService.IsOwner || isTertiaryReadOnly)
             {
-                // Owner is read-only for transaction data at this terminal and pulls updates
+                // Owners with an active cloud operator session may still push pending offline DSM account provisioning
+                // (enforced server-side by dsm-auth-admin), without pushing operational SyncChangeLogs.
+                if (authService.IsOwner && !string.Equals(settings.ComputerRole, "Tertiary", StringComparison.OrdinalIgnoreCase))
+                {
+                    await TryProvisionPendingOfflineDsmUsersAsync().ConfigureAwait(false);
+                }
+
                 if (shouldPull)
                 {
                     await PerformPullAsync(settings, forcePull).ConfigureAwait(false);
@@ -1738,6 +2254,8 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             {
                 try
                 {
+                    await EnsureOneTimeConnectedSlavesRepairAsync(settings).ConfigureAwait(false);
+
                     await PerformPushAsync(settings, ignoreConflictBackoff: forcePull).ConfigureAwait(false);
 
                     if (shouldPull)
@@ -1753,6 +2271,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     UpdateStatus(settings.LastSyncTime, concPending, true, "Sync paused (retrying...)");
                 }
             }
+        }
+        catch (OperationCanceledException oce) when (cycleCts.IsCancellationRequested)
+        {
+            _logger.Information(oce, "Sync cycle HTTP wait cancelled cleanly (preempted by local save or shutdown).");
         }
         catch (Exception ex) when (ex is HttpRequestException ||
                                   ex is System.Net.Sockets.SocketException ||
@@ -1776,18 +2298,23 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     ? settings.LastSyncTime.ToLocalTime()
                     : settings.LastSyncTime).ToString("dd MMM yyyy hh:mm tt");
             CurrentStatus.StatusMessage = $"Offline\nPending Changes: {pendingCount}\nLast Successful Sync:\n{lastSyncDisplay}\nRetrying Automatically...";
-            SyncStatusChanged?.Invoke(CurrentStatus);
+            EmitStatusChangedIfDistinct(CurrentStatus.LastSyncTime, pendingCount, false, CurrentStatus.StatusMessage, logStatus: false);
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Sync cycle failed with fatal exception (Database/Data issue)");
             CurrentStatus.IsConnected = false;
             CurrentStatus.StatusMessage = $"Database Error: {ex.Message}";
-            SyncStatusChanged?.Invoke(CurrentStatus);
+            EmitStatusChangedIfDistinct(CurrentStatus.LastSyncTime, CurrentStatus.PendingRecords, false, CurrentStatus.StatusMessage, logStatus: false);
             throw; // Let database/mapping errors fail normally
         }
         finally
         {
+            lock (_activeSyncCycleCtsLock)
+            {
+                if (ReferenceEquals(_activeSyncCycleCts, cycleCts))
+                    _activeSyncCycleCts = null;
+            }
             _isSyncing = false;
             _syncLock.Release();
         }
@@ -2165,6 +2692,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             catch (Exception ex) when (ex is HttpRequestException ||
                                        ex is System.Net.Sockets.SocketException ||
                                        ex is TaskCanceledException ||
+                                       ex is OperationCanceledException ||
                                        ex is System.IO.IOException ||
                                        ex.InnerException is HttpRequestException ||
                                        ex.InnerException is System.Net.Sockets.SocketException ||
@@ -2183,23 +2711,186 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         return (true, anyJsonPayload, result);
     }
 
+    private static async Task UpsertLocalSyncTombstoneAsync(
+        FuelProDbContext context,
+        string stationId,
+        string tableName,
+        string recordGuid,
+        int? localRecordId,
+        string? sourceMachineId,
+        DateTime deletedAtUtc)
+    {
+        if (string.IsNullOrWhiteSpace(tableName) || string.IsNullOrWhiteSpace(recordGuid))
+            return;
+
+        var normStation = (stationId ?? string.Empty).Trim();
+        var normGuid = recordGuid.Trim();
+
+        var existing = context.SyncTombstones.Local.FirstOrDefault(t =>
+                string.Equals(t.StationId, normStation, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(t.TableName, tableName, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(t.RecordGuid, normGuid, StringComparison.OrdinalIgnoreCase))
+            ?? await context.SyncTombstones.FirstOrDefaultAsync(t =>
+                t.StationId == normStation &&
+                t.TableName == tableName &&
+                t.RecordGuid == normGuid).ConfigureAwait(false);
+
+        if (existing != null)
+        {
+            if (deletedAtUtc > existing.DeletedAtUtc)
+                existing.DeletedAtUtc = deletedAtUtc;
+            if (localRecordId.HasValue && localRecordId.Value > 0)
+                existing.LocalRecordId = localRecordId.Value;
+            if (!string.IsNullOrWhiteSpace(sourceMachineId))
+                existing.SourceMachineId = sourceMachineId.Trim();
+        }
+        else
+        {
+            context.SyncTombstones.Add(new SyncTombstone
+            {
+                StationId = normStation,
+                TableName = tableName,
+                RecordGuid = normGuid,
+                LocalRecordId = localRecordId ?? 0,
+                SourceMachineId = (sourceMachineId ?? string.Empty).Trim(),
+                DeletedAtUtc = deletedAtUtc
+            });
+        }
+    }
+
+    private async Task<Dictionary<string, (DateTime DeletedAtUtc, string? MachineId)>> FetchRemoteDeleteTombstonesByGuidsAsync(
+        string tableName,
+        string stationId,
+        IReadOnlyCollection<string> guids)
+    {
+        var result = new Dictionary<string, (DateTime DeletedAtUtc, string? MachineId)>(StringComparer.OrdinalIgnoreCase);
+        if (guids.Count == 0)
+            return result;
+
+        const int chunkSize = 50;
+        var distinctGuids = guids.Where(g => !string.IsNullOrWhiteSpace(g)).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+        var stationFilter = !string.IsNullOrWhiteSpace(stationId)
+            ? $"station_id=eq.{Uri.EscapeDataString(stationId.Trim())}&"
+            : string.Empty;
+
+        for (int i = 0; i < distinctGuids.Count; i += chunkSize)
+        {
+            var chunk = distinctGuids.Skip(i).Take(chunkSize).Select(Uri.EscapeDataString);
+            var guidFilter = string.Join(",", chunk);
+            var endpoint = $"SyncChangeLogs?{stationFilter}TableName=eq.{Uri.EscapeDataString(tableName)}&Operation=eq.DELETE&RecordGuid=in.({guidFilter})&select=Operation,RecordGuid,Timestamp,CreatedAt,machine_id";
+            try
+            {
+                var response = await _httpClient.SendRequestAsync(HttpMethod.Get, endpoint).ConfigureAwait(false);
+                if (!response.IsSuccessStatusCode)
+                    continue;
+
+                var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(body))
+                    continue;
+
+                var rows = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(body, PullJsonSettings);
+                if (rows == null) continue;
+
+                foreach (var row in rows)
+                {
+                    if (TryGetDictValue(row, "Operation", out var opObj) && opObj != null &&
+                        !string.Equals(opObj.ToString()!.Trim(), "DELETE", StringComparison.OrdinalIgnoreCase))
+                    {
+                        continue;
+                    }
+                    if (!TryGetDictValue(row, "RecordGuid", out var rgObj) || rgObj == null) continue;
+                    var guid = rgObj.ToString()!.Trim();
+                    if (string.IsNullOrEmpty(guid)) continue;
+
+                    DateTime deletedAtUtc = _utcNowProvider();
+                    if (TryGetDictValue(row, "Timestamp", out var tsObj) && tsObj != null)
+                        deletedAtUtc = ParseRemoteUtcOrNull(tsObj) ?? deletedAtUtc;
+                    else if (TryGetDictValue(row, "CreatedAt", out var caObj) && caObj != null)
+                        deletedAtUtc = ParseRemoteUtcOrNull(caObj) ?? deletedAtUtc;
+
+                    var machineId = TryGetDictValue(row, "machine_id", out var mObj) && mObj != null ? mObj.ToString() : null;
+                    if (!result.TryGetValue(guid, out var existing) || deletedAtUtc > existing.DeletedAtUtc)
+                    {
+                        result[guid] = (deletedAtUtc, machineId);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is HttpRequestException ||
+                                       ex is System.Net.Sockets.SocketException ||
+                                       ex is TaskCanceledException ||
+                                       ex is OperationCanceledException ||
+                                       ex is System.IO.IOException ||
+                                       ex.InnerException is HttpRequestException ||
+                                       ex.InnerException is System.Net.Sockets.SocketException ||
+                                       ex.InnerException is TaskCanceledException ||
+                                       ex.InnerException is System.IO.IOException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                _logger.Debug(ex, "Remote delete tombstone lookup skipped for {Table}.", tableName);
+            }
+        }
+
+        return result;
+    }
+
+    private static bool IsCashDenominationReenableAllowed(
+        string tableName,
+        DateTime localOrRemoteTimestampUtc,
+        DateTime deletedAtUtc,
+        bool isSameMachineReplacement = false)
+    {
+        if (!string.Equals(tableName, "CashDenominations", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        return isSameMachineReplacement || localOrRemoteTimestampUtc > deletedAtUtc.AddSeconds(2);
+    }
+
     private sealed class PendingPullConflictState
     {
         public Dictionary<(string TableName, int RecordId), DateTime> PendingLogsByRecord { get; } = new();
         public HashSet<int> DeferredDsmEntryIds { get; } = new();
+        public Dictionary<string, HashSet<int>> DeferredRecordIdsByTable { get; } = new(StringComparer.OrdinalIgnoreCase);
         public int ConflictCount { get; set; }
+        public int IsolatedDuplicateCount { get; set; }
+
+        public void MarkTableRecordDeferred(string tableName, int recordId)
+        {
+            if (recordId <= 0) return;
+            if (!DeferredRecordIdsByTable.TryGetValue(tableName, out var set))
+            {
+                set = new HashSet<int>();
+                DeferredRecordIdsByTable[tableName] = set;
+            }
+            set.Add(recordId);
+            if (string.Equals(tableName, "DsmEntries", StringComparison.OrdinalIgnoreCase))
+            {
+                DeferredDsmEntryIds.Add(recordId);
+            }
+        }
     }
 
     private static async Task SyncPaymentCollectionItemsFromJsonAsync(FuelProDbContext context, PaymentCollection pc)
     {
-        if (string.IsNullOrWhiteSpace(pc.DynamicItemsJson)) return;
-        var incomingItems = JsonConvert.DeserializeObject<List<PaymentCollectionItem>>(pc.DynamicItemsJson);
-        if (incomingItems == null) return;
+        List<PaymentCollectionItem>? incomingItems;
+        if (string.IsNullOrWhiteSpace(pc.DynamicItemsJson))
+        {
+            incomingItems = new List<PaymentCollectionItem>();
+        }
+        else
+        {
+            incomingItems = JsonConvert.DeserializeObject<List<PaymentCollectionItem>>(pc.DynamicItemsJson);
+            if (incomingItems == null) return;
+        }
 
         var existing = await context.PaymentCollectionItems
             .Where(i => i.PaymentId == pc.PaymentId)
             .OrderBy(i => i.Id)
             .ToListAsync();
+
+        if (existing.Count == 0 && incomingItems.Count == 0) return;
 
         PaymentCollection.ReconcileItems(
             existing,
@@ -2207,6 +2898,101 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             pc.PaymentId,
             added => context.PaymentCollectionItems.Add(added),
             removed => context.PaymentCollectionItems.Remove(removed));
+    }
+
+    private static async Task<bool> IsPaymentCollectionEffectivelyEmptyAsync(FuelProDbContext context, PaymentCollection pc)
+    {
+        bool scalarsZero =
+            pc.PhonePeMorning == 0 && pc.PhonePeDay == 0 && pc.PhonePeNight == 0 &&
+            pc.PhonePeCardMorning == 0 && pc.PhonePeCardDay == 0 && pc.PhonePeCardNight == 0 &&
+            pc.CreditCardMorning == 0 && pc.CreditCardDay == 0 && pc.CreditCardNight == 0 &&
+            pc.PetroCardMorning == 0 && pc.PetroCardDay == 0 && pc.PetroCardNight == 0 &&
+            pc.CashDeposit == 0 && pc.Others == 0 && pc.CollectionReduction == 0 &&
+            string.IsNullOrWhiteSpace(pc.DynamicItemsJson);
+
+        if (!scalarsZero) return false;
+        if (pc.PaymentId <= 0) return true;
+
+        return !await context.PaymentCollectionItems.AnyAsync(i => i.PaymentId == pc.PaymentId).ConfigureAwait(false);
+    }
+
+    private static async Task AdoptCanonicalStationMappingAsync(
+        FuelProDbContext context,
+        SyncSettings settings,
+        Dictionary<string, Dictionary<int, string>> localToGuid,
+        string tableName,
+        int localId,
+        string remoteGuid)
+    {
+        var activeStation = (settings.StationId ?? string.Empty).Trim();
+        var staleMappings = await context.SyncIdMappings
+            .Where(m => m.TableName == tableName && (m.LocalId == localId || m.RemoteGuid == remoteGuid))
+            .ToListAsync();
+        var stationScopedStale = staleMappings
+            .Where(m => string.IsNullOrWhiteSpace(m.StationId) || string.Equals(m.StationId.Trim(), activeStation, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        if (stationScopedStale.Count > 0)
+        {
+            context.SyncIdMappings.RemoveRange(stationScopedStale);
+            await context.SaveChangesAsync();
+        }
+        var localStaleMappings = context.SyncIdMappings.Local
+            .Where(m => m.TableName == tableName
+                && (m.LocalId == localId || string.Equals(m.RemoteGuid, remoteGuid, StringComparison.OrdinalIgnoreCase))
+                && (string.IsNullOrWhiteSpace(m.StationId) || string.Equals(m.StationId.Trim(), activeStation, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        foreach (var localStale in localStaleMappings)
+        {
+            var localEntry = context.Entry(localStale);
+            if (localEntry.State == EntityState.Added)
+            {
+                localEntry.State = EntityState.Detached;
+            }
+            else if (localEntry.State != EntityState.Deleted && localEntry.State != EntityState.Detached)
+            {
+                context.SyncIdMappings.Remove(localStale);
+            }
+        }
+        if (localToGuid.TryGetValue(tableName, out var lMap))
+        {
+            lMap.Remove(localId);
+        }
+    }
+
+    private static async Task UpsertCanonicalStationMappingAsync(
+        FuelProDbContext context,
+        SyncSettings settings,
+        Dictionary<string, Dictionary<int, string>> localToGuid,
+        string tableName,
+        int localId,
+        string remoteGuid)
+    {
+        await AdoptCanonicalStationMappingAsync(context, settings, localToGuid, tableName, localId, remoteGuid).ConfigureAwait(false);
+        var activeStation = (settings.StationId ?? string.Empty).Trim();
+        context.SyncIdMappings.Add(new SyncIdMapping
+        {
+            TableName = tableName,
+            LocalId = localId,
+            RemoteGuid = remoteGuid,
+            StationId = string.IsNullOrEmpty(activeStation) ? null : activeStation
+        });
+        await context.SaveChangesAsync().ConfigureAwait(false);
+        if (!localToGuid.TryGetValue(tableName, out var map))
+        {
+            map = new Dictionary<int, string>();
+            localToGuid[tableName] = map;
+        }
+        map[localId] = remoteGuid;
+    }
+
+    private static void DetachPendingEntityChanges(FuelProDbContext context)
+    {
+        foreach (var entry in context.ChangeTracker.Entries()
+            .Where(e => e.State is EntityState.Added or EntityState.Modified or EntityState.Deleted)
+            .ToList())
+        {
+            entry.State = EntityState.Detached;
+        }
     }
 
     private async Task<bool> BackfillZeroHistoricalPaymentCollectionsAsync(
@@ -2329,6 +3115,531 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         return updatedCount > 0;
     }
 
+    private static string GetConnectedSlavesRepairMetaKey(string stationId) =>
+        $"Sync.ReconciledToPumpGuidRepairDone:{stationId.Trim()}";
+
+    private bool IsReconciledToPumpGuidMarkedMissing(string? baseUrl)
+    {
+        var normUrl = (baseUrl ?? string.Empty).TrimEnd('/');
+        lock (_schemaCacheLock)
+        {
+            return !string.IsNullOrEmpty(normUrl) && _missingReconciledToPumpGuidUrls.Contains(normUrl);
+        }
+    }
+
+    private void MarkReconciledToPumpGuidMissing(string? baseUrl)
+    {
+        var normUrl = (baseUrl ?? string.Empty).TrimEnd('/');
+        if (string.IsNullOrEmpty(normUrl)) return;
+        lock (_schemaCacheLock)
+        {
+            _missingReconciledToPumpGuidUrls.Add(normUrl);
+        }
+    }
+
+    private void ClearReconciledToPumpGuidMissing(string? baseUrl)
+    {
+        var normUrl = (baseUrl ?? string.Empty).TrimEnd('/');
+        if (string.IsNullOrEmpty(normUrl)) return;
+        lock (_schemaCacheLock)
+        {
+            _missingReconciledToPumpGuidUrls.Remove(normUrl);
+        }
+    }
+
+    private async Task EnsureOneTimeConnectedSlavesRepairAsync(SyncSettings settings)
+    {
+        if (string.IsNullOrWhiteSpace(settings.StationId) ||
+            !settings.SyncEnabled ||
+            string.IsNullOrWhiteSpace(settings.SupabaseUrl) ||
+            string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
+        {
+            return;
+        }
+
+        if (IsReconciledToPumpGuidMarkedMissing(settings.SupabaseUrl))
+        {
+            return;
+        }
+
+        using var scope = _serviceProvider.CreateScope();
+        using var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
+        var metaKey = GetConnectedSlavesRepairMetaKey(settings.StationId);
+        var alreadyDone = await context.AppMeta
+            .AsNoTracking()
+            .AnyAsync(m => m.Key == metaKey && m.Value == "true")
+            .ConfigureAwait(false);
+        if (alreadyDone)
+        {
+            return;
+        }
+
+        await RepairConnectedSlavesInternalAsync(settings, forceRun: false).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Manually triggers or re-runs repair of connected slave DsmEntries to populate remote
+    /// <c>DsmEntries.ReconciledToPumpGuid</c> for the current station (primaries first).
+    /// </summary>
+    public async Task<(bool Success, int RepairedCount, int SkippedCount, string Message)> RepairConnectedSlavesAsync(bool forceRun = true)
+    {
+        var settings = await _configService.GetSettingsAsync().ConfigureAwait(false);
+        if (!settings.SyncEnabled || string.IsNullOrWhiteSpace(settings.SupabaseUrl) || string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
+        {
+            return (false, 0, 0, "Cloud sync is not configured or disabled.");
+        }
+
+        if (string.IsNullOrWhiteSpace(settings.StationId))
+        {
+            return (false, 0, 0, "Active Station ID is not configured.");
+        }
+
+        if (forceRun)
+        {
+            ClearReconciledToPumpGuidMissing(settings.SupabaseUrl);
+        }
+
+        _httpClient.Configure(settings.SupabaseUrl, settings.SupabaseApiKey);
+        return await RepairConnectedSlavesInternalAsync(settings, forceRun).ConfigureAwait(false);
+    }
+
+    private async Task<(bool Success, int RepairedCount, int SkippedCount, string Message)> RepairConnectedSlavesInternalAsync(
+        SyncSettings settings,
+        bool forceRun)
+    {
+        var activeStation = settings.StationId.Trim();
+        var metaKey = GetConnectedSlavesRepairMetaKey(activeStation);
+
+        using var scope = _serviceProvider.CreateScope();
+        using var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
+
+        if (!forceRun)
+        {
+            var doneRow = await context.AppMeta
+                .AsNoTracking()
+                .FirstOrDefaultAsync(m => m.Key == metaKey && m.Value == "true")
+                .ConfigureAwait(false);
+            if (doneRow != null)
+            {
+                return (true, 0, 0, "Connected slaves already repaired for this station.");
+            }
+        }
+
+        var localSlaves = await context.DsmEntries
+            .Where(e => e.ReconciledToPumpId.HasValue)
+            .OrderBy(e => e.DsmEntryId)
+            .ToListAsync()
+            .ConfigureAwait(false);
+
+        if (localSlaves.Count == 0)
+        {
+            await MarkRepairDoneFlagAsync(context, metaKey).ConfigureAwait(false);
+            return (true, 0, 0, "No connected slave entries found to repair.");
+        }
+
+        var allMappings = await context.SyncIdMappings.ToListAsync().ConfigureAwait(false);
+        var stationProvenanceLogs = await context.SyncChangeLogs
+            .AsNoTracking()
+            .Where(l => l.IsSynced && !string.IsNullOrEmpty(l.StationId) && l.StationId != activeStation && l.StationId != settings.StationId)
+            .ToListAsync()
+            .ConfigureAwait(false);
+        var localToGuid = BuildStationScopedLocalToGuid(allMappings, settings.StationId, stationProvenanceLogs);
+
+        var primaryCache = await context.DsmEntries
+            .AsNoTracking()
+            .Where(e => e.ReconciledToPumpId == null)
+            .ToDictionaryAsync(e => e.DsmEntryId)
+            .ConfigureAwait(false);
+
+        var validPairs = new List<(DsmEntry Primary, DsmEntry Slave, string PrimaryGuid, string SlaveGuid)>();
+        var neededShiftIds = new HashSet<int>();
+        var skippedCount = 0;
+
+        foreach (var slave in localSlaves)
+        {
+            int primaryLocalId = slave.ReconciledToPumpId!.Value;
+
+            if (primaryLocalId <= 0 || primaryLocalId == slave.DsmEntryId)
+            {
+                skippedCount++;
+                _logger.Warning(
+                    "RepairConnectedSlaves skipped self-referencing or invalid slave DsmEntryId={SlaveId} (ReconciledToPumpId={PrimaryId}).",
+                    slave.DsmEntryId, primaryLocalId);
+                continue;
+            }
+
+            var slaveMappings = allMappings
+                .Where(m => string.Equals(m.TableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) && m.LocalId == slave.DsmEntryId)
+                .ToList();
+            if (slaveMappings.Count > 0 && SelectStationScopedMapping(slaveMappings, "DsmEntries", slave.DsmEntryId, activeStation, stationProvenanceLogs) == null)
+            {
+                skippedCount++;
+                _logger.Warning(
+                    "RepairConnectedSlaves skipped slave DsmEntryId={SlaveId}: belongs to another station, not '{StationId}'.",
+                    slave.DsmEntryId, activeStation);
+                continue;
+            }
+
+            if (!primaryCache.TryGetValue(primaryLocalId, out var primary))
+            {
+                skippedCount++;
+                _logger.Warning(
+                    "RepairConnectedSlaves skipped slave DsmEntryId={SlaveId}: missing local primary DsmEntryId={PrimaryId}.",
+                    slave.DsmEntryId, primaryLocalId);
+                continue;
+            }
+
+            if (primary.ShiftId != slave.ShiftId ||
+                !string.Equals((primary.DsmName ?? string.Empty).Trim(), (slave.DsmName ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                skippedCount++;
+                _logger.Warning(
+                    "RepairConnectedSlaves skipped slave DsmEntryId={SlaveId} (ShiftId={SlaveShift}, Dsm='{SlaveDsm}'): local primary DsmEntryId={PrimaryId} differs (ShiftId={PrimaryShift}, Dsm='{PrimaryDsm}'). Refusing raw local_id attachment.",
+                    slave.DsmEntryId, slave.ShiftId, slave.DsmName, primaryLocalId, primary.ShiftId, primary.DsmName);
+                continue;
+            }
+
+            var primaryScopedMappings = allMappings
+                .Where(m => string.Equals(m.TableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) && m.LocalId == primaryLocalId)
+                .ToList();
+            if (primaryScopedMappings.Count > 0 && SelectStationScopedMapping(primaryScopedMappings, "DsmEntries", primaryLocalId, activeStation, stationProvenanceLogs) == null)
+            {
+                skippedCount++;
+                _logger.Warning(
+                    "RepairConnectedSlaves skipped slave DsmEntryId={SlaveId}: primary DsmEntryId={PrimaryId} belongs to another station.",
+                    slave.DsmEntryId, primaryLocalId);
+                continue;
+            }
+
+            var distinctStationPrimaryGuids = primaryScopedMappings
+                .Where(m => !string.IsNullOrWhiteSpace(m.RemoteGuid) &&
+                            (string.IsNullOrWhiteSpace(m.StationId) ||
+                             string.Equals(m.StationId.Trim(), activeStation, StringComparison.OrdinalIgnoreCase)))
+                .Select(m => m.RemoteGuid.Trim())
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .ToList();
+            if (distinctStationPrimaryGuids.Count > 1)
+            {
+                skippedCount++;
+                _logger.Warning(
+                    "RepairConnectedSlaves skipped slave DsmEntryId={SlaveId}: ambiguous primary DsmEntryId={PrimaryId} ({Count} SyncGuids).",
+                    slave.DsmEntryId, primaryLocalId, distinctStationPrimaryGuids.Count);
+                continue;
+            }
+
+            var primaryGuid = await GetOrCreateSyncGuidAsync(context, localToGuid, "DsmEntries", primary.DsmEntryId, settings).ConfigureAwait(false);
+            var slaveGuid = await GetOrCreateSyncGuidAsync(context, localToGuid, "DsmEntries", slave.DsmEntryId, settings).ConfigureAwait(false);
+            if (!Guid.TryParse(primaryGuid, out _) || !Guid.TryParse(slaveGuid, out _) || string.Equals(primaryGuid, slaveGuid, StringComparison.OrdinalIgnoreCase))
+            {
+                skippedCount++;
+                _logger.Warning(
+                    "RepairConnectedSlaves skipped slave DsmEntryId={SlaveId}: invalid or self-matching SyncGuid mapping.",
+                    slave.DsmEntryId);
+                continue;
+            }
+
+            neededShiftIds.Add(primary.ShiftId);
+            neededShiftIds.Add(slave.ShiftId);
+            validPairs.Add((primary, slave, primaryGuid, slaveGuid));
+        }
+
+        if (validPairs.Count == 0)
+        {
+            await context.SaveChangesAsync().ConfigureAwait(false);
+            await MarkRepairDoneFlagAsync(context, metaKey).ConfigureAwait(false);
+            return (true, 0, skippedCount, $"Repair complete: 0 slave(s) pushed, {skippedCount} skipped.");
+        }
+
+        // Ensure referenced Shifts exist remotely before pushing primaries & slaves
+        var shiftGuidByLocalId = new Dictionary<int, string>();
+        var shiftPayloads = new List<Dictionary<string, object?>>();
+        var localShifts = await context.Shifts
+            .AsNoTracking()
+            .Where(s => neededShiftIds.Contains(s.ShiftId))
+            .ToListAsync()
+            .ConfigureAwait(false);
+        foreach (var sh in localShifts)
+        {
+            var shGuid = await GetOrCreateSyncGuidAsync(context, localToGuid, "Shifts", sh.ShiftId, settings).ConfigureAwait(false);
+            shiftGuidByLocalId[sh.ShiftId] = shGuid;
+            var shDict = GetDatabaseValues(context, sh);
+            shDict["SyncGuid"] = shGuid;
+            shDict["station_id"] = activeStation;
+            shDict["local_id"] = sh.ShiftId;
+            shDict["machine_id"] = settings.MachineId;
+            shDict["updated_at"] = SyncTimestampHelper.FormatUtcIso(TryGetEntityAuthorityUpdatedUtc(context, sh) ?? DateTime.UtcNow);
+            shiftPayloads.Add(shDict);
+        }
+
+        if (shiftPayloads.Count > 0)
+        {
+            var shiftGuids = shiftPayloads.Select(d => d["SyncGuid"]!.ToString()!).ToList();
+            var (shCheckOk, shHadJson, existingShifts) = await FetchRemoteMetadataByGuidsAsync("Shifts", shiftGuids).ConfigureAwait(false);
+            if (!shCheckOk)
+            {
+                return (false, 0, skippedCount, "Repair deferred: failed to verify Shifts on Supabase.");
+            }
+            var missingShiftPayloads = shHadJson
+                ? shiftPayloads.Where(d => !existingShifts.ContainsKey(d["SyncGuid"]!.ToString()!)).ToList()
+                : shiftPayloads;
+            if (missingShiftPayloads.Count > 0)
+            {
+                var shResp = await _httpClient.SendRequestAsync(HttpMethod.Post, "Shifts", JsonConvert.SerializeObject(missingShiftPayloads), isUpsert: true, onConflict: "SyncGuid").ConfigureAwait(false);
+                if (!shResp.IsSuccessStatusCode)
+                {
+                    var err = await shResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                    return (false, 0, skippedCount, $"Repair failed pushing Shifts: {err}");
+                }
+            }
+        }
+
+        Dictionary<string, object?> BuildDsmRepairDict(DsmEntry entry, string syncGuid, int? localPrimaryId, string? primaryGuid)
+        {
+            var d = GetDatabaseValues(context, entry);
+            d["SyncGuid"] = syncGuid;
+            d["station_id"] = activeStation;
+            d["local_id"] = entry.DsmEntryId;
+            d["machine_id"] = settings.MachineId;
+            d["updated_at"] = SyncTimestampHelper.FormatUtcIso(TryGetEntityAuthorityUpdatedUtc(context, entry) ?? DateTime.UtcNow);
+            if (shiftGuidByLocalId.TryGetValue(entry.ShiftId, out var sg))
+            {
+                d["ShiftId"] = sg;
+            }
+            d["ReconciledToPumpId"] = localPrimaryId;
+            d["ReconciledToPumpGuid"] = primaryGuid;
+            return d;
+        }
+
+        // Push distinct primaries first (only missing remote ones so newer remote edits are never overwritten),
+        // then push slaves with dual-written ReconciledToPumpGuid + integer ReconciledToPumpId.
+        var distinctPrimaries = validPairs
+            .GroupBy(p => p.Primary.DsmEntryId)
+            .Select(g => g.First())
+            .Select(p => BuildDsmRepairDict(p.Primary, p.PrimaryGuid, null, null))
+            .ToList();
+
+        var primaryGuids = distinctPrimaries.Select(d => d["SyncGuid"]!.ToString()!).ToList();
+        var (priCheckOk, priHadJson, existingPrimaries) = await FetchRemoteMetadataByGuidsAsync("DsmEntries", primaryGuids).ConfigureAwait(false);
+        if (!priCheckOk)
+        {
+            return (false, 0, skippedCount, "Repair deferred: failed to verify primary DsmEntries on Supabase.");
+        }
+
+        var primariesToPush = priHadJson
+            ? distinctPrimaries.Where(d => !existingPrimaries.ContainsKey(d["SyncGuid"]!.ToString()!)).ToList()
+            : distinctPrimaries;
+
+        if (primariesToPush.Count > 0)
+        {
+            var priResp = await _httpClient.SendRequestAsync(HttpMethod.Post, "DsmEntries", JsonConvert.SerializeObject(primariesToPush), isUpsert: true, onConflict: "SyncGuid").ConfigureAwait(false);
+            if (!priResp.IsSuccessStatusCode)
+            {
+                var err = await priResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                if (IsMissingReconciledToPumpGuidColumnError("DsmEntries", err))
+                {
+                    MarkReconciledToPumpGuidMissing(settings.SupabaseUrl);
+                    var migMsg = $"Supabase schema migration required: DsmEntries.ReconciledToPumpGuid column is missing (42703/PGRST204): {err}";
+                    SetTablePushError("DsmEntries", migMsg, isConflict: false);
+                    return (false, 0, skippedCount, migMsg);
+                }
+                SetTablePushError("DsmEntries", $"Repair failed pushing primary DsmEntries: {err}", isConflict: false);
+                return (false, 0, skippedCount, $"Repair failed pushing primary DsmEntries: {err}");
+            }
+        }
+
+        var slavePayloads = validPairs
+            .Select(p => BuildDsmRepairDict(p.Slave, p.SlaveGuid, p.Slave.ReconciledToPumpId, p.PrimaryGuid))
+            .ToList();
+
+        var slaveResp = await _httpClient.SendRequestAsync(HttpMethod.Post, "DsmEntries", JsonConvert.SerializeObject(slavePayloads), isUpsert: true, onConflict: "SyncGuid").ConfigureAwait(false);
+        if (!slaveResp.IsSuccessStatusCode)
+        {
+            var err = await slaveResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+            if (IsMissingReconciledToPumpGuidColumnError("DsmEntries", err))
+            {
+                MarkReconciledToPumpGuidMissing(settings.SupabaseUrl);
+                var migMsg = $"Supabase schema migration required: DsmEntries.ReconciledToPumpGuid column is missing (42703/PGRST204): {err}";
+                SetTablePushError("DsmEntries", migMsg, isConflict: false);
+                return (false, 0, skippedCount, migMsg);
+            }
+            SetTablePushError("DsmEntries", $"Repair failed pushing connected slaves: {err}", isConflict: false);
+            return (false, 0, skippedCount, $"Repair failed pushing connected slaves: {err}");
+        }
+
+        await context.SaveChangesAsync().ConfigureAwait(false);
+        await MarkRepairDoneFlagAsync(context, metaKey).ConfigureAwait(false);
+
+        var summary = $"Repaired {validPairs.Count} connected slave(s) (skipped {skippedCount}).";
+        _logger.Information("Connected slaves ReconciledToPumpGuid repair completed for station {StationId}: {Summary}", activeStation, summary);
+        return (true, validPairs.Count, skippedCount, summary);
+    }
+
+    private static async Task MarkRepairDoneFlagAsync(FuelProDbContext context, string metaKey)
+    {
+        var row = await context.AppMeta.FirstOrDefaultAsync(m => m.Key == metaKey).ConfigureAwait(false);
+        if (row == null)
+        {
+            context.AppMeta.Add(new AppMeta { Key = metaKey, Value = "true" });
+        }
+        else
+        {
+            row.Value = "true";
+        }
+        await context.SaveChangesAsync().ConfigureAwait(false);
+    }
+
+    private static bool IsPaymentCollectionEffectivelyEmptyInMemory(PaymentCollection? pc)
+    {
+        if (pc == null) return true;
+        bool scalarsZero =
+            pc.PhonePeMorning == 0 && pc.PhonePeDay == 0 && pc.PhonePeNight == 0 &&
+            pc.PhonePeCardMorning == 0 && pc.PhonePeCardDay == 0 && pc.PhonePeCardNight == 0 &&
+            pc.CreditCardMorning == 0 && pc.CreditCardDay == 0 && pc.CreditCardNight == 0 &&
+            pc.PetroCardMorning == 0 && pc.PetroCardDay == 0 && pc.PetroCardNight == 0 &&
+            pc.CashDeposit == 0 && pc.Others == 0 && pc.CollectionReduction == 0 &&
+            string.IsNullOrWhiteSpace(pc.DynamicItemsJson);
+        return scalarsZero && (pc.Items == null || pc.Items.Count == 0);
+    }
+
+    private async Task<Dictionary<string, List<Dictionary<string, object?>>>> FetchMissingDsmChildrenForRecoveryAsync(
+        FuelProDbContext context,
+        SyncSettings settings,
+        Dictionary<string, Dictionary<int, string>> localToGuid,
+        PendingPullConflictState conflictState,
+        HashSet<string> touchedDsmEntryGuids,
+        Dictionary<string, HashSet<string>> fetchedGuidsByTableThisCycle)
+    {
+        var recoveredByTable = new Dictionary<string, List<Dictionary<string, object?>>>(StringComparer.OrdinalIgnoreCase);
+        if (string.IsNullOrWhiteSpace(settings.StationId)) return recoveredByTable;
+        if (!localToGuid.TryGetValue("DsmEntries", out var dsmLocalToGuid) || dsmLocalToGuid.Count == 0)
+            return recoveredByTable;
+
+        var mappedIds = dsmLocalToGuid.Keys.ToList();
+        var entries = await context.DsmEntries
+            .AsNoTracking()
+            .Where(e => mappedIds.Contains(e.DsmEntryId))
+            .Include(e => e.NozzleReadings)
+            .Include(e => e.PaymentCollection)
+                .ThenInclude(p => p!.Items)
+            .Include(e => e.CashDenominations)
+            .Include(e => e.DebitEntries)
+            .Include(e => e.TestingEntries)
+            .Include(e => e.Expenses)
+            .Include(e => e.PersonalDebtors)
+            .Include(e => e.KhandharePetroleumEntries)
+            .ToListAsync()
+            .ConfigureAwait(false);
+
+        if (entries.Count == 0) return recoveredByTable;
+
+        var childTargets = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["NozzleReadings"] = new(StringComparer.OrdinalIgnoreCase),
+            ["PaymentCollections"] = new(StringComparer.OrdinalIgnoreCase),
+            ["CashDenominations"] = new(StringComparer.OrdinalIgnoreCase),
+            ["DebitEntries"] = new(StringComparer.OrdinalIgnoreCase),
+            ["TestingEntries"] = new(StringComparer.OrdinalIgnoreCase),
+            ["Expenses"] = new(StringComparer.OrdinalIgnoreCase),
+            ["DsmPersonalDebtors"] = new(StringComparer.OrdinalIgnoreCase),
+            ["KhandharePetroleumEntries"] = new(StringComparer.OrdinalIgnoreCase)
+        };
+
+        foreach (var entry in entries)
+        {
+            if (conflictState.DeferredDsmEntryIds.Contains(entry.DsmEntryId) ||
+                conflictState.PendingLogsByRecord.ContainsKey(("DsmEntries", entry.DsmEntryId)))
+            {
+                continue;
+            }
+            if (!dsmLocalToGuid.TryGetValue(entry.DsmEntryId, out var dsmGuid) || string.IsNullOrWhiteSpace(dsmGuid))
+            {
+                continue;
+            }
+
+            bool wasTouched = touchedDsmEntryGuids.Contains(dsmGuid);
+            bool hasExpectedCollection = entry.TotalInDirect > 0 || entry.TotalCollection > 0;
+            bool isSlave = entry.ReconciledToPumpId.HasValue;
+
+            if ((entry.NozzleReadings == null || entry.NozzleReadings.Count == 0) && (entry.GrossSales > 0 || wasTouched))
+                childTargets["NozzleReadings"].Add(dsmGuid);
+            else if (wasTouched)
+                childTargets["NozzleReadings"].Add(dsmGuid);
+
+            if (!isSlave && (entry.PaymentCollection == null || (hasExpectedCollection && IsPaymentCollectionEffectivelyEmptyInMemory(entry.PaymentCollection)) || wasTouched))
+                childTargets["PaymentCollections"].Add(dsmGuid);
+
+            if (!isSlave && ((hasExpectedCollection && (entry.CashDenominations == null || entry.CashDenominations.Count == 0)) || wasTouched))
+                childTargets["CashDenominations"].Add(dsmGuid);
+
+            if (wasTouched || (entry.TotalCreditors > 0 && (entry.DebitEntries == null || entry.DebitEntries.Count == 0)))
+                childTargets["DebitEntries"].Add(dsmGuid);
+
+            if (wasTouched)
+            {
+                childTargets["TestingEntries"].Add(dsmGuid);
+                childTargets["Expenses"].Add(dsmGuid);
+                childTargets["KhandharePetroleumEntries"].Add(dsmGuid);
+            }
+
+            if (wasTouched || (!isSlave && entry.Mismatch < 0 && (entry.PersonalDebtors == null || entry.PersonalDebtors.Count == 0)))
+                childTargets["DsmPersonalDebtors"].Add(dsmGuid);
+        }
+
+        var stationEscaped = Uri.EscapeDataString(settings.StationId.Trim());
+        const int chunkSize = 40;
+
+        foreach (var (childTable, guidSet) in childTargets)
+        {
+            if (guidSet.Count == 0 || IsTableKnownAbsentRemote(settings.SupabaseUrl, childTable))
+                continue;
+
+            fetchedGuidsByTableThisCycle.TryGetValue(childTable, out var alreadySeenGuids);
+            var guidList = guidSet.ToList();
+            var tableRows = new List<Dictionary<string, object?>>();
+
+            for (int offset = 0; offset < guidList.Count; offset += chunkSize)
+            {
+                var chunk = guidList.Skip(offset).Take(chunkSize).Select(Uri.EscapeDataString);
+                var endpoint = $"{childTable}?station_id=eq.{stationEscaped}&DsmEntryId=in.({string.Join(",", chunk)})&order=SyncGuid.asc";
+                HttpResponseMessage resp;
+                try
+                {
+                    resp = await _httpClient.SendRequestAsync(HttpMethod.Get, endpoint).ConfigureAwait(false);
+                }
+                catch
+                {
+                    break;
+                }
+
+                if (!resp.IsSuccessStatusCode)
+                    continue;
+
+                var json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                if (string.IsNullOrWhiteSpace(json)) continue;
+
+                var fetchedRows = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(json, PullJsonSettings);
+                if (fetchedRows == null || fetchedRows.Count == 0) continue;
+
+                foreach (var rawRow in fetchedRows)
+                {
+                    var normRow = new Dictionary<string, object?>(rawRow, StringComparer.OrdinalIgnoreCase);
+                    var sg = GetDictString(normRow, "SyncGuid");
+                    if (string.IsNullOrWhiteSpace(sg)) continue;
+                    if (alreadySeenGuids != null && alreadySeenGuids.Contains(sg)) continue;
+                    tableRows.Add(normRow);
+                }
+            }
+
+            if (tableRows.Count > 0)
+            {
+                recoveredByTable[childTable] = tableRows;
+                _logger.Information("Child-completeness recovery fetched {Count} missing {Table} row(s) for pulled DSM entries.", tableRows.Count, childTable);
+            }
+        }
+
+        return recoveredByTable;
+    }
+
     private static async Task<bool> SyncCollectionTypesFromJsonAsync(
         FuelProDbContext context,
         string? collectionTypesJson,
@@ -2416,6 +3727,172 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         return null;
     }
 
+    private async Task<bool> HasPendingOfflineDsmUsersAsync()
+    {
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
+            return await context.DsmUsers.AsNoTracking()
+                .AnyAsync(u => !u.IsCloudAuthSynced || !string.IsNullOrEmpty(u.PendingSyncPasswordProtected))
+                .ConfigureAwait(false);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    public async Task<bool> TryProvisionPendingOfflineDsmUsersAsync()
+    {
+        using var scope = _serviceProvider.CreateScope();
+        var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
+        var settings = await _configService.GetSettingsAsync().ConfigureAwait(false);
+        return await ProvisionPendingOfflineDsmUsersAsync(context, settings).ConfigureAwait(false);
+    }
+
+    private async Task<bool> ProvisionPendingOfflineDsmUsersAsync(FuelProDbContext context, SyncSettings settings)
+    {
+        var pendingUsers = await context.DsmUsers
+            .Where(u => !u.IsCloudAuthSynced || !string.IsNullOrEmpty(u.PendingSyncPasswordProtected))
+            .OrderBy(u => u.DsmUserId)
+            .ToListAsync()
+            .ConfigureAwait(false);
+        if (pendingUsers.Count == 0) return false;
+
+        if (!settings.SyncEnabled ||
+            string.IsNullOrWhiteSpace(settings.SupabaseUrl) ||
+            string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
+        {
+            return false;
+        }
+
+        var authAdmin = _serviceProvider.GetService<DsmAuthAdminService>();
+        if (authAdmin == null)
+        {
+            _logger.Warning("DsmAuthAdminService is unavailable in DI; retaining {Count} pending DSM cloud provisioning item(s).", pendingUsers.Count);
+            return false;
+        }
+
+        bool anyUpdated = false;
+        foreach (var user in pendingUsers)
+        {
+            bool hasPendingPw = !string.IsNullOrEmpty(user.PendingSyncPasswordProtected);
+            string? plainPw = null;
+            if (hasPendingPw)
+            {
+                try
+                {
+                    plainPw = OfflineCredentialProtector.Unprotect(user.PendingSyncPasswordProtected);
+                }
+                catch (Exception ex)
+                {
+                    _logger.Warning(ex, "Could not decrypt protected pending DSM password for {EmployeeCode} ({FullName}). Re-enter password via Edit if needed.",
+                        user.EmployeeCode, user.FullName);
+                    continue;
+                }
+            }
+
+            if (hasPendingPw && !string.IsNullOrEmpty(plainPw))
+            {
+                if (string.IsNullOrWhiteSpace(user.AuthUserId))
+                {
+                    var createRes = await authAdmin.CreateDsmAuthUserDetailedAsync(
+                        user.Email,
+                        user.MobileNumber,
+                        plainPw,
+                        user.FullName,
+                        user.EmployeeCode).ConfigureAwait(false);
+
+                    if (!createRes.Success || string.IsNullOrWhiteSpace(createRes.Data))
+                    {
+                        if (createRes.FailureKind is not DsmCloudAuthFailureKind.NetworkUnavailable
+                            and not DsmCloudAuthFailureKind.SyncDisabled
+                            and not DsmCloudAuthFailureKind.OperatorSessionMissingOrExpired
+                            and not DsmCloudAuthFailureKind.DeveloperSessionRequired)
+                        {
+                            SetTablePushError("DsmUsers", createRes.Error, isConflict: false);
+                        }
+                        _logger.Warning("Deferred cloud provisioning for DSM {FullName} ({Kind}): {Error}",
+                            user.FullName, createRes.FailureKind, createRes.Error);
+                        continue;
+                    }
+
+                    user.AuthUserId = createRes.Data;
+                }
+                else
+                {
+                    var updateRes = await authAdmin.UpdateDsmAuthUserProfileDetailedAsync(
+                        user.AuthUserId,
+                        user.FullName,
+                        user.EmployeeCode,
+                        user.MobileNumber,
+                        user.Email,
+                        plainPw).ConfigureAwait(false);
+
+                    if (!updateRes.Success)
+                    {
+                        _logger.Warning("Deferred cloud password/profile sync for DSM {FullName} ({Kind}): {Error}",
+                            user.FullName, updateRes.FailureKind, updateRes.Error);
+                        continue;
+                    }
+                }
+
+                if (!user.IsActive)
+                {
+                    await authAdmin.ToggleDsmAuthUserActiveDetailedAsync(user.AuthUserId, false).ConfigureAwait(false);
+                }
+
+                user.PendingSyncPasswordProtected = null;
+                user.IsCloudAuthSynced = true;
+                context.Entry(user).State = EntityState.Modified;
+                await context.SaveChangesAsync().ConfigureAwait(false);
+                anyUpdated = true;
+            }
+            else
+            {
+                if (!string.IsNullOrWhiteSpace(user.AuthUserId))
+                {
+                    var profileRes = await authAdmin.UpdateDsmAuthUserProfileDetailedAsync(
+                        user.AuthUserId,
+                        user.FullName,
+                        user.EmployeeCode,
+                        user.MobileNumber,
+                        user.Email,
+                        newPassword: null).ConfigureAwait(false);
+                    var activeRes = await authAdmin.ToggleDsmAuthUserActiveDetailedAsync(
+                        user.AuthUserId,
+                        user.IsActive).ConfigureAwait(false);
+
+                    if (!profileRes.Success || !activeRes.Success)
+                    {
+                        _logger.Warning("Deferred profile/active cloud update for DSM {FullName} pending retry.", user.FullName);
+                        continue;
+                    }
+                }
+
+                user.PendingSyncPasswordProtected = null;
+                user.IsCloudAuthSynced = true;
+                context.Entry(user).State = EntityState.Modified;
+                await context.SaveChangesAsync().ConfigureAwait(false);
+                anyUpdated = true;
+            }
+        }
+
+        if (anyUpdated)
+        {
+            var remaining = await context.DsmUsers.AsNoTracking()
+                .CountAsync(u => !u.IsCloudAuthSynced || !string.IsNullOrEmpty(u.PendingSyncPasswordProtected))
+                .ConfigureAwait(false);
+            if (remaining == 0)
+            {
+                _lastPushErrorsByTable.TryRemove("DsmUsers", out _);
+            }
+        }
+
+        return anyUpdated;
+    }
+
     private Task PerformPushAsync(SyncSettings settings)
         => PerformPushCoreAsync(settings, ignoreConflictBackoff: false, targetTables: null);
 
@@ -2434,7 +3911,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         if (targetTables != null)
         {
             var rawTargetPending = await context.SyncChangeLogs
-                .Where(l => !l.IsSynced)
+                .Where(l => !l.IsSynced && !l.NeedsReview)
                 .OrderBy(l => l.Id)
                 .ToListAsync()
                 .ConfigureAwait(false);
@@ -2448,7 +3925,12 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             }
             RefreshPushErrorSummary();
 
-            if (pendingLogs.Count == 0)
+            bool hasPendingDsmTarget = targetTables.Contains("DsmUsers") &&
+                await context.DsmUsers.AsNoTracking()
+                    .AnyAsync(u => !u.IsCloudAuthSynced || !string.IsNullOrEmpty(u.PendingSyncPasswordProtected))
+                    .ConfigureAwait(false);
+
+            if (pendingLogs.Count == 0 && !hasPendingDsmTarget)
             {
                 return;
             }
@@ -2457,7 +3939,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         {
             // Fetch logs that are pending
             var allPendingLogs = await context.SyncChangeLogs
-                .Where(l => !l.IsSynced)
+                .Where(l => !l.IsSynced && !l.NeedsReview)
                 .OrderBy(l => l.Id)
                 .ToListAsync()
                 .ConfigureAwait(false);
@@ -2484,7 +3966,11 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             }
 
             pendingLogs = allPendingLogs.Where(l => SyncedTables.Contains(l.TableName)).ToList();
-            if (pendingLogs.Count == 0)
+            bool hasPendingOfflineDsmUsers = await context.DsmUsers.AsNoTracking()
+                .AnyAsync(u => !u.IsCloudAuthSynced || !string.IsNullOrEmpty(u.PendingSyncPasswordProtected))
+                .ConfigureAwait(false);
+
+            if (pendingLogs.Count == 0 && !hasPendingOfflineDsmUsers)
             {
                 ClearAllPushErrors();
                 _deferredConflictCooldowns.Clear();
@@ -2493,6 +3979,42 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             }
 
             ClearAllPushErrors();
+        }
+
+        bool provisionedAnyDsmUser = false;
+        if (targetTables == null || targetTables.Contains("DsmUsers"))
+        {
+            provisionedAnyDsmUser = await ProvisionPendingOfflineDsmUsersAsync(context, settings).ConfigureAwait(false);
+        }
+
+        if (provisionedAnyDsmUser)
+        {
+            var refreshedPending = await context.SyncChangeLogs
+                .Where(l => !l.IsSynced && !l.NeedsReview)
+                .OrderBy(l => l.Id)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            pendingLogs = targetTables != null
+                ? refreshedPending.Where(l => targetTables.Contains(l.TableName) && SyncedTables.Contains(l.TableName)).ToList()
+                : refreshedPending.Where(l => SyncedTables.Contains(l.TableName)).ToList();
+        }
+
+        if (pendingLogs.Count == 0)
+        {
+            var remainingPendingUsers = await context.DsmUsers.AsNoTracking()
+                .CountAsync(u => !u.IsCloudAuthSynced || !string.IsNullOrEmpty(u.PendingSyncPasswordProtected))
+                .ConfigureAwait(false);
+            var remainingTotal = await GetSyncedTablesPendingCountAsync(context).ConfigureAwait(false) + remainingPendingUsers;
+            var hasErr = _lastPushErrorsByTable.TryGetValue("DsmUsers", out var dsmErrInfo);
+            if (remainingPendingUsers > 0 && hasErr && !string.IsNullOrWhiteSpace(dsmErrInfo.Message))
+            {
+                UpdateStatus(settings.LastSyncTime, remainingTotal, false, dsmErrInfo.Message);
+            }
+            else
+            {
+                UpdateStatus(settings.LastSyncTime, remainingTotal, true, remainingTotal == 0 ? "Synced" : "Sync Pending");
+            }
+            return;
         }
 
         var pendingCount = pendingLogs.Count;
@@ -2513,7 +4035,13 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             }
         }
 
-        UpdateStatus(settings.LastSyncTime, totalPendingCount, true, "Syncing...");
+        bool syncingStatusAnnounced = false;
+        void AnnounceSyncingIfNeeded()
+        {
+            if (syncingStatusAnnounced) return;
+            syncingStatusAnnounced = true;
+            UpdateStatus(settings.LastSyncTime, totalPendingCount, true, "Syncing...");
+        }
 
         // Load existing SyncIdMappings into memory for FK translation (station-scoped across synced tables)
         var activeStationTrim = (settings.StationId ?? string.Empty).Trim();
@@ -2540,6 +4068,23 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         foreach (var group in groups)
         {
             var tableName = group.Key;
+            var activeStationForGroup = (settings.StationId ?? string.Empty).Trim();
+            var groupUtcNow = _utcNowProvider();
+            if (!ignoreConflictBackoff && string.Equals(tableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) && IsReconciledToPumpGuidMarkedMissing(settings.SupabaseUrl))
+            {
+                var missingColMsg = "Supabase schema migration required: DsmEntries.ReconciledToPumpGuid column is missing (42703/PGRST204). Run 20261208_dsmentries_reconciled_to_pump_guid_additive.sql and then trigger Repair Connected Slaves.";
+                SetTablePushError(tableName, missingColMsg, isConflict: false);
+                _logger.Warning("PerformPushAsync skipping DsmEntries push because ReconciledToPumpGuid column was reported missing on {Url}.", settings.SupabaseUrl);
+                continue;
+            }
+            if (!ignoreConflictBackoff && TryGetActiveTransientBackoff(tableName, activeStationForGroup, groupUtcNow, out var activeBackoff))
+            {
+                SetTablePushError(tableName, activeBackoff.ErrorMessage, isConflict: false);
+                _logger.Debug(
+                    "PerformPushAsync skipping table {Table} during transient backoff until {NextRetryUtc:o} (failures={Failures}).",
+                    tableName, activeBackoff.NextRetryUtc, activeBackoff.ConsecutiveFailures);
+                continue;
+            }
             
             // 1. Process Deletes first — target by SyncGuid with verified tombstone and immediate acknowledgment
             var deletes = group.Where(l => l.Operation == "DELETE").ToList();
@@ -2564,9 +4109,12 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                 bool tombstoneOk = await RecordSyncChangeLogTombstoneAsync(del, targetRecordGuid, settings);
                 if (!tombstoneOk)
                 {
+                    SetTablePushError(tableName, $"Tombstone unconfirmed for {tableName} SyncGuid={targetRecordGuid}", isConflict: false);
                     _logger.Warning("Push DELETE: Tombstone unconfirmed for {Table} SyncGuid={Guid}. Retaining pending.", tableName, targetRecordGuid);
                     continue; // Retain pending
                 }
+
+                AnnounceSyncingIfNeeded();
 
                 // Step 2: Execute remote DELETE for intended record
                 var response = await _httpClient.SendRequestAsync(HttpMethod.Delete, $"{tableName}?SyncGuid=eq.{targetRecordGuid}");
@@ -2614,6 +4162,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
                 if (!deleteConfirmed)
                 {
+                    SetTablePushError(tableName, $"Failed to delete {tableName} SyncGuid={targetRecordGuid} on remote.", isConflict: response.StatusCode == System.Net.HttpStatusCode.Conflict);
                     continue; // Retain pending
                 }
 
@@ -2622,12 +4171,29 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                 {
                     using var tx = await context.Database.BeginTransactionAsync();
 
-                    var mappingToRemove = await context.SyncIdMappings
-                        .FirstOrDefaultAsync(m => m.TableName == tableName && (m.LocalId == del.RecordId || m.RemoteGuid == targetRecordGuid));
-                    if (mappingToRemove != null)
+                    var effectiveDelStation = !string.IsNullOrWhiteSpace(del.StationId)
+                        ? del.StationId.Trim()
+                        : activeStationForGroup;
+                    var candidateMappingsToRemove = await context.SyncIdMappings
+                        .Where(m => m.TableName == tableName && (m.LocalId == del.RecordId || m.RemoteGuid == targetRecordGuid))
+                        .ToListAsync();
+                    var mappingsToRemove = SelectStationOwnedMappingsForRemoval(
+                        candidateMappingsToRemove,
+                        tableName,
+                        del.RecordId,
+                        targetRecordGuid,
+                        effectiveDelStation,
+                        stationProvenanceLogs);
+                    if (mappingsToRemove.Count > 0)
                     {
-                        context.SyncIdMappings.Remove(mappingToRemove);
+                        context.SyncIdMappings.RemoveRange(mappingsToRemove);
                         await context.SaveChangesAsync();
+                    }
+                    if (localToGuid.TryGetValue(tableName, out var lDelMap) &&
+                        lDelMap.TryGetValue(del.RecordId, out var cachedDelGuid) &&
+                        mappingsToRemove.Any(m => string.Equals((m.RemoteGuid ?? string.Empty).Trim(), (cachedDelGuid ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase)))
+                    {
+                        lDelMap.Remove(del.RecordId);
                     }
 
                     await context.Database.ExecuteSqlRawAsync(
@@ -2655,7 +4221,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     .ToList();
 
                 var recordsToUpsert = new List<Dictionary<string, object?>>();
+                var itemByDict = new Dictionary<Dictionary<string, object?>, (SyncChangeLog Op, string SyncGuid, DateTime LocalAuthorityUtc)>(ReferenceEqualityComparer.Instance);
                 var deferredConflictRecordIds = new HashSet<int>();
+                var failedRecordIds = new HashSet<int>();
+                bool abortWholeTableUpsert = false;
 
                 var entityType = context.Model.GetEntityTypes().FirstOrDefault(t => t.GetTableName() == tableName);
                 if (entityType != null)
@@ -2664,8 +4233,9 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     var candidatePushItems = new List<(SyncChangeLog Op, object Record, Dictionary<string, object?> Dict, string SyncGuid, bool WasPreviouslyMapped, DateTime LocalAuthorityUtc)>();
                     var guidsToVerifyRemote = new List<string>();
 
-                    // ── Collect parent records that might be missing remotely ──
-                    // Key: parentTableName → Dict of (localId → (record dict ready for upsert, SyncGuid))
+                    // ── Translate FK integer IDs → parent SyncGuids ──
+                    var slavePrimaryDeps = new Dictionary<int, (int PrimaryLocalId, string PrimaryGuid)>();
+                    var rejectedForeignKeyRecordIds = new HashSet<int>();
                     var missingParents = new Dictionary<string, Dictionary<int, Dictionary<string, object?>>>();
 
                     var activeStation = (settings.StationId ?? string.Empty).Trim();
@@ -2759,6 +4329,11 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
                             var dict = GetDatabaseValues(context, record);
                             dict["SyncGuid"] = syncGuid;
+                            if (string.Equals(tableName, "DsmEntries", StringComparison.OrdinalIgnoreCase))
+                            {
+                                // Mixed batches must always carry ReconciledToPumpGuid on every object (null for primaries).
+                                dict["ReconciledToPumpGuid"] = null;
+                            }
 
                             if (wasPreviouslyMapped || string.Equals(op.Operation, "UPDATE", StringComparison.OrdinalIgnoreCase))
                             {
@@ -2766,6 +4341,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                             }
 
                             // ── Translate FK integer IDs → parent SyncGuids ──
+                            bool fkTranslationBlocked = false;
                             if (FkConfigByTable.TryGetValue(tableName, out var fkMappings))
                             {
                                 foreach (var fk in fkMappings)
@@ -2774,11 +4350,129 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                     {
                                         var localFkId = Convert.ToInt32(fkVal);
                                         // For nullable FKs, 0 means null
-                                        if (localFkId == 0) continue;
+                                        if (localFkId == 0)
+                                        {
+                                            if (string.Equals(tableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) &&
+                                                string.Equals(fk.FkProperty, "ReconciledToPumpId", StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                dict["ReconciledToPumpId"] = null;
+                                                dict["ReconciledToPumpGuid"] = null;
+                                            }
+                                            continue;
+                                        }
+
+                                        if (string.Equals(tableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) &&
+                                            string.Equals(fk.FkProperty, "ReconciledToPumpId", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            if (localFkId == op.RecordId)
+                                            {
+                                                var selfRefMsg = $"Skipped self-referencing slave DsmEntries LocalId={op.RecordId} (ReconciledToPumpId={localFkId} equals own id).";
+                                                _logger.Warning(selfRefMsg);
+                                                failedRecordIds.Add(op.RecordId);
+                                                SetTablePushError(tableName, selfRefMsg, isConflict: false);
+                                                fkTranslationBlocked = true;
+                                                break;
+                                            }
+
+                                            var primaryTarget = await context.DsmEntries
+                                                .AsNoTracking()
+                                                .FirstOrDefaultAsync(e => e.DsmEntryId == localFkId)
+                                                .ConfigureAwait(false);
+                                            if (primaryTarget == null)
+                                            {
+                                                var missingPrimaryMsg = $"Blocked pushing slave DsmEntries LocalId={op.RecordId}: referenced local primary DsmEntryId={localFkId} does not exist.";
+                                                failedRecordIds.Add(op.RecordId);
+                                                SetTablePushError(tableName, missingPrimaryMsg, isConflict: false);
+                                                _logger.Warning(missingPrimaryMsg);
+                                                fkTranslationBlocked = true;
+                                                break;
+                                            }
+
+                                            if (record is DsmEntry slaveEntry &&
+                                                (primaryTarget.ReconciledToPumpId.HasValue ||
+                                                 primaryTarget.ShiftId != slaveEntry.ShiftId ||
+                                                 !string.Equals((primaryTarget.DsmName ?? string.Empty).Trim(), (slaveEntry.DsmName ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase)))
+                                            {
+                                                var mismatchPrimaryMsg =
+                                                    $"Blocked pushing slave DsmEntries LocalId={op.RecordId} (ShiftId={slaveEntry.ShiftId}, Dsm='{slaveEntry.DsmName}'): local primary DsmEntryId={localFkId} differs (ShiftId={primaryTarget.ShiftId}, Dsm='{primaryTarget.DsmName}', ReconciledToPumpId={primaryTarget.ReconciledToPumpId}). Refusing raw local_id attachment.";
+                                                deferredConflictRecordIds.Add(op.RecordId);
+                                                SetTablePushError(tableName, mismatchPrimaryMsg, isConflict: true);
+                                                RecordDeferredConflictCooldown(tableName, op.RecordId, activeStation, syncGuid, op.Id, localAuthorityUtc, null, mismatchPrimaryMsg, utcNow);
+                                                _logger.Warning(mismatchPrimaryMsg);
+                                                fkTranslationBlocked = true;
+                                                break;
+                                            }
+
+                                            var primaryScopedMappings = allMappings
+                                                .Where(m => string.Equals(m.TableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) && m.LocalId == localFkId)
+                                                .ToList();
+                                            var selectedPrimaryMap = SelectStationScopedMapping(primaryScopedMappings, "DsmEntries", localFkId, activeStation, stationProvenanceLogs);
+                                            bool primaryHasOnlyForeignMappings = selectedPrimaryMap == null && primaryScopedMappings.Count > 0;
+                                            if (primaryHasOnlyForeignMappings)
+                                            {
+                                                var crossPrimaryMsg = $"Cross-station conflict pushing slave DsmEntries LocalId={op.RecordId}: primary DsmEntryId={localFkId} belongs to another station.";
+                                                deferredConflictRecordIds.Add(op.RecordId);
+                                                SetTablePushError(tableName, crossPrimaryMsg, isConflict: true);
+                                                RecordDeferredConflictCooldown(tableName, op.RecordId, activeStation, syncGuid, op.Id, localAuthorityUtc, null, crossPrimaryMsg, utcNow);
+                                                _logger.Warning(crossPrimaryMsg);
+                                                fkTranslationBlocked = true;
+                                                break;
+                                            }
+
+                                            var distinctStationPrimaryGuids = primaryScopedMappings
+                                                .Where(m => !string.IsNullOrWhiteSpace(m.RemoteGuid) &&
+                                                            (string.IsNullOrWhiteSpace(m.StationId) ||
+                                                             string.IsNullOrWhiteSpace(activeStation) ||
+                                                             string.Equals(m.StationId.Trim(), activeStation, StringComparison.OrdinalIgnoreCase)))
+                                                .Select(m => m.RemoteGuid.Trim())
+                                                .Distinct(StringComparer.OrdinalIgnoreCase)
+                                                .ToList();
+                                            if (distinctStationPrimaryGuids.Count > 1)
+                                            {
+                                                var ambigMsg = $"Ambiguous primary DsmEntryId={localFkId} mappings ({distinctStationPrimaryGuids.Count} SyncGuids) for slave DsmEntries LocalId={op.RecordId}. Deferring without guessing.";
+                                                deferredConflictRecordIds.Add(op.RecordId);
+                                                SetTablePushError(tableName, ambigMsg, isConflict: true);
+                                                RecordDeferredConflictCooldown(tableName, op.RecordId, activeStation, syncGuid, op.Id, localAuthorityUtc, null, ambigMsg, utcNow);
+                                                _logger.Warning(ambigMsg);
+                                                fkTranslationBlocked = true;
+                                                break;
+                                            }
+                                        }
 
                                         var parentGuid = await GetOrCreateSyncGuidAsync(context, localToGuid, fk.ReferencedTable, localFkId, settings);
-                                        // Replace the integer FK with the parent's SyncGuid
-                                        dict[fk.FkProperty] = parentGuid;
+                                        if (!Guid.TryParse(parentGuid, out _))
+                                        {
+                                            var invalidGuidMsg = $"Refusing to push {tableName} LocalId={op.RecordId}: resolved non-GUID parent reference '{parentGuid}' for {fk.FkProperty}.";
+                                            failedRecordIds.Add(op.RecordId);
+                                            SetTablePushError(tableName, invalidGuidMsg, isConflict: false);
+                                            _logger.Warning(invalidGuidMsg);
+                                            fkTranslationBlocked = true;
+                                            break;
+                                        }
+
+                                        if (string.Equals(tableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) &&
+                                            string.Equals(fk.FkProperty, "ReconciledToPumpId", StringComparison.OrdinalIgnoreCase))
+                                        {
+                                            if (string.Equals(parentGuid, syncGuid, StringComparison.OrdinalIgnoreCase))
+                                            {
+                                                var selfGuidMsg = $"Skipped self-referencing slave DsmEntries LocalId={op.RecordId} (resolved primary GUID equals own SyncGuid).";
+                                                _logger.Warning(selfGuidMsg);
+                                                failedRecordIds.Add(op.RecordId);
+                                                SetTablePushError(tableName, selfGuidMsg, isConflict: false);
+                                                fkTranslationBlocked = true;
+                                                break;
+                                            }
+
+                                            // Dual-write additive ReconciledToPumpGuid + integer ReconciledToPumpId for older clients.
+                                            dict["ReconciledToPumpGuid"] = parentGuid;
+                                            dict["ReconciledToPumpId"] = localFkId;
+                                            slavePrimaryDeps[op.RecordId] = (localFkId, parentGuid);
+                                        }
+                                        else
+                                        {
+                                            // Replace the integer FK with the parent's SyncGuid
+                                            dict[fk.FkProperty] = parentGuid;
+                                        }
 
                                         // Check if this parent was already pushed in this cycle or is in the current pending batch
                                         if (!pushedGuids.Contains(parentGuid))
@@ -2805,6 +4499,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                                             parentDict["local_id"] = localFkId;
                                                             parentDict["machine_id"] = settings.MachineId;
                                                             parentDict["updated_at"] = SyncTimestampHelper.FormatUtcIso(parentAuthorityUtc ?? DateTime.UtcNow);
+                                                            if (string.Equals(fk.ReferencedTable, "DsmEntries", StringComparison.OrdinalIgnoreCase))
+                                                            {
+                                                                parentDict["ReconciledToPumpGuid"] = null;
+                                                            }
 
                                                             // Also translate any grandparent FKs on the parent record
                                                             if (FkConfigByTable.TryGetValue(fk.ReferencedTable, out var parentFkMappings))
@@ -2815,6 +4513,29 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                                                     {
                                                                         var grandparentLocalId = Convert.ToInt32(parentFkVal);
                                                                         if (grandparentLocalId == 0) continue;
+                                                                        if (string.Equals(fk.ReferencedTable, "DsmEntries", StringComparison.OrdinalIgnoreCase) &&
+                                                                            string.Equals(parentFk.FkProperty, "ReconciledToPumpId", StringComparison.OrdinalIgnoreCase))
+                                                                        {
+                                                                            if (grandparentLocalId == localFkId)
+                                                                            {
+                                                                                _logger.Warning("Skipped self-referencing ReconciledToPumpId on missing parent DsmEntryId={Id}.", localFkId);
+                                                                                parentDict["ReconciledToPumpId"] = null;
+                                                                                parentDict["ReconciledToPumpGuid"] = null;
+                                                                                continue;
+                                                                            }
+                                                                            var gpRecord = await context.DsmEntries.AsNoTracking().FirstOrDefaultAsync(e => e.DsmEntryId == grandparentLocalId).ConfigureAwait(false);
+                                                                            if (parentRecord is DsmEntry pEntry && (gpRecord == null || gpRecord.ReconciledToPumpId.HasValue || gpRecord.ShiftId != pEntry.ShiftId || !string.Equals((gpRecord.DsmName ?? string.Empty).Trim(), (pEntry.DsmName ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase)))
+                                                                            {
+                                                                                _logger.Warning("Blocked mismatched ReconciledToPumpId={GpId} on missing parent DsmEntryId={Id}.", grandparentLocalId, localFkId);
+                                                                                parentDict["ReconciledToPumpId"] = null;
+                                                                                parentDict["ReconciledToPumpGuid"] = null;
+                                                                                continue;
+                                                                            }
+                                                                            var gpGuid = await GetOrCreateSyncGuidAsync(context, localToGuid, parentFk.ReferencedTable, grandparentLocalId, settings);
+                                                                            parentDict["ReconciledToPumpGuid"] = gpGuid;
+                                                                            parentDict["ReconciledToPumpId"] = grandparentLocalId;
+                                                                            continue;
+                                                                        }
                                                                         var grandparentGuid = await GetOrCreateSyncGuidAsync(context, localToGuid, parentFk.ReferencedTable, grandparentLocalId, settings);
                                                                         parentDict[parentFk.FkProperty] = grandparentGuid;
                                                                     }
@@ -2829,6 +4550,12 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                         }
                                     }
                                 }
+                            }
+
+                            if (fkTranslationBlocked)
+                            {
+                                guidsToVerifyRemote.RemoveAll(g => string.Equals(g, syncGuid, StringComparison.OrdinalIgnoreCase));
+                                continue;
                             }
 
                             // ── Add station metadata & dynamic JSON serialization ──
@@ -2878,9 +4605,123 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                         }
                     }
 
+                    // ── Protect against resurrecting tombstoned records before pushing ──
+                    var blockedByTombstoneIds = new HashSet<int>();
+                    if (candidatePushItems.Count > 0)
+                    {
+                        var candidateGuids = candidatePushItems
+                            .Select(i => i.SyncGuid)
+                            .Where(g => !string.IsNullOrWhiteSpace(g))
+                            .Distinct(StringComparer.OrdinalIgnoreCase)
+                            .ToList();
+
+                        var localTombstones = await context.SyncTombstones
+                            .Where(t => t.TableName == tableName
+                                && candidateGuids.Contains(t.RecordGuid)
+                                && (string.IsNullOrEmpty(activeStation) || string.IsNullOrEmpty(t.StationId) || t.StationId == activeStation))
+                            .ToListAsync();
+                        var localTombstoneByGuid = localTombstones
+                            .GroupBy(t => t.RecordGuid, StringComparer.OrdinalIgnoreCase)
+                            .ToDictionary(g => g.Key, g => g.OrderByDescending(x => x.DeletedAtUtc).First(), StringComparer.OrdinalIgnoreCase);
+
+                        var remoteDeleteByGuid = await FetchRemoteDeleteTombstonesByGuidsAsync(tableName, activeStation, candidateGuids).ConfigureAwait(false);
+
+                        foreach (var item in candidatePushItems)
+                        {
+                            localTombstoneByGuid.TryGetValue(item.SyncGuid, out var localTomb);
+                            remoteDeleteByGuid.TryGetValue(item.SyncGuid, out var remoteDel);
+                            bool hasRemoteDel = remoteDeleteByGuid.ContainsKey(item.SyncGuid);
+
+                            if (localTomb == null && !hasRemoteDel)
+                                continue;
+
+                            DateTime tombUtc = DateTime.MinValue;
+                            if (localTomb != null && localTomb.DeletedAtUtc > tombUtc) tombUtc = localTomb.DeletedAtUtc;
+                            if (hasRemoteDel && remoteDel.DeletedAtUtc > tombUtc) tombUtc = remoteDel.DeletedAtUtc;
+
+                            bool isSameMachineCashReplacement = localTomb != null
+                                && string.Equals(tableName, "CashDenominations", StringComparison.OrdinalIgnoreCase)
+                                && !string.IsNullOrWhiteSpace(settings.MachineId)
+                                && string.Equals(localTomb.SourceMachineId, settings.MachineId, StringComparison.OrdinalIgnoreCase)
+                                && localTomb.LocalRecordId > 0
+                                && item.Op.RecordId != localTomb.LocalRecordId
+                                && (!hasRemoteDel || item.LocalAuthorityUtc >= remoteDel.DeletedAtUtc.AddSeconds(-2));
+
+                            if (IsCashDenominationReenableAllowed(tableName, item.LocalAuthorityUtc, tombUtc, isSameMachineCashReplacement))
+                            {
+                                if (localTomb != null)
+                                    context.SyncTombstones.Remove(localTomb);
+                                continue;
+                            }
+
+                            blockedByTombstoneIds.Add(item.Op.RecordId);
+                            guidsToVerifyRemote.RemoveAll(g => string.Equals(g, item.SyncGuid, StringComparison.OrdinalIgnoreCase));
+
+                            await UpsertLocalSyncTombstoneAsync(
+                                context,
+                                activeStation,
+                                tableName,
+                                item.SyncGuid,
+                                item.Op.RecordId,
+                                hasRemoteDel ? remoteDel.MachineId : localTomb?.SourceMachineId,
+                                tombUtc).ConfigureAwait(false);
+
+                            // Mark stale pending INSERT/UPDATE logs for this deleted record as synced
+                            var staleLogs = await context.SyncChangeLogs
+                                .Where(l => l.TableName == tableName && !l.IsSynced && l.Operation != "DELETE"
+                                    && (l.RecordId == item.Op.RecordId || l.RecordGuid == item.SyncGuid))
+                                .ToListAsync();
+                            foreach (var sl in staleLogs)
+                            {
+                                sl.IsSynced = true;
+                                sl.SyncedAt = DateTime.Now;
+                            }
+
+                            // Remove stale local entity & mapping without emitting a redundant DELETE changelog
+                            FuelProDbContext.BypassTracking = true;
+                            try
+                            {
+                                if (item.Record != null && context.Entry(item.Record).State != EntityState.Detached)
+                                {
+                                    context.Remove(item.Record);
+                                }
+                                var candidateStaleMaps = await context.SyncIdMappings
+                                    .Where(m => m.TableName == tableName && (m.LocalId == item.Op.RecordId || m.RemoteGuid == item.SyncGuid))
+                                    .ToListAsync();
+                                var staleMaps = SelectStationOwnedMappingsForRemoval(
+                                    candidateStaleMaps,
+                                    tableName,
+                                    item.Op.RecordId,
+                                    item.SyncGuid,
+                                    activeStationForGroup,
+                                    stationProvenanceLogs);
+                                if (staleMaps.Count > 0)
+                                    context.SyncIdMappings.RemoveRange(staleMaps);
+                                await context.SaveChangesAsync();
+                            }
+                            finally
+                            {
+                                FuelProDbContext.BypassTracking = false;
+                            }
+
+                            _logger.Warning(
+                                "Push blocked by delete tombstone (prevented resurrection): Table={Table}, LocalId={Id}, SyncGuid={Guid}, DeletedAtUtc={DeletedUtc:o}.",
+                                tableName, item.Op.RecordId, item.SyncGuid, tombUtc);
+                        }
+
+                        if (blockedByTombstoneIds.Count > 0)
+                        {
+                            candidatePushItems = candidatePushItems
+                                .Where(i => !blockedByTombstoneIds.Contains(i.Op.RecordId))
+                                .ToList();
+                            await context.SaveChangesAsync();
+                        }
+                    }
+
                     // ── Verify stale overwrite safety against remote server timestamps ──
                     if (guidsToVerifyRemote.Count > 0)
                     {
+                        AnnounceSyncingIfNeeded();
                         var (checkOk, hadJson, remoteMetaByGuid) = await FetchRemoteMetadataByGuidsAsync(tableName, guidsToVerifyRemote).ConfigureAwait(false);
                         if (!checkOk)
                         {
@@ -2938,6 +4779,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
                             _deferredConflictCooldowns.TryRemove((tableName, item.Op.RecordId), out _);
                             recordsToUpsert.Add(item.Dict);
+                            itemByDict[item.Dict] = (item.Op, item.SyncGuid, item.LocalAuthorityUtc);
                         }
                     }
                     else
@@ -2945,6 +4787,53 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                         foreach (var item in candidatePushItems)
                         {
                             recordsToUpsert.Add(item.Dict);
+                            itemByDict[item.Dict] = (item.Op, item.SyncGuid, item.LocalAuthorityUtc);
+                        }
+                    }
+
+                    if (string.Equals(tableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) && slavePrimaryDeps.Count > 0 && recordsToUpsert.Count > 0)
+                    {
+                        var pendingVerifyPrimaryGuids = new Dictionary<int, (int PrimaryLocalId, string PrimaryGuid)>();
+                        foreach (var candidateDict in recordsToUpsert)
+                        {
+                            if (!itemByDict.TryGetValue(candidateDict, out var candidateMeta)) continue;
+                            if (slavePrimaryDeps.TryGetValue(candidateMeta.Op.RecordId, out var depInfo) &&
+                                !pushedGuids.Contains(depInfo.PrimaryGuid) &&
+                                (deferredConflictRecordIds.Contains(depInfo.PrimaryLocalId) || failedRecordIds.Contains(depInfo.PrimaryLocalId)))
+                            {
+                                pendingVerifyPrimaryGuids[candidateMeta.Op.RecordId] = depInfo;
+                            }
+                        }
+
+                        if (pendingVerifyPrimaryGuids.Count > 0)
+                        {
+                            AnnounceSyncingIfNeeded();
+                            var distinctDepGuids = pendingVerifyPrimaryGuids.Values.Select(v => v.PrimaryGuid).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+                            var (depCheckOk, depHadJson, existingDepParents) = await FetchRemoteMetadataByGuidsAsync("DsmEntries", distinctDepGuids).ConfigureAwait(false);
+
+                            var blockedSlaveIds = new HashSet<int>();
+                            foreach (var (slaveId, depInfo) in pendingVerifyPrimaryGuids)
+                            {
+                                bool remotePrimaryVerified = depCheckOk && depHadJson &&
+                                    existingDepParents.TryGetValue(depInfo.PrimaryGuid, out var remParentMeta) &&
+                                    (string.IsNullOrWhiteSpace(remParentMeta.StationId) ||
+                                     string.IsNullOrWhiteSpace(activeStation) ||
+                                     string.Equals(remParentMeta.StationId.Trim(), activeStation, StringComparison.OrdinalIgnoreCase));
+
+                                if (!remotePrimaryVerified)
+                                {
+                                    blockedSlaveIds.Add(slaveId);
+                                    deferredConflictRecordIds.Add(slaveId);
+                                    var depMsg = $"Deferred slave DsmEntries LocalId={slaveId}: referenced primary DsmEntryId={depInfo.PrimaryLocalId} ({depInfo.PrimaryGuid}) is not yet synchronized remotely.";
+                                    SetTablePushError(tableName, depMsg, isConflict: true);
+                                    _logger.Warning(depMsg);
+                                }
+                            }
+
+                            if (blockedSlaveIds.Count > 0)
+                            {
+                                recordsToUpsert.RemoveAll(d => itemByDict.TryGetValue(d, out var m) && blockedSlaveIds.Contains(m.Op.RecordId));
+                            }
                         }
                     }
 
@@ -2954,6 +4843,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     {
                         if (parentRecords.Count > 0)
                         {
+                            AnnounceSyncingIfNeeded();
                             var parentGuids = parentRecords.Values
                                 .Select(d => d.TryGetValue("SyncGuid", out var g) ? g?.ToString() : null)
                                 .Where(g => !string.IsNullOrEmpty(g))
@@ -3012,7 +4902,24 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                         hasParentError = true;
                                         break;
                                     }
-                                    throw new HttpRequestException($"Supabase UPSERT failed for parent table {parentTable}: {parentError}");
+                                    if (IsMissingReconciledToPumpGuidColumnError(parentTable, parentError))
+                                    {
+                                        MarkReconciledToPumpGuidMissing(settings.SupabaseUrl);
+                                        var migMsg = $"Supabase schema migration required: DsmEntries.ReconciledToPumpGuid column is missing (42703/PGRST204): {parentError}";
+                                        _logger.Error(migMsg);
+                                        SetTablePushError(tableName, migMsg, isConflict: false);
+                                        hasParentError = true;
+                                        break;
+                                    }
+
+                                    var parentMsg = $"Failed pushing parent {parentTable} for {tableName} (HTTP {(int)parentResponse.StatusCode}): {parentError}";
+                                    if (IsTransientHttpStatus(parentResponse.StatusCode))
+                                    {
+                                        RecordTransientTableBackoff(tableName, activeStation, (int)parentResponse.StatusCode, parentMsg, utcNow, parentResponse);
+                                    }
+                                    SetTablePushError(tableName, parentMsg, isConflict: parentResponse.StatusCode == System.Net.HttpStatusCode.Conflict);
+                                    hasParentError = true;
+                                    break;
                                 }
                                 // Mark these newly pushed parent GUIDs as pushed
                                 foreach (var parentDict in parentList)
@@ -3030,104 +4937,297 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
                 if (recordsToUpsert.Count > 0)
                 {
-                    // Split records to process deactivations (IsActive = false) first, avoiding unique constraint violations on active records.
-                    var deactivations = recordsToUpsert.Where(r => r.TryGetValue("IsActive", out var val) && val is bool b && !b).ToList();
-                    var activations = recordsToUpsert.Where(r => !(r.TryGetValue("IsActive", out var val) && val is bool b && !b)).ToList();
+                    AnnounceSyncingIfNeeded();
+
+                    // Split records to process deactivations (IsActive = false) first, and keep primary DsmEntries ahead of slaves.
+                    var deactivations = recordsToUpsert
+                        .Where(r => r.TryGetValue("IsActive", out var val) && val is bool b && !b)
+                        .OrderBy(r => string.Equals(tableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) && IsDsmSlavePayload(r) ? 1 : 0)
+                        .ToList();
+                    var activations = recordsToUpsert
+                        .Where(r => !(r.TryGetValue("IsActive", out var val) && val is bool b && !b))
+                        .OrderBy(r => string.Equals(tableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) && IsDsmSlavePayload(r) ? 1 : 0)
+                        .ToList();
 
                     var batches = new List<List<Dictionary<string, object?>>>();
-                    if (deactivations.Count > 0) batches.Add(deactivations);
-                    if (activations.Count > 0) batches.Add(activations);
-
-                    bool hasPushError = false;
-                    foreach (var batch in batches)
+                    if (string.Equals(tableName, "DsmEntries", StringComparison.OrdinalIgnoreCase))
                     {
-                        foreach (var r in batch)
+                        foreach (var subGroup in new[] { deactivations, activations })
                         {
-                            StripKnownMissingColumns(tableName, r);
+                            var primaries = subGroup.Where(r => !IsDsmSlavePayload(r)).ToList();
+                            var slaves = subGroup.Where(IsDsmSlavePayload).ToList();
+                            if (primaries.Count > 0) batches.Add(primaries);
+                            if (slaves.Count > 0) batches.Add(slaves);
                         }
-                        var json = JsonConvert.SerializeObject(batch);
-                        var response = await _httpClient.SendRequestAsync(HttpMethod.Post, tableName, json, isUpsert: true, onConflict: "SyncGuid").ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        if (deactivations.Count > 0) batches.Add(deactivations);
+                        if (activations.Count > 0) batches.Add(activations);
+                    }
 
-                        // Auto-strip missing column retry loop (e.g. PGRST204: Could not find the 'AppFeatureSettingsJson' column)
-                        while (!response.IsSuccessStatusCode && response.StatusCode == System.Net.HttpStatusCode.BadRequest)
+                    var succeededBatchDicts = new List<Dictionary<string, object?>>();
+
+                    void MarkBatchRecordsFailed(IEnumerable<Dictionary<string, object?>> failedBatch, string errMsg, bool recordPerItemCooldown)
+                    {
+                        foreach (var r in failedBatch)
                         {
-                            var errorStr = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                            var colMatch = System.Text.RegularExpressions.Regex.Match(errorStr, @"Could not find the '([^']+)' column");
-                            if (colMatch.Success)
+                            if (itemByDict.TryGetValue(r, out var meta))
                             {
-                                var missingCol = colMatch.Groups[1].Value;
-                                RecordKnownMissingColumn(tableName, missingCol);
-                                _logger.Warning("Supabase table {Table} is missing column '{Col}'. Stripping and retrying push...", tableName, missingCol);
-                                foreach (var r in batch)
+                                failedRecordIds.Add(meta.Op.RecordId);
+                                if (recordPerItemCooldown)
                                 {
-                                    r.Remove(missingCol);
+                                    RecordDeferredConflictCooldown(
+                                        tableName,
+                                        meta.Op.RecordId,
+                                        activeStationForGroup,
+                                        meta.SyncGuid,
+                                        meta.Op.Id,
+                                        meta.LocalAuthorityUtc,
+                                        null,
+                                        errMsg,
+                                        groupUtcNow);
                                 }
-                                json = JsonConvert.SerializeObject(batch);
-                                response = await _httpClient.SendRequestAsync(HttpMethod.Post, tableName, json, isUpsert: true, onConflict: "SyncGuid").ConfigureAwait(false);
-                            }
-                            else
-                            {
-                                break;
-                            }
-                        }
-
-                        if (!response.IsSuccessStatusCode)
-                        {
-                            var error = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
-                            _logger.Warning("Supabase UPSERT returned HTTP {StatusCode} for table {Table}: {Error}", response.StatusCode, tableName, error);
-
-                            if (response.StatusCode == System.Net.HttpStatusCode.Conflict || error.Contains("duplicate key") || error.Contains("23505"))
-                            {
-                                var (conflictResolved, conflictErr) = await HandleUpsertConflictAsync(
-                                    context, tableName, batch, localToGuid, settings, error).ConfigureAwait(false);
-                                if (!conflictResolved)
-                                {
-                                    var errMsg = conflictErr ?? $"Conflict pushing {tableName}: {error}";
-                                    SetTablePushError(tableName, errMsg, isConflict: true);
-                                    hasPushError = true;
-                                    break;
-                                }
-                            }
-                            else if (response.StatusCode == System.Net.HttpStatusCode.NotFound || error.Contains("PGRST205") || error.Contains("Could not find the table"))
-                            {
-                                if (MarkTableAbsentRemote(settings.SupabaseUrl, tableName))
-                                {
-                                    _logger.Information("Table {Table} is not present in Supabase schema (PGRST205). Skipping remote push/pull for this session.", tableName);
-                                }
-                                // Table not present in Supabase - allow change logs to be marked synced
-                            }
-                            else if (response.StatusCode == System.Net.HttpStatusCode.BadRequest ||
-                                response.StatusCode == System.Net.HttpStatusCode.UnprocessableEntity ||
-                                error.Contains("PGRST") || error.Contains("column") || error.Contains("constraint"))
-                            {
-                                _logger.Warning("Skipping push for table {Table} due to Supabase schema/data issue until migration is applied: {Error}", tableName, error);
-                                var skipErr = $"Push skipped for {tableName}: {error}";
-                                SetTablePushError(tableName, skipErr, isConflict: false);
-                                hasPushError = true;
-                                break;
-                            }
-                            else
-                            {
-                                var httpErr = $"Supabase UPSERT failed for {tableName}: {error}";
-                                SetTablePushError(tableName, httpErr, isConflict: false);
-                                throw new HttpRequestException($"Supabase UPSERT failed for table {tableName}: {error}");
                             }
                         }
                     }
 
-                    if (hasPushError) continue;
+                    async Task<HttpResponseMessage> SendUpsertWithMissingColumnRetryAsync(List<Dictionary<string, object?>> payloadBatch)
+                    {
+                        foreach (var r in payloadBatch)
+                        {
+                            StripKnownMissingColumns(tableName, r);
+                        }
 
-                    // Mark all upserted GUIDs as pushed
-                    foreach (var rec in recordsToUpsert)
+                        var payloadJson = JsonConvert.SerializeObject(payloadBatch);
+                        var resp = await _httpClient.SendRequestAsync(HttpMethod.Post, tableName, payloadJson, isUpsert: true, onConflict: "SyncGuid").ConfigureAwait(false);
+
+                        while (!resp.IsSuccessStatusCode && resp.StatusCode == System.Net.HttpStatusCode.BadRequest)
+                        {
+                            var errorStr = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            if (IsMissingReconciledToPumpGuidColumnError(tableName, errorStr))
+                            {
+                                // Never silently strip ReconciledToPumpGuid or loop-retry when Supabase lacks the column.
+                                break;
+                            }
+                            var colMatch = System.Text.RegularExpressions.Regex.Match(errorStr, @"Could not find the '([^']+)' column");
+                            if (colMatch.Success)
+                            {
+                                var missingCol = colMatch.Groups[1].Value;
+                                if (string.Equals(tableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) &&
+                                    string.Equals(missingCol, "ReconciledToPumpGuid", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    break;
+                                }
+                                RecordKnownMissingColumn(tableName, missingCol);
+                                _logger.Warning("Supabase table {Table} is missing column '{Col}'. Stripping and retrying push...", tableName, missingCol);
+                                foreach (var r in payloadBatch)
+                                {
+                                    r.Remove(missingCol);
+                                }
+                                payloadJson = JsonConvert.SerializeObject(payloadBatch);
+                                resp = await _httpClient.SendRequestAsync(HttpMethod.Post, tableName, payloadJson, isUpsert: true, onConflict: "SyncGuid").ConfigureAwait(false);
+                            }
+                            else
+                            {
+                                break;
+                            }
+                        }
+
+                        return resp;
+                    }
+
+                    foreach (var batch in batches)
+                    {
+                        if (abortWholeTableUpsert)
+                        {
+                            MarkBatchRecordsFailed(batch, _lastPushErrorsByTable.TryGetValue(tableName, out var eInfo) ? eInfo.Message : $"Push skipped for {tableName}", recordPerItemCooldown: false);
+                            continue;
+                        }
+
+                        var response = await SendUpsertWithMissingColumnRetryAsync(batch).ConfigureAwait(false);
+
+                        if (response.IsSuccessStatusCode)
+                        {
+                            succeededBatchDicts.AddRange(batch);
+                            continue;
+                        }
+
+                        var error = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+                        _logger.Warning("Supabase UPSERT returned HTTP {StatusCode} for table {Table}: {Error}", response.StatusCode, tableName, error);
+
+                        if (response.StatusCode == System.Net.HttpStatusCode.NotFound || error.Contains("PGRST205") || error.Contains("Could not find the table"))
+                        {
+                            if (MarkTableAbsentRemote(settings.SupabaseUrl, tableName))
+                            {
+                                _logger.Information("Table {Table} is not present in Supabase schema (PGRST205). Skipping remote push/pull for this session.", tableName);
+                            }
+                            // Table not present in Supabase - allow change logs to be marked synced
+                            succeededBatchDicts.AddRange(batch);
+                            continue;
+                        }
+
+                        if (IsTransientHttpStatus(response.StatusCode))
+                        {
+                            // Never fan out HTTP 429 / 5xx transient batches into individual requests.
+                            var transientMsg = $"Transient HTTP {(int)response.StatusCode} pushing {tableName}: {error}";
+                            var delay = RecordTransientTableBackoff(tableName, activeStationForGroup, (int)response.StatusCode, transientMsg, groupUtcNow, response);
+                            SetTablePushError(tableName, transientMsg, isConflict: false);
+                            MarkBatchRecordsFailed(batch, transientMsg, recordPerItemCooldown: false);
+                            abortWholeTableUpsert = true;
+                            _logger.Warning("Backing off push for table {Table} for {DelaySec:F1}s after HTTP {StatusCode}. Pending logs preserved.",
+                                tableName, delay.TotalSeconds, (int)response.StatusCode);
+                            continue;
+                        }
+
+                        if (IsMissingReconciledToPumpGuidColumnError(tableName, error))
+                        {
+                            MarkReconciledToPumpGuidMissing(settings.SupabaseUrl);
+                            var migErr = $"Supabase schema migration required: DsmEntries.ReconciledToPumpGuid column is missing (PostgreSQL 42703 / PGRST204). Run 20261208_dsmentries_reconciled_to_pump_guid_additive.sql: {error}";
+                            _logger.Error(migErr);
+                            SetTablePushError(tableName, migErr, isConflict: false);
+                            MarkBatchRecordsFailed(batch, migErr, recordPerItemCooldown: true);
+                            abortWholeTableUpsert = true;
+                            continue;
+                        }
+
+                        if (IsSchemaOrAuthWideFailure(response.StatusCode, error))
+                        {
+                            var schemaMsg = $"Push blocked for {tableName} (HTTP {(int)response.StatusCode}): {error}";
+                            SetTablePushError(tableName, schemaMsg, isConflict: false);
+                            MarkBatchRecordsFailed(batch, schemaMsg, recordPerItemCooldown: false);
+                            abortWholeTableUpsert = true;
+                            continue;
+                        }
+
+                        if (batch.Count == 1)
+                        {
+                            if (IsForeignKeyViolationError(error))
+                            {
+                                var fkMsg = $"Deferred {tableName} push: parent record not yet available on Supabase ({error})";
+                                _logger.Warning(fkMsg);
+                                SetTablePushError(tableName, fkMsg, isConflict: false);
+                                MarkBatchRecordsFailed(batch, fkMsg, recordPerItemCooldown: false);
+                            }
+                            else if (response.StatusCode == System.Net.HttpStatusCode.Conflict || error.Contains("duplicate key") || error.Contains("23505"))
+                            {
+                                var (conflictResolved, conflictErr) = await HandleUpsertConflictAsync(
+                                    context, tableName, batch, localToGuid, settings, error).ConfigureAwait(false);
+                                if (conflictResolved)
+                                {
+                                    succeededBatchDicts.Add(batch[0]);
+                                }
+                                else
+                                {
+                                    var errMsg = conflictErr ?? $"Conflict pushing {tableName}: {error}";
+                                    SetTablePushError(tableName, errMsg, isConflict: true);
+                                    MarkBatchRecordsFailed(batch, errMsg, recordPerItemCooldown: true);
+                                }
+                            }
+                            else if (IsRecordLevelConflictOrDataError(response.StatusCode, error))
+                            {
+                                var recErr = $"Push failed for {tableName}: {error}";
+                                SetTablePushError(tableName, recErr, isConflict: false);
+                                MarkBatchRecordsFailed(batch, recErr, recordPerItemCooldown: true);
+                            }
+                            else
+                            {
+                                var httpErr = $"Supabase UPSERT failed for {tableName} (HTTP {(int)response.StatusCode}): {error}";
+                                SetTablePushError(tableName, httpErr, isConflict: false);
+                                MarkBatchRecordsFailed(batch, httpErr, recordPerItemCooldown: true);
+                            }
+                            continue;
+                        }
+
+                        // Multi-record batch hit a record-level conflict/data error: isolate per record so healthy siblings succeed.
+                        _logger.Information("Isolating {Count} records in {Table} batch after record-level HTTP {StatusCode}.",
+                            batch.Count, tableName, (int)response.StatusCode);
+
+                        for (int idx = 0; idx < batch.Count; idx++)
+                        {
+                            var singleRec = batch[idx];
+                            var singleBatch = new List<Dictionary<string, object?>> { singleRec };
+                            var singleResp = await SendUpsertWithMissingColumnRetryAsync(singleBatch).ConfigureAwait(false);
+                            if (singleResp.IsSuccessStatusCode)
+                            {
+                                succeededBatchDicts.Add(singleRec);
+                                continue;
+                            }
+
+                            var singleErr = await singleResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+                            if (IsTransientHttpStatus(singleResp.StatusCode))
+                            {
+                                var transientMsg = $"Transient HTTP {(int)singleResp.StatusCode} pushing {tableName}: {singleErr}";
+                                RecordTransientTableBackoff(tableName, activeStationForGroup, (int)singleResp.StatusCode, transientMsg, groupUtcNow, singleResp);
+                                SetTablePushError(tableName, transientMsg, isConflict: false);
+                                MarkBatchRecordsFailed(batch.Skip(idx), transientMsg, recordPerItemCooldown: false);
+                                abortWholeTableUpsert = true;
+                                break;
+                            }
+
+                            if (IsMissingReconciledToPumpGuidColumnError(tableName, singleErr))
+                            {
+                                MarkReconciledToPumpGuidMissing(settings.SupabaseUrl);
+                                var migErr = $"Supabase schema migration required: DsmEntries.ReconciledToPumpGuid column is missing (PostgreSQL 42703 / PGRST204). Run 20261208_dsmentries_reconciled_to_pump_guid_additive.sql: {singleErr}";
+                                _logger.Error(migErr);
+                                SetTablePushError(tableName, migErr, isConflict: false);
+                                MarkBatchRecordsFailed(batch.Skip(idx), migErr, recordPerItemCooldown: true);
+                                abortWholeTableUpsert = true;
+                                break;
+                            }
+
+                            if (IsSchemaOrAuthWideFailure(singleResp.StatusCode, singleErr))
+                            {
+                                var schemaMsg = $"Push blocked for {tableName} (HTTP {(int)singleResp.StatusCode}): {singleErr}";
+                                SetTablePushError(tableName, schemaMsg, isConflict: false);
+                                MarkBatchRecordsFailed(batch.Skip(idx), schemaMsg, recordPerItemCooldown: false);
+                                abortWholeTableUpsert = true;
+                                break;
+                            }
+
+                            if (IsForeignKeyViolationError(singleErr))
+                            {
+                                var fkMsg = $"Deferred {tableName} push: parent record not yet available on Supabase ({singleErr})";
+                                _logger.Warning(fkMsg);
+                                SetTablePushError(tableName, fkMsg, isConflict: false);
+                                MarkBatchRecordsFailed(singleBatch, fkMsg, recordPerItemCooldown: false);
+                            }
+                            else if (singleResp.StatusCode == System.Net.HttpStatusCode.Conflict || singleErr.Contains("duplicate key") || singleErr.Contains("23505"))
+                            {
+                                var (conflictResolved, conflictErr) = await HandleUpsertConflictAsync(
+                                    context, tableName, singleBatch, localToGuid, settings, singleErr).ConfigureAwait(false);
+                                if (conflictResolved)
+                                {
+                                    succeededBatchDicts.Add(singleRec);
+                                    continue;
+                                }
+
+                                var errMsg = conflictErr ?? $"Conflict pushing {tableName}: {singleErr}";
+                                SetTablePushError(tableName, errMsg, isConflict: true);
+                                MarkBatchRecordsFailed(singleBatch, errMsg, recordPerItemCooldown: true);
+                            }
+                            else
+                            {
+                                var recErr = $"Push failed for {tableName}: {singleErr}";
+                                SetTablePushError(tableName, recErr, isConflict: false);
+                                MarkBatchRecordsFailed(singleBatch, recErr, recordPerItemCooldown: true);
+                            }
+                        }
+                    }
+
+                    // Mark ONLY actually pushed SyncGuids (excluding failed or deferred records)
+                    foreach (var rec in succeededBatchDicts)
                     {
                         if (rec.TryGetValue("SyncGuid", out var sg) && sg != null)
                             pushedGuids.Add(sg.ToString()!);
                     }
                 }
 
-                // Mark ONLY actually pushed non-DELETE log entries as synced; preserve deferred conflict logs untouched
+                // Mark ONLY actually pushed non-DELETE log entries as synced; preserve deferred & failed conflict logs untouched
                 var pushedLogs = group
-                    .Where(l => l.Operation != "DELETE" && !deferredConflictRecordIds.Contains(l.RecordId))
+                    .Where(l => l.Operation != "DELETE" &&
+                                !deferredConflictRecordIds.Contains(l.RecordId) &&
+                                !failedRecordIds.Contains(l.RecordId))
                     .ToList();
                 var upsertLogIds = pushedLogs.Select(l => l.Id).ToList();
                 if (upsertLogIds.Count > 0)
@@ -3144,14 +5244,25 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                         }
                     }
                 }
+
+                if (failedRecordIds.Count == 0 && deferredConflictRecordIds.Count == 0 && !abortWholeTableUpsert)
+                {
+                    _transientTableBackoffs.TryRemove(tableName, out _);
+                    _lastPushErrorsByTable.TryRemove(tableName, out _);
+                }
             }
         }
 
         // Save any new SyncIdMappings that were created during push
         await context.SaveChangesAsync().ConfigureAwait(false);
 
-        RefreshPushErrorSummary();
+        int pushReviewCount = await context.SyncChangeLogs.AsNoTracking().CountAsync(l => !l.IsSynced && l.NeedsReview).ConfigureAwait(false);
         var remainingPending = await GetSyncedTablesPendingCountAsync(context).ConfigureAwait(false);
+        _logger.Information(
+            "Push summary: TargetTables={Tables}, InitialPending={Initial}, RemainingPending={Remaining}, NeedsReview={NeedsReview}, Error={Err}.",
+            targetTables != null ? targetTables.Count : SyncedTables.Length, pendingCount, remainingPending, pushReviewCount, _lastPushErrorMessage ?? "None");
+
+        RefreshPushErrorSummary();
         if (remainingPending > 0 && !string.IsNullOrWhiteSpace(_lastPushErrorMessage))
         {
             var statusPrefix = _lastPushWasConflict
@@ -3163,7 +5274,17 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
         if (remainingPending > 0)
         {
+            // When all pending records failed earlier or are suppressed without a specific error summary, emit accurate pending count.
             UpdateStatus(settings.LastSyncTime, remainingPending, connected: true, $"Online ({remainingPending} pending)");
+            return;
+        }
+
+        if (pushReviewCount > 0)
+        {
+            var revMsg = !string.IsNullOrWhiteSpace(_lastPushErrorMessage)
+                ? $"Needs review ({pushReviewCount}): {_lastPushErrorMessage}"
+                : $"Needs review ({pushReviewCount} item(s))";
+            UpdateStatus(settings.LastSyncTime, pushReviewCount, connected: true, revMsg);
             return;
         }
 
@@ -3179,6 +5300,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
         ClearAllPushErrors();
         _deferredConflictCooldowns.Clear();
+        _transientTableBackoffs.Clear();
         // Update last sync time in UTC (consistent with PerformPullAsync)
         settings.LastSyncTime = DateTime.UtcNow;
         await _configService.SaveSettingsAsync(settings).ConfigureAwait(false);
@@ -3201,6 +5323,21 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         if (string.Equals(tableName, "DsmPumpAssignments", StringComparison.OrdinalIgnoreCase))
         {
             return await HandleDsmPumpAssignmentConflictBatchAsync(context, batch, localToGuid, settings, rawError);
+        }
+
+        if (string.Equals(tableName, "CashDenominations", StringComparison.OrdinalIgnoreCase))
+        {
+            return await HandleCashDenominationConflictBatchAsync(context, batch, localToGuid, settings, rawError);
+        }
+
+        if (string.Equals(tableName, "PumpMappings", StringComparison.OrdinalIgnoreCase))
+        {
+            return await HandlePumpMappingConflictBatchAsync(context, batch, localToGuid, settings, rawError);
+        }
+
+        if (string.Equals(tableName, "Users", StringComparison.OrdinalIgnoreCase))
+        {
+            return await HandleUsersConflictBatchAsync(context, batch, rawError);
         }
 
         // For non-assignment tables, verify that every SyncGuid in this batch actually exists remotely for this station.
@@ -3228,6 +5365,980 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         }
 
         _logger.Information("Verified all {Count} conflicting records exist in Supabase for table {Table}; proceeding.", batch.Count, tableName);
+        return (true, null);
+    }
+
+    private static async Task MarkRecordLogsNeedsReviewAsync(
+        FuelProDbContext context,
+        string tableName,
+        int recordId,
+        string reason)
+    {
+        var logs = await context.SyncChangeLogs
+            .Where(l => !l.IsSynced && l.Operation != "DELETE" && l.TableName == tableName && l.RecordId == recordId)
+            .ToListAsync()
+            .ConfigureAwait(false);
+        if (logs.Count == 0) return;
+
+        var cleanReason = reason.Length > 495 ? reason[..495] : reason;
+        foreach (var l in logs)
+        {
+            l.NeedsReview = true;
+            l.ReviewReason = cleanReason;
+        }
+        await context.SaveChangesAsync().ConfigureAwait(false);
+    }
+
+    private async Task<(bool Resolved, string? ErrorMessage)> HandlePumpMappingConflictBatchAsync(
+        FuelProDbContext context,
+        List<Dictionary<string, object?>> batch,
+        Dictionary<string, Dictionary<int, string>> localToGuid,
+        SyncSettings settings,
+        string rawError)
+    {
+        var activeStation = (settings.StationId ?? string.Empty).Trim();
+        foreach (var rec in batch)
+        {
+            int localId = rec.TryGetValue("local_id", out var lidObj) && lidObj != null ? Convert.ToInt32(lidObj) : 0;
+            int pumpId = rec.TryGetValue("PumpId", out var pObj) && pObj != null ? Convert.ToInt32(pObj) : 0;
+            int nozzleNo = rec.TryGetValue("NozzleNumber", out var nObj) && nObj != null ? Convert.ToInt32(nObj) : 0;
+
+            var localPm = localId > 0
+                ? await context.PumpMappings.AsNoTracking().FirstOrDefaultAsync(p => p.PumpMappingId == localId).ConfigureAwait(false)
+                : null;
+            if (localPm == null || pumpId <= 0 || nozzleNo <= 0)
+            {
+                var err = $"PumpMappings 409 conflict (LocalId={localId}, Pump={pumpId}, Nozzle={nozzleNo}): {rawError}";
+                if (localId > 0) await MarkRecordLogsNeedsReviewAsync(context, "PumpMappings", localId, err).ConfigureAwait(false);
+                return (false, err);
+            }
+
+            var stFilter = !string.IsNullOrWhiteSpace(activeStation) ? $"station_id=eq.{Uri.EscapeDataString(activeStation)}&" : string.Empty;
+            var endpoint = $"PumpMappings?{stFilter}PumpId=eq.{pumpId}&NozzleNumber=eq.{nozzleNo}&select=SyncGuid,PumpId,NozzleNumber,FuelType,TankName,IsActive,station_id&limit=2";
+            var resp = await _httpClient.SendRequestAsync(HttpMethod.Get, endpoint).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode)
+            {
+                var err = $"PumpMappings 409 lookup failed ({resp.StatusCode}): {rawError}";
+                await MarkRecordLogsNeedsReviewAsync(context, "PumpMappings", localId, err).ConfigureAwait(false);
+                return (false, err);
+            }
+
+            var rows = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(
+                await resp.Content.ReadAsStringAsync().ConfigureAwait(false), PullJsonSettings);
+            if (rows == null || rows.Count != 1)
+            {
+                var err = $"PumpMappings 409 conflict on Pump {pumpId} / Nozzle {nozzleNo}: remote lookup returned {rows?.Count ?? 0} row(s).";
+                await MarkRecordLogsNeedsReviewAsync(context, "PumpMappings", localId, err).ConfigureAwait(false);
+                return (false, err);
+            }
+
+            var remoteRow = rows[0];
+            var canonicalGuid = GetDictString(remoteRow, "SyncGuid")?.Trim();
+            if (string.IsNullOrWhiteSpace(canonicalGuid))
+            {
+                var err = $"PumpMappings 409 conflict on Pump {pumpId} / Nozzle {nozzleNo}: empty remote SyncGuid.";
+                await MarkRecordLogsNeedsReviewAsync(context, "PumpMappings", localId, err).ConfigureAwait(false);
+                return (false, err);
+            }
+
+            var remoteFuel = GetDictString(remoteRow, "FuelType")?.Trim() ?? string.Empty;
+            var remoteTank = GetDictString(remoteRow, "TankName")?.Trim() ?? string.Empty;
+            bool remoteActive = TryGetDictValue(remoteRow, "IsActive", out var actObj) && actObj != null && Convert.ToBoolean(actObj);
+
+            bool identical =
+                string.Equals((localPm.FuelType ?? string.Empty).Trim(), remoteFuel, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals((localPm.TankName ?? string.Empty).Trim(), remoteTank, StringComparison.OrdinalIgnoreCase) &&
+                localPm.IsActive == remoteActive;
+
+            if (!identical)
+            {
+                var err = $"PumpMappings 409 differs (Pump {pumpId}/Nozzle {nozzleNo}): Local=({localPm.FuelType}/{localPm.TankName}/Active={localPm.IsActive}) vs Remote=({remoteFuel}/{remoteTank}/Active={remoteActive}).";
+                await MarkRecordLogsNeedsReviewAsync(context, "PumpMappings", localId, err).ConfigureAwait(false);
+                return (false, err);
+            }
+
+            await UpsertCanonicalStationMappingAsync(context, settings, localToGuid, "PumpMappings", localId, canonicalGuid).ConfigureAwait(false);
+            _logger.Information("Adopted canonical SyncGuid={Guid} for equivalent PumpMappings LocalId={Id} (Pump {Pump}, Nozzle {Nozzle}).",
+                canonicalGuid, localId, pumpId, nozzleNo);
+        }
+
+        return (true, null);
+    }
+
+    private async Task<(bool Resolved, string? ErrorMessage)> HandleUsersConflictBatchAsync(
+        FuelProDbContext context,
+        List<Dictionary<string, object?>> batch,
+        string rawError)
+    {
+        string firstMsg = rawError;
+        foreach (var rec in batch)
+        {
+            int localId = rec.TryGetValue("local_id", out var lidObj) && lidObj != null ? Convert.ToInt32(lidObj) : 0;
+            var username = GetDictString(rec, "Username") ?? "(unknown)";
+            firstMsg = $"Users 409 Username conflict for '{username}' (LocalId={localId}): flagged for Developer review.";
+            if (localId > 0)
+            {
+                await MarkRecordLogsNeedsReviewAsync(context, "Users", localId, firstMsg).ConfigureAwait(false);
+            }
+        }
+        return (false, firstMsg);
+    }
+
+    /// <summary>
+    /// Compares all local pending SyncChangeLogs against Supabase field-by-field.
+    /// Runs in report-only Dry-Run mode by default (dryRun=true) without modifying any database state.
+    /// In Apply mode (dryRun=false), backs up SyncChangeLogs first before clearing identical/missing logs,
+    /// applying remote delete tombstones, or flagging differing rows as NeedsReview.
+    /// </summary>
+    public async Task<PendingLogReconciliationReport> ReconcileStalePendingLogsAsync(
+        bool dryRun = true,
+        CancellationToken ct = default)
+    {
+        var report = new PendingLogReconciliationReport
+        {
+            IsDryRun = dryRun,
+            ScannedAtUtc = DateTime.UtcNow
+        };
+
+        var settings = await _configService.GetSettingsAsync().ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(settings.SupabaseUrl) || string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
+            return report;
+
+        _httpClient.Configure(settings.SupabaseUrl, settings.SupabaseApiKey);
+
+        using var scope = _serviceProvider.CreateScope();
+        using var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
+
+        var activeStation = (settings.StationId ?? string.Empty).Trim();
+        var pendingLogs = await context.SyncChangeLogs
+            .Where(l => !l.IsSynced && !l.NeedsReview)
+            .OrderBy(l => l.Id)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        pendingLogs = pendingLogs.Where(l => SyncedTables.Contains(l.TableName)).ToList();
+        report.TotalPendingExamined = pendingLogs.Count;
+
+        if (pendingLogs.Count == 0)
+            return report;
+
+        var allMappings = await context.SyncIdMappings.AsNoTracking().ToListAsync(ct).ConfigureAwait(false);
+        var stationProvenanceLogs = await context.SyncChangeLogs
+            .AsNoTracking()
+            .Where(l => l.IsSynced && !string.IsNullOrEmpty(l.StationId) && l.StationId != activeStation && l.StationId != settings.StationId)
+            .ToListAsync(ct)
+            .ConfigureAwait(false);
+        var localToGuid = BuildStationScopedLocalToGuid(allMappings, settings.StationId, stationProvenanceLogs);
+
+        var logsToMarkSynced = new List<(SyncChangeLog Log, string AuditReason, string? CanonicalGuid)>();
+        var logsToMarkReview = new List<(SyncChangeLog Log, string Reason)>();
+        var tombstoneRemovals = new List<(SyncChangeLog Log, object Entity, string SyncGuid)>();
+
+        PendingLogTableSummary GetTableSummary(string tbl)
+        {
+            if (!report.PerTableCounts.TryGetValue(tbl, out var sum))
+            {
+                sum = new PendingLogTableSummary { TableName = tbl };
+                report.PerTableCounts[tbl] = sum;
+            }
+            return sum;
+        }
+
+        // Group pending logs by (TableName, RecordId) taking latest state per record while tracking all logs for cleanup
+        foreach (var recGroup in pendingLogs.GroupBy(l => (l.TableName, l.RecordId)))
+        {
+            ct.ThrowIfCancellationRequested();
+            var tableName = recGroup.Key.TableName;
+            var recordId = recGroup.Key.RecordId;
+            var latestLog = recGroup.Last();
+            var summary = GetTableSummary(tableName);
+
+            var entityType = context.Model.GetEntityTypes().FirstOrDefault(t => t.GetTableName() == tableName);
+            if (entityType == null) continue;
+
+            localToGuid.TryGetValue(tableName, out var tableLocalToGuid);
+            string? mappedGuid = tableLocalToGuid != null && tableLocalToGuid.TryGetValue(recordId, out var mg) ? mg : null;
+            string? targetGuid = !string.IsNullOrWhiteSpace(mappedGuid)
+                ? mappedGuid
+                : (!string.IsNullOrWhiteSpace(latestLog.RecordGuid) ? latestLog.RecordGuid.Trim() : null);
+
+            if (string.Equals(latestLog.Operation, "DELETE", StringComparison.OrdinalIgnoreCase))
+            {
+                if (string.IsNullOrWhiteSpace(targetGuid))
+                {
+                    foreach (var l in recGroup)
+                    {
+                        report.MissingBothSidesCount++;
+                        summary.MissingCount++;
+                        report.Items.Add(new PendingLogReconciliationItem
+                        {
+                            LogId = l.Id, TableName = tableName, RecordId = recordId, Operation = l.Operation,
+                            SyncGuid = string.Empty, Action = PendingLogReconciliationAction.ClearedMissingBothSides,
+                            Reason = "Pending DELETE has no SyncGuid and local record is gone."
+                        });
+                        logsToMarkSynced.Add((l, "Pending DELETE missing both locally and without SyncGuid", null));
+                    }
+                    continue;
+                }
+
+                var remoteRow = await FetchRemoteSingleRowByGuidAsync(tableName, activeStation, targetGuid).ConfigureAwait(false);
+                if (remoteRow != null)
+                {
+                    report.KeptDeletePushCount++;
+                    summary.KeptDeletePushCount++;
+                    report.Items.Add(new PendingLogReconciliationItem
+                    {
+                        LogId = latestLog.Id, TableName = tableName, RecordId = recordId, Operation = latestLog.Operation,
+                        SyncGuid = targetGuid, Action = PendingLogReconciliationAction.KeptDeletePush,
+                        Reason = "Remote record still exists; DELETE must remain pending to propagate."
+                    });
+                }
+                else
+                {
+                    foreach (var l in recGroup)
+                    {
+                        report.MissingBothSidesCount++;
+                        summary.MissingCount++;
+                        report.Items.Add(new PendingLogReconciliationItem
+                        {
+                            LogId = l.Id, TableName = tableName, RecordId = recordId, Operation = l.Operation,
+                            SyncGuid = targetGuid, Action = PendingLogReconciliationAction.ClearedMissingBothSides,
+                            Reason = "Pending DELETE target is already absent remotely."
+                        });
+                        logsToMarkSynced.Add((l, "Pending DELETE already absent on Supabase", null));
+                    }
+                }
+                continue;
+            }
+
+            // INSERT / UPDATE
+            var localEntity = await context.FindAsync(entityType.ClrType, recordId).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(targetGuid))
+            {
+                var remoteDeletes = await FetchRemoteDeleteTombstonesByGuidsAsync(tableName, activeStation, new[] { targetGuid }).ConfigureAwait(false);
+                if (remoteDeletes.TryGetValue(targetGuid, out var delInfo))
+                {
+                    var localAuthUtc = localEntity != null
+                        ? (TryGetEntityAuthorityUpdatedUtc(context, localEntity) ?? SyncTimestampHelper.ToUtcDateTime(latestLog.CreatedAt, SyncTimestampSemantics.LocalInstant))
+                        : SyncTimestampHelper.ToUtcDateTime(latestLog.CreatedAt, SyncTimestampSemantics.LocalInstant);
+
+                    if (!IsCashDenominationReenableAllowed(tableName, localAuthUtc, delInfo.DeletedAtUtc))
+                    {
+                        report.RemoteTombstoneCount++;
+                        summary.RemoteTombstoneCount++;
+                        report.Items.Add(new PendingLogReconciliationItem
+                        {
+                            LogId = latestLog.Id, TableName = tableName, RecordId = recordId, Operation = latestLog.Operation,
+                            SyncGuid = targetGuid, Action = PendingLogReconciliationAction.AppliedRemoteTombstone,
+                            Reason = $"Remote DELETE tombstone found at {delInfo.DeletedAtUtc:u}; applying tombstone and clearing stale log."
+                        });
+                        if (localEntity != null)
+                        {
+                            tombstoneRemovals.Add((latestLog, localEntity, targetGuid));
+                        }
+                        foreach (var l in recGroup)
+                        {
+                            logsToMarkSynced.Add((l, "Cleared stale log due to remote DELETE tombstone", null));
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            Dictionary<string, object?>? remoteEntityRow = null;
+            string? resolvedCanonicalGuid = targetGuid;
+            if (!string.IsNullOrWhiteSpace(targetGuid))
+            {
+                remoteEntityRow = await FetchRemoteSingleRowByGuidAsync(tableName, activeStation, targetGuid).ConfigureAwait(false);
+            }
+            if (remoteEntityRow == null && localEntity != null)
+            {
+                remoteEntityRow = await FetchRemoteRowByNaturalKeyAsync(tableName, activeStation, localEntity, localToGuid).ConfigureAwait(false);
+                if (remoteEntityRow != null)
+                {
+                    resolvedCanonicalGuid = GetDictString(remoteEntityRow, "SyncGuid")?.Trim() ?? targetGuid;
+                }
+            }
+
+            if (localEntity == null)
+            {
+                if (remoteEntityRow == null)
+                {
+                    foreach (var l in recGroup)
+                    {
+                        report.MissingBothSidesCount++;
+                        summary.MissingCount++;
+                        report.Items.Add(new PendingLogReconciliationItem
+                        {
+                            LogId = l.Id, TableName = tableName, RecordId = recordId, Operation = l.Operation,
+                            SyncGuid = targetGuid ?? string.Empty, Action = PendingLogReconciliationAction.ClearedMissingBothSides,
+                            Reason = "Record missing both locally and remotely."
+                        });
+                        logsToMarkSynced.Add((l, "Record missing both locally and remotely", null));
+                    }
+                }
+                else
+                {
+                    var reason = $"Local {tableName} #{recordId} is missing while remote SyncGuid={resolvedCanonicalGuid} exists.";
+                    report.NeedsReviewCount++;
+                    summary.NeedsReviewCount++;
+                    report.Items.Add(new PendingLogReconciliationItem
+                    {
+                        LogId = latestLog.Id, TableName = tableName, RecordId = recordId, Operation = latestLog.Operation,
+                        SyncGuid = resolvedCanonicalGuid ?? string.Empty, Action = PendingLogReconciliationAction.NeedsReviewDiffers,
+                        Reason = reason
+                    });
+                    logsToMarkReview.Add((latestLog, reason));
+                }
+                continue;
+            }
+
+            if (remoteEntityRow == null)
+            {
+                report.StillPendingPushCount++;
+                summary.StillPendingCount++;
+                report.Items.Add(new PendingLogReconciliationItem
+                {
+                    LogId = latestLog.Id, TableName = tableName, RecordId = recordId, Operation = latestLog.Operation,
+                    SyncGuid = targetGuid ?? string.Empty, Action = PendingLogReconciliationAction.StillPendingNew,
+                    Reason = "Remote row does not exist yet; keep pending for push."
+                });
+                continue;
+            }
+
+            var diffs = CompareLocalAndRemoteEntityFields(context, entityType, tableName, localEntity, remoteEntityRow, localToGuid);
+            if (diffs.Count == 0)
+            {
+                foreach (var l in recGroup)
+                {
+                    report.ClearedCount++;
+                    summary.ClearedCount++;
+                    report.Items.Add(new PendingLogReconciliationItem
+                    {
+                        LogId = l.Id, TableName = tableName, RecordId = recordId, Operation = l.Operation,
+                        SyncGuid = resolvedCanonicalGuid ?? string.Empty, Action = PendingLogReconciliationAction.ClearedIdentical,
+                        Reason = "All business fields match remote row identically."
+                    });
+                    logsToMarkSynced.Add((l, "Cleared identical local vs remote pending log", resolvedCanonicalGuid));
+                }
+            }
+            else
+            {
+                var diffSummary = "Differs: " + string.Join("; ", diffs.Take(4));
+                report.NeedsReviewCount++;
+                summary.NeedsReviewCount++;
+                report.Items.Add(new PendingLogReconciliationItem
+                {
+                    LogId = latestLog.Id, TableName = tableName, RecordId = recordId, Operation = latestLog.Operation,
+                    SyncGuid = resolvedCanonicalGuid ?? string.Empty, Action = PendingLogReconciliationAction.NeedsReviewDiffers,
+                    Reason = diffSummary
+                });
+                logsToMarkReview.Add((latestLog, diffSummary));
+            }
+        }
+
+        if (dryRun)
+            return report;
+
+        bool hasWrites = logsToMarkSynced.Count > 0 || logsToMarkReview.Count > 0 || tombstoneRemovals.Count > 0;
+        if (!hasWrites)
+            return report;
+
+        // Back up SyncChangeLogs BEFORE modifying any logs
+        var backupTable = $"SyncChangeLogs_Backup_{DateTime.UtcNow:yyyyMMddHHmmss}";
+#pragma warning disable EF1002
+        await context.Database.ExecuteSqlRawAsync($"CREATE TABLE IF NOT EXISTS \"{backupTable}\" AS SELECT * FROM \"SyncChangeLogs\"").ConfigureAwait(false);
+#pragma warning restore EF1002
+        report.BackupTableName = backupTable;
+
+        FuelProDbContext.BypassTracking = true;
+        try
+        {
+            foreach (var (tLog, entity, tombGuid) in tombstoneRemovals)
+            {
+                await UpsertLocalSyncTombstoneAsync(context, activeStation, tLog.TableName, tombGuid, tLog.RecordId, null, DateTime.UtcNow).ConfigureAwait(false);
+                if (context.Entry(entity).State != EntityState.Detached)
+                {
+                    context.Remove(entity);
+                }
+                var deadMaps = await context.SyncIdMappings
+                    .Where(m => m.TableName == tLog.TableName && (m.LocalId == tLog.RecordId || m.RemoteGuid == tombGuid))
+                    .ToListAsync(ct)
+                    .ConfigureAwait(false);
+                if (deadMaps.Count > 0)
+                    context.SyncIdMappings.RemoveRange(deadMaps);
+            }
+
+            foreach (var (log, reason, canonGuid) in logsToMarkSynced)
+            {
+                log.IsSynced = true;
+                log.SyncedAt = DateTime.Now;
+                if (!string.IsNullOrWhiteSpace(canonGuid))
+                {
+                    log.RecordGuid = canonGuid;
+                    await UpsertCanonicalStationMappingAsync(context, settings, localToGuid, log.TableName, log.RecordId, canonGuid).ConfigureAwait(false);
+                }
+
+                context.AuditLogs.Add(new AuditLog
+                {
+                    TableName = log.TableName,
+                    RecordId = log.RecordId,
+                    Action = "SyncReconcileClear",
+                    ModifiedBy = "SyncReconciler",
+                    ModifiedAt = DateTime.Now,
+                    Reason = reason.Length > 495 ? reason[..495] : reason
+                });
+            }
+
+            foreach (var (log, reason) in logsToMarkReview)
+            {
+                log.NeedsReview = true;
+                log.ReviewReason = reason.Length > 495 ? reason[..495] : reason;
+            }
+
+            await context.SaveChangesAsync(ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            FuelProDbContext.BypassTracking = false;
+        }
+
+        return report;
+    }
+
+    public async Task<(bool Success, string Message)> ResolveReviewLogKeepRemoteAsync(int logId)
+    {
+        var settings = await _configService.GetSettingsAsync().ConfigureAwait(false);
+        _httpClient.Configure(settings.SupabaseUrl, settings.SupabaseApiKey);
+
+        using var scope = _serviceProvider.CreateScope();
+        using var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
+
+        var log = await context.SyncChangeLogs.FirstOrDefaultAsync(l => l.Id == logId).ConfigureAwait(false);
+        if (log == null) return (false, "SyncChangeLog entry not found.");
+
+        var activeStation = (settings.StationId ?? string.Empty).Trim();
+        var allMappings = await context.SyncIdMappings.AsNoTracking().ToListAsync().ConfigureAwait(false);
+        var provLogs = await context.SyncChangeLogs.AsNoTracking().Where(l => l.IsSynced && !string.IsNullOrEmpty(l.StationId) && l.StationId != activeStation).ToListAsync().ConfigureAwait(false);
+        var localToGuid = BuildStationScopedLocalToGuid(allMappings, settings.StationId, provLogs);
+        var guidToLocal = BuildStationScopedGuidToLocal(allMappings, settings.StationId, provLogs);
+
+        var entityType = context.Model.GetEntityTypes().FirstOrDefault(t => t.GetTableName() == log.TableName);
+        if (entityType == null) return (false, $"Unknown table '{log.TableName}'.");
+
+        var localEntity = await context.FindAsync(entityType.ClrType, log.RecordId).ConfigureAwait(false);
+        string? mappedGuid = localToGuid.TryGetValue(log.TableName, out var tg) && tg.TryGetValue(log.RecordId, out var mg) ? mg : log.RecordGuid;
+
+        Dictionary<string, object?>? remoteRow = !string.IsNullOrWhiteSpace(mappedGuid)
+            ? await FetchRemoteSingleRowByGuidAsync(log.TableName, activeStation, mappedGuid).ConfigureAwait(false)
+            : null;
+        if (remoteRow == null && localEntity != null)
+        {
+            remoteRow = await FetchRemoteRowByNaturalKeyAsync(log.TableName, activeStation, localEntity, localToGuid).ConfigureAwait(false);
+        }
+        if (remoteRow == null)
+        {
+            return (false, $"Remote row for {log.TableName} #{log.RecordId} was not found on Supabase.");
+        }
+
+        var canonicalGuid = GetDictString(remoteRow, "SyncGuid")?.Trim() ?? mappedGuid;
+        if (string.IsNullOrWhiteSpace(canonicalGuid))
+            return (false, "Remote row returned empty SyncGuid.");
+
+        FuelProDbContext.BypassTracking = true;
+        try
+        {
+            if (localEntity != null)
+            {
+                var entry = context.Entry(localEntity);
+                var fkMapByProp = FkConfigByTable.TryGetValue(log.TableName, out var fks)
+                    ? fks.ToDictionary(f => f.FkProperty, f => f.ReferencedTable, StringComparer.OrdinalIgnoreCase)
+                    : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+                foreach (var prop in entityType.GetProperties())
+                {
+                    if (prop.IsPrimaryKey()) continue;
+                    if (!TryGetDictValue(remoteRow, prop.Name, out var rVal)) continue;
+
+                    if (fkMapByProp.TryGetValue(prop.Name, out var refTable) && rVal != null && Guid.TryParse(rVal.ToString(), out _))
+                    {
+                        if (guidToLocal.TryGetValue(refTable, out var refMap) && refMap.TryGetValue(rVal.ToString()!.Trim(), out var refLocalId))
+                        {
+                            rVal = refLocalId;
+                        }
+                        else
+                        {
+                            continue;
+                        }
+                    }
+
+                    if (rVal == null)
+                    {
+                        if (Nullable.GetUnderlyingType(prop.ClrType) != null || !prop.ClrType.IsValueType)
+                            entry.Property(prop.Name).CurrentValue = null;
+                        continue;
+                    }
+
+                    var targetType = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+                    object converted = targetType == typeof(DateTime)
+                        ? SyncTimestampHelper.ParseForPull(entityType.ClrType, prop.Name, rVal)
+                        : targetType == typeof(Guid)
+                            ? Guid.Parse(rVal.ToString()!)
+                            : targetType.IsEnum
+                                ? Enum.Parse(targetType, rVal.ToString()!)
+                                : Convert.ChangeType(rVal, targetType, CultureInfo.InvariantCulture);
+                    entry.Property(prop.Name).CurrentValue = converted;
+                }
+            }
+
+            await UpsertCanonicalStationMappingAsync(context, settings, localToGuid, log.TableName, log.RecordId, canonicalGuid).ConfigureAwait(false);
+
+            var relatedLogs = await context.SyncChangeLogs
+                .Where(l => !l.IsSynced && l.TableName == log.TableName && l.RecordId == log.RecordId)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            foreach (var rl in relatedLogs)
+            {
+                rl.IsSynced = true;
+                rl.SyncedAt = DateTime.Now;
+                rl.NeedsReview = false;
+                rl.ReviewReason = null;
+                rl.RecordGuid = canonicalGuid;
+            }
+
+            context.AuditLogs.Add(new AuditLog
+            {
+                TableName = log.TableName,
+                RecordId = log.RecordId,
+                Action = "KeepRemote",
+                ModifiedBy = "Developer",
+                ModifiedAt = DateTime.Now,
+                Reason = $"Resolved NeedsReview log #{logId} by keeping remote row ({canonicalGuid})."
+            });
+
+            await context.SaveChangesAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            FuelProDbContext.BypassTracking = false;
+        }
+
+        return (true, $"Applied remote values and cleared {log.TableName} #{log.RecordId}.");
+    }
+
+    public async Task<(bool Success, string Message)> ResolveReviewLogKeepLocalAsync(int logId)
+    {
+        var settings = await _configService.GetSettingsAsync().ConfigureAwait(false);
+        _httpClient.Configure(settings.SupabaseUrl, settings.SupabaseApiKey);
+
+        using var scope = _serviceProvider.CreateScope();
+        using var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
+
+        var log = await context.SyncChangeLogs.FirstOrDefaultAsync(l => l.Id == logId).ConfigureAwait(false);
+        if (log == null) return (false, "SyncChangeLog entry not found.");
+
+        var activeStation = (settings.StationId ?? string.Empty).Trim();
+        var allMappings = await context.SyncIdMappings.AsNoTracking().ToListAsync().ConfigureAwait(false);
+        var provLogs = await context.SyncChangeLogs.AsNoTracking().Where(l => l.IsSynced && !string.IsNullOrEmpty(l.StationId) && l.StationId != activeStation).ToListAsync().ConfigureAwait(false);
+        var localToGuid = BuildStationScopedLocalToGuid(allMappings, settings.StationId, provLogs);
+
+        var entityType = context.Model.GetEntityTypes().FirstOrDefault(t => t.GetTableName() == log.TableName);
+        var localEntity = entityType != null ? await context.FindAsync(entityType.ClrType, log.RecordId).ConfigureAwait(false) : null;
+        if (localEntity == null)
+            return (false, $"Local {log.TableName} #{log.RecordId} no longer exists.");
+
+        // If a remote row exists under another SyncGuid by natural key (e.g. CashDenominations / PumpMappings), adopt its canonical SyncGuid so push updates rather than hitting 409.
+        var remoteNatural = await FetchRemoteRowByNaturalKeyAsync(log.TableName, activeStation, localEntity, localToGuid).ConfigureAwait(false);
+        var canonicalGuid = GetDictString(remoteNatural, "SyncGuid")?.Trim();
+        if (!string.IsNullOrWhiteSpace(canonicalGuid))
+        {
+            await UpsertCanonicalStationMappingAsync(context, settings, localToGuid, log.TableName, log.RecordId, canonicalGuid).ConfigureAwait(false);
+            log.RecordGuid = canonicalGuid;
+        }
+
+        // Bump local authority timestamp / UpdatedAt if entity has one so remote timestamp check accepts local edit
+        var updatedProp = entityType!.FindProperty("UpdatedAt") ?? entityType.FindProperty("LastUpdated");
+        if (updatedProp != null)
+        {
+            FuelProDbContext.BypassTracking = true;
+            try
+            {
+                context.Entry(localEntity).Property(updatedProp.Name).CurrentValue = DateTime.Now.AddMinutes(5);
+                await context.SaveChangesAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                FuelProDbContext.BypassTracking = false;
+            }
+        }
+
+        log.NeedsReview = false;
+        log.ReviewReason = null;
+        log.CreatedAt = DateTime.Now;
+        context.AuditLogs.Add(new AuditLog
+        {
+            TableName = log.TableName,
+            RecordId = log.RecordId,
+            Action = "KeepLocal",
+            ModifiedBy = "Developer",
+            ModifiedAt = DateTime.Now,
+            Reason = $"Resolved NeedsReview log #{logId} by keeping local values for push."
+        });
+        await context.SaveChangesAsync().ConfigureAwait(false);
+
+        await PerformPushAsync(settings, ignoreConflictBackoff: true).ConfigureAwait(false);
+        return (true, $"Pushed local values for {log.TableName} #{log.RecordId}.");
+    }
+
+    private async Task<Dictionary<string, object?>?> FetchRemoteSingleRowByGuidAsync(string tableName, string stationId, string syncGuid)
+    {
+        if (string.IsNullOrWhiteSpace(syncGuid)) return null;
+        var stFilter = !string.IsNullOrWhiteSpace(stationId) ? $"station_id=eq.{Uri.EscapeDataString(stationId)}&" : string.Empty;
+        var resp = await _httpClient.SendRequestAsync(HttpMethod.Get, $"{tableName}?{stFilter}SyncGuid=eq.{Uri.EscapeDataString(syncGuid)}&limit=1").ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return null;
+        var json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        var rows = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(json, PullJsonSettings);
+        return rows != null && rows.Count > 0 ? new Dictionary<string, object?>(rows[0], StringComparer.OrdinalIgnoreCase) : null;
+    }
+
+    private async Task<Dictionary<string, object?>?> FetchRemoteRowByNaturalKeyAsync(
+        string tableName,
+        string stationId,
+        object localEntity,
+        Dictionary<string, Dictionary<int, string>> localToGuid)
+    {
+        var stFilter = !string.IsNullOrWhiteSpace(stationId) ? $"station_id=eq.{Uri.EscapeDataString(stationId)}&" : string.Empty;
+        string? endpoint = null;
+
+        if (localEntity is PumpMapping pm && pm.PumpId > 0 && pm.NozzleNumber > 0)
+        {
+            endpoint = $"PumpMappings?{stFilter}PumpId=eq.{pm.PumpId}&NozzleNumber=eq.{pm.NozzleNumber}&limit=1";
+        }
+        else if (localEntity is CashDenomination cash && cash.DsmEntryId > 0 && !string.IsNullOrWhiteSpace(cash.CashType)
+            && localToGuid.TryGetValue("DsmEntries", out var dsmMap) && dsmMap.TryGetValue(cash.DsmEntryId, out var parentGuid))
+        {
+            endpoint = $"CashDenominations?DsmEntryId=eq.{Uri.EscapeDataString(parentGuid)}&CashType=eq.{Uri.EscapeDataString(cash.CashType)}&limit=1";
+        }
+        else if (localEntity is User u && !string.IsNullOrWhiteSpace(u.Username))
+        {
+            endpoint = $"Users?Username=eq.{Uri.EscapeDataString(u.Username.Trim())}&limit=1";
+        }
+        else if (localEntity is Creditor c && !string.IsNullOrWhiteSpace(c.Name))
+        {
+            endpoint = $"Creditors?{stFilter}Name=eq.{Uri.EscapeDataString(c.Name.Trim())}&limit=1";
+        }
+        else if (localEntity is PaymentCollection pc && pc.DsmEntryId > 0
+            && localToGuid.TryGetValue("DsmEntries", out var pcDsmMap) && pcDsmMap.TryGetValue(pc.DsmEntryId, out var pcParentGuid))
+        {
+            endpoint = $"PaymentCollections?DsmEntryId=eq.{Uri.EscapeDataString(pcParentGuid)}&limit=1";
+        }
+
+        if (endpoint == null) return null;
+        var resp = await _httpClient.SendRequestAsync(HttpMethod.Get, endpoint).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode) return null;
+        var json = await resp.Content.ReadAsStringAsync().ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(json)) return null;
+        var rows = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(json, PullJsonSettings);
+        return rows != null && rows.Count > 0 ? new Dictionary<string, object?>(rows[0], StringComparer.OrdinalIgnoreCase) : null;
+    }
+
+    private static List<string> CompareLocalAndRemoteEntityFields(
+        FuelProDbContext context,
+        Microsoft.EntityFrameworkCore.Metadata.IEntityType entityType,
+        string tableName,
+        object localEntity,
+        Dictionary<string, object?> remoteRow,
+        Dictionary<string, Dictionary<int, string>> localToGuid)
+    {
+        var diffs = new List<string>();
+        var localEntry = context.Entry(localEntity);
+        var fkMap = FkConfigByTable.TryGetValue(tableName, out var fks)
+            ? fks.ToDictionary(f => f.FkProperty, f => f.ReferencedTable, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        var skipProps = new HashSet<string>(StringComparer.OrdinalIgnoreCase)
+        {
+            "SyncGuid", "CreatedAt", "UpdatedAt", "LastUpdated", "SyncedAt",
+            "station_id", "machine_id", "updated_at", "created_at", "local_id"
+        };
+
+        foreach (var prop in entityType.GetProperties())
+        {
+            if (prop.IsPrimaryKey() || skipProps.Contains(prop.Name))
+                continue;
+            if (!TryGetDictValue(remoteRow, prop.Name, out var remoteVal))
+                continue;
+
+            var localVal = localEntry.Property(prop.Name).CurrentValue;
+
+            if (fkMap.TryGetValue(prop.Name, out var refTable))
+            {
+                string? localFkGuid = null;
+                if (localVal != null && int.TryParse(localVal.ToString(), out var fkInt) && fkInt > 0 &&
+                    localToGuid.TryGetValue(refTable, out var refMap) && refMap.TryGetValue(fkInt, out var mapped))
+                {
+                    localFkGuid = mapped;
+                }
+                var remoteFkStr = remoteVal?.ToString()?.Trim();
+                if (string.IsNullOrWhiteSpace(localFkGuid) && string.IsNullOrWhiteSpace(remoteFkStr))
+                    continue;
+                if (!string.Equals(localFkGuid, remoteFkStr, StringComparison.OrdinalIgnoreCase))
+                    diffs.Add($"{prop.Name}(Local={localFkGuid ?? localVal}, Remote={remoteFkStr})");
+                continue;
+            }
+
+            if (localVal == null && remoteVal == null) continue;
+            if (localVal == null || remoteVal == null)
+            {
+                if (localVal == null && remoteVal is string rs && string.IsNullOrWhiteSpace(rs)) continue;
+                if (remoteVal == null && localVal is string ls && string.IsNullOrWhiteSpace(ls)) continue;
+                diffs.Add($"{prop.Name}(Local={localVal ?? "null"}, Remote={remoteVal ?? "null"})");
+                continue;
+            }
+
+            var coreType = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
+            if (coreType == typeof(double) || coreType == typeof(decimal) || coreType == typeof(float))
+            {
+                double ld = Convert.ToDouble(localVal, CultureInfo.InvariantCulture);
+                double rd = Convert.ToDouble(remoteVal, CultureInfo.InvariantCulture);
+                if (Math.Abs(ld - rd) >= 0.01)
+                    diffs.Add($"{prop.Name}(Local={ld:F2}, Remote={rd:F2})");
+            }
+            else if (coreType == typeof(bool))
+            {
+                bool lb = Convert.ToBoolean(localVal, CultureInfo.InvariantCulture);
+                bool rb = Convert.ToBoolean(remoteVal, CultureInfo.InvariantCulture);
+                if (lb != rb)
+                    diffs.Add($"{prop.Name}(Local={lb}, Remote={rb})");
+            }
+            else if (coreType == typeof(int) || coreType == typeof(long))
+            {
+                long li = Convert.ToInt64(localVal, CultureInfo.InvariantCulture);
+                long ri = Convert.ToInt64(remoteVal, CultureInfo.InvariantCulture);
+                if (li != ri)
+                    diffs.Add($"{prop.Name}(Local={li}, Remote={ri})");
+            }
+            else if (coreType == typeof(DateTime))
+            {
+                var ldt = ((DateTime)localVal).Date;
+                var rdt = SyncTimestampHelper.ParseForPull(entityType.ClrType, prop.Name, remoteVal).Date;
+                if (ldt != rdt)
+                    diffs.Add($"{prop.Name}(Local={ldt:yyyy-MM-dd}, Remote={rdt:yyyy-MM-dd})");
+            }
+            else
+            {
+                var ls = localVal.ToString()?.Trim() ?? string.Empty;
+                var rs = remoteVal.ToString()?.Trim() ?? string.Empty;
+                if (!string.Equals(ls, rs, StringComparison.OrdinalIgnoreCase))
+                    diffs.Add($"{prop.Name}(Local='{ls}', Remote='{rs}')");
+            }
+        }
+
+        return diffs;
+    }
+
+    /// <summary>
+    /// Reconciles CashDenominations HTTP 409 / 23505 conflicts on natural key (DsmEntryId, CashType)
+    /// when local and remote hold different SyncGuids for the same entry & cash drawer.
+    /// Adopts the canonical SyncGuid ONLY when parent DsmEntry, station ownership, and all denomination
+    /// values match; preserves divergent/ambiguous local pending data without overwriting or deleting remote rows.
+    /// </summary>
+    private async Task<(bool Resolved, string? ErrorMessage)> HandleCashDenominationConflictBatchAsync(
+        FuelProDbContext context,
+        List<Dictionary<string, object?>> batch,
+        Dictionary<string, Dictionary<int, string>> localToGuid,
+        SyncSettings settings,
+        string rawError)
+    {
+        var activeStation = (settings.StationId ?? string.Empty).Trim();
+        foreach (var rec in batch)
+        {
+            var localSyncGuid = rec.TryGetValue("SyncGuid", out var sgObj) ? sgObj?.ToString()?.Trim() : null;
+            int localId = rec.TryGetValue("local_id", out var lidObj) && lidObj != null ? Convert.ToInt32(lidObj) : 0;
+            var remoteDsmGuid = rec.TryGetValue("DsmEntryId", out var dsmObj) ? dsmObj?.ToString()?.Trim() : null;
+            var cashType = rec.TryGetValue("CashType", out var ctObj) ? ctObj?.ToString()?.Trim() : null;
+
+            if (localId <= 0 || string.IsNullOrWhiteSpace(remoteDsmGuid) || string.IsNullOrWhiteSpace(cashType))
+            {
+                return (false, $"409 Conflict on CashDenominations with incomplete identity/natural key: {rawError}");
+            }
+
+            var localCash = await context.Set<CashDenomination>()
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.CashDenomId == localId)
+                .ConfigureAwait(false);
+            if (localCash == null || !string.Equals(localCash.CashType?.Trim(), cashType, StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, $"409 Conflict on CashDenominations LocalId={localId}: local entity missing or CashType mismatch.");
+            }
+
+            // Verify local parent DsmEntry maps deterministically to remoteDsmGuid for the active station
+            var parentMappings = await context.SyncIdMappings
+                .AsNoTracking()
+                .Where(m => m.TableName == "DsmEntries" && m.LocalId == localCash.DsmEntryId)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            var parentLogs = await context.SyncChangeLogs
+                .AsNoTracking()
+                .Where(l => l.TableName == "DsmEntries" && l.RecordId == localCash.DsmEntryId)
+                .ToListAsync()
+                .ConfigureAwait(false);
+            var localParentMapping = SelectStationScopedMapping(parentMappings, "DsmEntries", localCash.DsmEntryId, activeStation, parentLogs);
+            var resolvedParentGuid = localParentMapping?.RemoteGuid?.Trim();
+            if (string.IsNullOrWhiteSpace(resolvedParentGuid) &&
+                localToGuid.TryGetValue("DsmEntries", out var dsmGuidMap) &&
+                dsmGuidMap.TryGetValue(localCash.DsmEntryId, out var memParentGuid))
+            {
+                resolvedParentGuid = memParentGuid?.Trim();
+            }
+
+            if (string.IsNullOrWhiteSpace(resolvedParentGuid) ||
+                !string.Equals(resolvedParentGuid, remoteDsmGuid, StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, $"409 Conflict on CashDenominations LocalId={localId}: parent DsmEntryId={localCash.DsmEntryId} mapping is missing or ambiguous.");
+            }
+
+            // Verify parent DsmEntry ownership on Supabase
+            var parentEndpoint = $"DsmEntries?SyncGuid=eq.{Uri.EscapeDataString(remoteDsmGuid)}&select=SyncGuid,station_id&limit=1";
+            var parentResp = await _httpClient.SendRequestAsync(HttpMethod.Get, parentEndpoint).ConfigureAwait(false);
+            if (!parentResp.IsSuccessStatusCode)
+            {
+                return (false, $"409 Conflict parent DsmEntry lookup failed ({parentResp.StatusCode}): {rawError}");
+            }
+
+            var parentRows = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(
+                await parentResp.Content.ReadAsStringAsync().ConfigureAwait(false), PullJsonSettings);
+            if (parentRows == null || parentRows.Count == 0)
+            {
+                return (false, $"409 Conflict on CashDenominations LocalId={localId}: remote parent DsmEntry {remoteDsmGuid} was not found.");
+            }
+
+            var remoteParentStation = GetDictString(parentRows[0], "station_id")?.Trim();
+            if (!string.IsNullOrWhiteSpace(remoteParentStation) &&
+                !string.IsNullOrWhiteSpace(activeStation) &&
+                !string.Equals(remoteParentStation, activeStation, StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, $"409 Conflict on CashDenominations LocalId={localId}: parent DsmEntry {remoteDsmGuid} belongs to station '{remoteParentStation}', not '{activeStation}'.");
+            }
+
+            // Query by unique index natural key (DsmEntryId, CashType) without hiding rows behind station_id
+            var endpoint =
+                $"CashDenominations?DsmEntryId=eq.{Uri.EscapeDataString(remoteDsmGuid)}&CashType=eq.{Uri.EscapeDataString(cashType)}" +
+                "&select=SyncGuid,station_id,machine_id,DsmEntryId,CashType,Denom500,Denom200,Denom100,Denom50,Denom20,Denom10,Coins,TotalAmount,updated_at&limit=2";
+            var lookupResp = await _httpClient.SendRequestAsync(HttpMethod.Get, endpoint).ConfigureAwait(false);
+            if (!lookupResp.IsSuccessStatusCode)
+            {
+                return (false, $"409 Conflict lookup failed for CashDenominations ({lookupResp.StatusCode}): {rawError}");
+            }
+
+            var lookupJson = await lookupResp.Content.ReadAsStringAsync().ConfigureAwait(false);
+            var rows = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(lookupJson, PullJsonSettings);
+            if (rows == null || rows.Count != 1)
+            {
+                return (false, $"409 Conflict on CashDenominations ({remoteDsmGuid}/{cashType}) could not uniquely identify conflicting remote row (found {rows?.Count ?? 0}): {rawError}");
+            }
+
+            var remoteRow = rows[0];
+            var canonicalGuid = GetDictString(remoteRow, "SyncGuid")?.Trim();
+            if (string.IsNullOrWhiteSpace(canonicalGuid))
+            {
+                return (false, $"409 Conflict on CashDenominations ({remoteDsmGuid}/{cashType}) returned empty remote SyncGuid.");
+            }
+
+            var remoteStation = GetDictString(remoteRow, "station_id")?.Trim();
+            if (!string.IsNullOrWhiteSpace(remoteStation) &&
+                !string.IsNullOrWhiteSpace(activeStation) &&
+                !string.Equals(remoteStation, activeStation, StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, $"Cross-station conflict on CashDenominations ({remoteDsmGuid}/{cashType}): remote row {canonicalGuid} belongs to station '{remoteStation}', not '{activeStation}'.");
+            }
+
+            var remoteDsmFromRow = GetDictString(remoteRow, "DsmEntryId")?.Trim();
+            var remoteCashType = GetDictString(remoteRow, "CashType")?.Trim();
+            if (!string.Equals(remoteDsmFromRow, remoteDsmGuid, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(remoteCashType, cashType, StringComparison.OrdinalIgnoreCase))
+            {
+                return (false, $"409 Conflict on CashDenominations LocalId={localId}: remote natural key does not match ({remoteDsmGuid}/{cashType}).");
+            }
+
+            int GetRemoteInt(string key)
+                => TryGetDictValue(remoteRow, key, out var v) && v != null ? Convert.ToInt32(v, CultureInfo.InvariantCulture) : 0;
+            double GetRemoteDouble(string key)
+                => TryGetDictValue(remoteRow, key, out var v) && v != null ? Convert.ToDouble(v, CultureInfo.InvariantCulture) : 0.0;
+
+            int r500 = GetRemoteInt("Denom500");
+            int r200 = GetRemoteInt("Denom200");
+            int r100 = GetRemoteInt("Denom100");
+            int r50 = GetRemoteInt("Denom50");
+            int r20 = GetRemoteInt("Denom20");
+            int r10 = GetRemoteInt("Denom10");
+            int rCoins = GetRemoteInt("Coins");
+            double rTotal = GetRemoteDouble("TotalAmount");
+
+            bool valuesEquivalent =
+                localCash.Denom500 == r500 &&
+                localCash.Denom200 == r200 &&
+                localCash.Denom100 == r100 &&
+                localCash.Denom50 == r50 &&
+                localCash.Denom20 == r20 &&
+                localCash.Denom10 == r10 &&
+                localCash.Coins == rCoins &&
+                Math.Abs(localCash.TotalAmount - rTotal) < 0.01;
+
+            if (!valuesEquivalent)
+            {
+                // CashDenomination has no authoritative local UpdatedAt column; never guess edit order or overwrite remote.
+                var cashReason = $"CashDenominations 409 mismatch ({cashType}): Local={localCash.TotalAmount:N2}, Remote={rTotal:N2} (RemoteGuid={canonicalGuid}).";
+                await MarkRecordLogsNeedsReviewAsync(context, "CashDenominations", localId, cashReason).ConfigureAwait(false);
+                _logger.Warning(
+                    "CashDenominations 409 flagged NeedsReview without overwriting remote: LocalId={Id}, CashType={CashType}, CanonicalGuid={Guid}, LocalTotal={LocalTotal}, RemoteTotal={RemoteTotal}",
+                    localId, cashType, canonicalGuid, localCash.TotalAmount, rTotal);
+                return (false, cashReason);
+            }
+
+            // Values and parent/station identity are equivalent: idempotently adopt canonical remote SyncGuid
+            var oldMappings = await context.SyncIdMappings
+                .Where(m => m.TableName == "CashDenominations" &&
+                            (m.LocalId == localId || m.RemoteGuid == canonicalGuid || (!string.IsNullOrEmpty(localSyncGuid) && m.RemoteGuid == localSyncGuid)))
+                .ToListAsync()
+                .ConfigureAwait(false);
+            var conflictingForeignMapping = oldMappings.FirstOrDefault(m =>
+                !string.IsNullOrWhiteSpace(m.StationId) &&
+                !string.IsNullOrWhiteSpace(activeStation) &&
+                !string.Equals(m.StationId.Trim(), activeStation, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(m.RemoteGuid, canonicalGuid, StringComparison.OrdinalIgnoreCase));
+            if (conflictingForeignMapping != null)
+            {
+                return (false, $"409 Conflict on CashDenominations LocalId={localId}: remote SyncGuid {canonicalGuid} is mapped locally to station '{conflictingForeignMapping.StationId}'.");
+            }
+
+            var stationScopedToRemove = oldMappings
+                .Where(m => string.IsNullOrWhiteSpace(m.StationId) || string.Equals(m.StationId.Trim(), activeStation, StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (stationScopedToRemove.Count > 0)
+            {
+                context.SyncIdMappings.RemoveRange(stationScopedToRemove);
+                await context.SaveChangesAsync().ConfigureAwait(false);
+            }
+
+            context.SyncIdMappings.Add(new SyncIdMapping
+            {
+                TableName = "CashDenominations",
+                LocalId = localId,
+                RemoteGuid = canonicalGuid,
+                StationId = string.IsNullOrEmpty(activeStation) ? null : activeStation
+            });
+            await context.SaveChangesAsync().ConfigureAwait(false);
+
+            if (!localToGuid.ContainsKey("CashDenominations"))
+                localToGuid["CashDenominations"] = new Dictionary<int, string>();
+            localToGuid["CashDenominations"][localId] = canonicalGuid;
+
+            _logger.Information(
+                "Adopted canonical SyncGuid={Guid} for equivalent CashDenominations LocalId={Id} ({CashType}) without overwriting remote.",
+                canonicalGuid, localId, cashType);
+        }
+
         return (true, null);
     }
 
@@ -3495,6 +6606,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         bool inventoryChanged = false;
         bool payrollChanged = false;
         bool debtorChanged = false;
+        int totalAppliedRecords = 0;
+        var touchedDsmEntryGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var fetchedGuidsByTableThisCycle = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var localStationTrim = (settings.StationId ?? string.Empty).Trim();
 
         // Pre-load pending local non-delete changes so pull (including forcePull) never silently overwrites unsynced edits
         var conflictState = new PendingPullConflictState();
@@ -3512,34 +6627,76 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             }
         }
 
+        bool isRecoveryPass = false;
+        Dictionary<string, List<Dictionary<string, object?>>>? recoveredRecordsByTable = null;
+        while (true)
+        {
         foreach (var tableDef in PullTableOrder)
         {
+            if (isRecoveryPass && tableDef.TableName == "SyncChangeLogs")
+            {
+                continue;
+            }
             if (tableDef.TableName == "SyncChangeLogs")
             {
-                // Special handling for pulling delete propagation logs
-                var logQueryCursor = (forcePull || utcEffective <= DateTime.MinValue.AddMinutes(5))
+                // Special handling for pulling delete propagation logs using its own per-table checkpoint
+                var syncLogsEffectivePull = forcePull
+                    ? DateTime.MinValue
+                    : settings.GetEffectiveTablePullTime("SyncChangeLogs");
+                var utcSyncLogsEffective = SyncTimestampHelper.ToUtcDateTime(syncLogsEffectivePull, SyncTimestampSemantics.LocalInstant);
+                var logQueryCursor = (forcePull || utcSyncLogsEffective <= DateTime.MinValue.AddMinutes(5))
                     ? DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc)
-                    : utcEffective.AddMinutes(-5);
+                    : utcSyncLogsEffective.AddMinutes(-5);
                 var logQueryTime = logQueryCursor.ToString(SyncTimestampHelper.UtcFormat, CultureInfo.InvariantCulture);
-                var logResponse = await _httpClient.SendRequestAsync(HttpMethod.Get,
-                    $"SyncChangeLogs?station_id=eq.{settings.StationId}&Timestamp=gt.{logQueryTime}&Timestamp=lte.{upperWatermark}");
-                if (logResponse.Headers.Date.HasValue)
+                const int logPageSize = 500;
+                int logOffset = 0;
+                var allDeleteLogs = new List<Dictionary<string, object>>();
+                bool syncLogsBatchSucceeded = true;
+                HttpResponseMessage? lastFailedLogResponse = null;
+                string? lastFailedLogError = null;
+
+                while (true)
                 {
-                    pullStartTime = logResponse.Headers.Date.Value.UtcDateTime;
-                    // HTTP Date headers have 1-second resolution; extend upperWatermark by 1s so sub-second writes in the current second are not skipped
-                    upperWatermark = pullStartTime.AddSeconds(1).ToString(SyncTimestampHelper.UtcFormat, CultureInfo.InvariantCulture);
-                }
-                if (logResponse.IsSuccessStatusCode)
-                {
+                    var pagedLogEndpoint = logOffset == 0
+                        ? $"SyncChangeLogs?station_id=eq.{settings.StationId}&Timestamp=gt.{logQueryTime}&Timestamp=lte.{upperWatermark}&order=Timestamp.asc,SyncGuid.asc&limit={logPageSize}"
+                        : $"SyncChangeLogs?station_id=eq.{settings.StationId}&Timestamp=gt.{logQueryTime}&Timestamp=lte.{upperWatermark}&order=Timestamp.asc,SyncGuid.asc&limit={logPageSize}&offset={logOffset}";
+                    var logResponse = await _httpClient.SendRequestAsync(HttpMethod.Get, pagedLogEndpoint);
+                    if (logOffset == 0 && logResponse.Headers.Date.HasValue)
+                    {
+                        pullStartTime = logResponse.Headers.Date.Value.UtcDateTime;
+                        // HTTP Date headers have 1-second resolution; extend upperWatermark by 1s so sub-second writes in the current second are not skipped
+                        upperWatermark = pullStartTime.AddSeconds(1).ToString(SyncTimestampHelper.UtcFormat, CultureInfo.InvariantCulture);
+                    }
+
+                    if (!logResponse.IsSuccessStatusCode)
+                    {
+                        lastFailedLogResponse = logResponse;
+                        lastFailedLogError = await logResponse.Content.ReadAsStringAsync();
+                        syncLogsBatchSucceeded = false;
+                        break;
+                    }
+
                     var logJson = await logResponse.Content.ReadAsStringAsync();
-                    var logs = JsonConvert.DeserializeObject<List<Dictionary<string, object>>>(logJson, PullJsonSettings);
-                    if (logs != null && logs.Count > 0)
+                    var pageLogs = JsonConvert.DeserializeObject<List<Dictionary<string, object>>>(logJson, PullJsonSettings);
+                    if (pageLogs == null || pageLogs.Count == 0)
+                        break;
+
+                    allDeleteLogs.AddRange(pageLogs);
+                    if (pageLogs.Count < logPageSize)
+                        break;
+
+                    logOffset += pageLogs.Count;
+                }
+
+                if (syncLogsBatchSucceeded)
+                {
+                    if (allDeleteLogs.Count > 0)
                     {
                         FuelProDbContext.BypassTracking = true;
                         try
                         {
                             int deletedOperationalCount = 0;
-                            foreach (var logDict in logs)
+                            foreach (var logDict in allDeleteLogs)
                             {
                                 if (logDict.TryGetValue("machine_id", out var machineIdObj) && machineIdObj?.ToString() == settings.MachineId)
                                 {
@@ -3554,16 +6711,46 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 var deletedTableName = tableObj.ToString()!;
                                 var deletedRecordGuid = guidObj.ToString()!;
 
+                                DateTime deletedAtUtc = _utcNowProvider();
+                                if (TryGetDictValue(logDict, "Timestamp", out var tsObj) && tsObj != null)
+                                    deletedAtUtc = ParseRemoteUtcOrNull(tsObj) ?? deletedAtUtc;
+                                else if (TryGetDictValue(logDict, "CreatedAt", out var caObj) && caObj != null)
+                                    deletedAtUtc = ParseRemoteUtcOrNull(caObj) ?? deletedAtUtc;
+
+                                var srcMachine = TryGetDictValue(logDict, "machine_id", out var srcMObj) ? srcMObj?.ToString() : null;
+
+                                // Find station-scoped mapping
+                                var candidateMappings = await context.SyncIdMappings
+                                    .Where(m => m.TableName == deletedTableName && m.RemoteGuid == deletedRecordGuid)
+                                    .ToListAsync();
+                                var mapping = candidateMappings.FirstOrDefault(m =>
+                                        !string.IsNullOrWhiteSpace(m.StationId) &&
+                                        string.Equals(m.StationId.Trim(), localStationTrim, StringComparison.OrdinalIgnoreCase))
+                                    ?? candidateMappings.FirstOrDefault(m => string.IsNullOrWhiteSpace(m.StationId));
+
+                                await UpsertLocalSyncTombstoneAsync(
+                                    context, localStationTrim, deletedTableName, deletedRecordGuid,
+                                    mapping?.LocalId, srcMachine, deletedAtUtc).ConfigureAwait(false);
+
                                 // Find entity type
                                 var targetEntityType = context.Model.GetEntityTypes().FirstOrDefault(t => t.GetTableName() == deletedTableName);
                                 if (targetEntityType == null) continue;
 
-                                // Find mapping
-                                var mapping = await context.SyncIdMappings
-                                    .FirstOrDefaultAsync(m => m.TableName == deletedTableName && m.RemoteGuid == deletedRecordGuid);
                                 if (mapping != null)
                                 {
                                     var localId = mapping.LocalId;
+                                    if (conflictState.PendingLogsByRecord.TryGetValue((deletedTableName, localId), out var pendingUtc))
+                                    {
+                                        // Preserve pending local edit ONLY if CashDenominations was re-enabled strictly later;
+                                        // otherwise allow remote DELETE tombstone to clear stale state cleanly.
+                                        if (IsCashDenominationReenableAllowed(deletedTableName, pendingUtc, deletedAtUtc))
+                                        {
+                                            conflictState.ConflictCount++;
+                                            conflictState.MarkTableRecordDeferred(deletedTableName, localId);
+                                            _logger.Warning("Pull DELETE deferred (preserving newer CashDenomination re-enable): Table={Table}, LocalId={Id}, SyncGuid={Guid}", deletedTableName, localId, deletedRecordGuid);
+                                            continue;
+                                        }
+                                    }
                                     var entity = await context.FindAsync(targetEntityType.ClrType, localId);
                                     if (entity != null)
                                     {
@@ -3574,7 +6761,17 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                         }
                                         _logger.Information("Pull DELETE: Deleted local record from {Table} with LocalId={Id} (SyncGuid={Guid})", deletedTableName, localId, deletedRecordGuid);
                                     }
-                                    context.SyncIdMappings.Remove(mapping);
+                                    var relatedMappings = SelectStationOwnedMappingsForRemoval(
+                                        candidateMappings,
+                                        deletedTableName,
+                                        localId,
+                                        deletedRecordGuid,
+                                        localStationTrim,
+                                        stationProvenanceLogs);
+                                    if (relatedMappings.Count > 0)
+                                    {
+                                        context.SyncIdMappings.RemoveRange(relatedMappings);
+                                    }
                                 }
                             }
                             await context.SaveChangesAsync();
@@ -3587,17 +6784,22 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                         {
                             _logger.Error(ex, "Error processing pull deletes from SyncChangeLogs");
                             pullSucceededCompletely = false;
+                            syncLogsBatchSucceeded = false;
                         }
                         finally
                         {
                             FuelProDbContext.BypassTracking = false;
                         }
                     }
+
+                    if (syncLogsBatchSucceeded)
+                    {
+                        settings.TableLastPullTimes["SyncChangeLogs"] = pullStartTime;
+                    }
                 }
                 else
                 {
-                    var error = await logResponse.Content.ReadAsStringAsync();
-                    _logger.Warning("Supabase GET failed for SyncChangeLogs: {Error}", error);
+                    _logger.Warning("Supabase GET failed for SyncChangeLogs: {Error}", lastFailedLogError);
                     pullSucceededCompletely = false;
                 }
                 continue;
@@ -3615,12 +6817,15 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                 continue;
             }
 
-            // Determine the query time for this specific table.
-            // If forcePull is requested or table has no mappings yet, perform a full sync from beginning.
-            var tableHasMappings = guidToLocal.TryGetValue(tableDef.TableName, out var mappings) && mappings.Count > 0;
-            var queryCursor = (forcePull || !tableHasMappings || utcEffective <= DateTime.MinValue.AddMinutes(5))
+            // Determine the query time for this specific table from per-table checkpoint (conservatively initialized from global cursor).
+            // Once a table has a saved checkpoint > MinValue, keep advancing incrementally even if it currently has 0 local rows.
+            var tableEffectivePull = forcePull
+                ? DateTime.MinValue
+                : settings.GetEffectiveTablePullTime(tableDef.TableName);
+            var utcTableEffective = SyncTimestampHelper.ToUtcDateTime(tableEffectivePull, SyncTimestampSemantics.LocalInstant);
+            var queryCursor = (forcePull || utcTableEffective <= DateTime.MinValue.AddMinutes(5))
                 ? DateTime.SpecifyKind(DateTime.MinValue, DateTimeKind.Utc)
-                : utcEffective.AddMinutes(-5);
+                : utcTableEffective.AddMinutes(-5);
             var tableQueryTime = queryCursor.ToString("yyyy-MM-ddTHH:mm:ss.ffffffZ", CultureInfo.InvariantCulture);
 
             // Fetch records updated since tableQueryTime for this StationId (strictly isolated per station)
@@ -3631,8 +6836,24 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             string? cursorGuid = null;
             bool isFallbackKeyPagination = false;
             var records = new List<Dictionary<string, object?>>();
+            var pageFetchedGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             bool tableFetchSucceeded = true;
+            var tableDeferredInputGuids = settings.GetDeferredPullGuids(tableDef.TableName);
+            var tableDeferredRetryGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            bool tableHadMissingFkOrSaveError = false;
 
+            if (isRecoveryPass)
+            {
+                if (recoveredRecordsByTable == null ||
+                    !recoveredRecordsByTable.TryGetValue(tableDef.TableName, out var recRows) ||
+                    recRows.Count == 0)
+                {
+                    continue;
+                }
+                records = recRows;
+            }
+            else
+            {
             while (true)
             {
                 string pagedEndpoint;
@@ -3688,6 +6909,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                             cursorTimestamp = null;
                             cursorGuid = null;
                             records.Clear();
+                            pageFetchedGuids.Clear();
                             continue;
                         }
                         else
@@ -3722,9 +6944,21 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     break;
                 }
 
+                int newUniqueInPage = 0;
                 foreach (var r in pageRawRecords)
                 {
-                    records.Add(new Dictionary<string, object?>(r, StringComparer.OrdinalIgnoreCase));
+                    var normalized = new Dictionary<string, object?>(r, StringComparer.OrdinalIgnoreCase);
+                    var rawSg = GetDictString(normalized, "SyncGuid");
+                    if (string.IsNullOrWhiteSpace(rawSg) || pageFetchedGuids.Add(rawSg))
+                    {
+                        records.Add(normalized);
+                        newUniqueInPage++;
+                    }
+                }
+
+                if (newUniqueInPage == 0)
+                {
+                    break;
                 }
 
                 var lastRec = pageRawRecords[pageRawRecords.Count - 1];
@@ -3795,26 +7029,127 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
             if (!tableFetchSucceeded)
             {
-                continue; // Skip processing this table since fetch failed or was incomplete
+                continue; // Skip processing this table and pin its checkpoint since fetch failed or was incomplete
             }
 
-            if (records.Count == 0) continue;
+            // Explicitly retry any previously deferred SyncGuids for this table even if their updated_at precedes tableQueryTime
+            if (!forcePull && queryCursor > DateTime.MinValue.AddMinutes(5) && tableDeferredInputGuids.Count > 0)
+            {
+                var fetchedGuidSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var r in records)
+                {
+                    var sg = GetDictString(r, "SyncGuid");
+                    if (!string.IsNullOrWhiteSpace(sg)) fetchedGuidSet.Add(sg);
+                }
+
+                var missingDeferredGuids = tableDeferredInputGuids
+                    .Where(g => !string.IsNullOrWhiteSpace(g) && !fetchedGuidSet.Contains(g))
+                    .ToList();
+
+                const int retryChunkSize = 40;
+                for (int i = 0; i < missingDeferredGuids.Count; i += retryChunkSize)
+                {
+                    var chunk = missingDeferredGuids.Skip(i).Take(retryChunkSize).Select(Uri.EscapeDataString);
+                    var retryEndpoint =
+                        $"{tableDef.TableName}?{stationFilter}&SyncGuid=in.({string.Join(",", chunk)})&updated_at=lte.{upperWatermark}&order=updated_at.asc,SyncGuid.asc";
+                    var retryResp = await _httpClient.SendRequestAsync(HttpMethod.Get, retryEndpoint);
+                    if (!retryResp.IsSuccessStatusCode)
+                    {
+                        var retryErr = await retryResp.Content.ReadAsStringAsync();
+                        _logger.Warning("Supabase deferred-record retry GET failed for {Table}: {Error}", tableDef.TableName, retryErr);
+                        tableFetchSucceeded = false;
+                        pullSucceededCompletely = false;
+                        break;
+                    }
+
+                    var retryJson = await retryResp.Content.ReadAsStringAsync();
+                    var retryRows = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(retryJson, PullJsonSettings);
+                    if (retryRows != null)
+                    {
+                        foreach (var rr in retryRows)
+                        {
+                            var normalizedRow = new Dictionary<string, object?>(rr, StringComparer.OrdinalIgnoreCase);
+                            var rGuid = GetDictString(normalizedRow, "SyncGuid");
+                            if (!string.IsNullOrWhiteSpace(rGuid) && fetchedGuidSet.Add(rGuid))
+                            {
+                                records.Add(normalizedRow);
+                            }
+                        }
+                    }
+                }
+
+                if (!tableFetchSucceeded)
+                {
+                    continue;
+                }
+            }
+
+            if (records.Count > 0)
+            {
+                if (!fetchedGuidsByTableThisCycle.TryGetValue(tableDef.TableName, out var seenGuids))
+                {
+                    seenGuids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                    fetchedGuidsByTableThisCycle[tableDef.TableName] = seenGuids;
+                }
+                foreach (var recRow in records)
+                {
+                    var rg = GetDictString(recRow, "SyncGuid");
+                    if (!string.IsNullOrWhiteSpace(rg)) seenGuids.Add(rg);
+                }
+            }
+            } // end !isRecoveryPass
+
+            if (records.Count == 0)
+            {
+                // Clean 0-row pull: clear resolved deferred retry GUIDs (if any) and advance only this table's pull cursor
+                if (settings.DeferredPullGuidsByTable.Remove(tableDef.TableName) ||
+                    !settings.TableLastPullTimes.TryGetValue(tableDef.TableName, out var existingEmptyTs) ||
+                    pullStartTime > existingEmptyTs)
+                {
+                    settings.TableLastPullTimes[tableDef.TableName] = pullStartTime;
+                }
+                continue;
+            }
 
             if (!guidToLocal.ContainsKey(tableDef.TableName))
                 guidToLocal[tableDef.TableName] = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
             var tableMap = guidToLocal[tableDef.TableName];
 
-            var newEntities = new List<(object Entity, string RemoteGuid)>();
             int appliedRecordCount = 0;
+            int deferredLegacyIntegerSlaveCount = 0;
 
             FuelProDbContext.BypassTracking = true;
             try
             {
-                foreach (var dict in records)
+                async Task ProcessPullRecordBatchAsync(IReadOnlyList<Dictionary<string, object?>> batchRecords)
                 {
+                    if (batchRecords.Count == 0) return;
+
+                    var newEntities = new List<(object Entity, string RemoteGuid)>();
+                    foreach (var dict in batchRecords)
+                    {
                     // ── Get the SyncGuid from the pulled record ──
                     if (!TryGetDictValue(dict, "SyncGuid", out var syncGuidObj) || syncGuidObj == null) continue;
                     var remoteGuid = syncGuidObj.ToString()!;
+
+                    // Cross-machine anti-resurrection guard: never re-import a locally or remotely tombstoned record,
+                    // regardless of which machine_id originally authored or pushed the payload.
+                    var localTombstone = await context.SyncTombstones
+                        .FirstOrDefaultAsync(t => t.TableName == tableDef.TableName
+                            && t.RecordGuid == remoteGuid
+                            && (string.IsNullOrEmpty(localStationTrim) || string.IsNullOrEmpty(t.StationId) || t.StationId == localStationTrim));
+                    if (localTombstone != null)
+                    {
+                        var remoteUpdatedUtcForTomb = TryParseRemoteUpdatedAtUtc(dict) ?? DateTime.MinValue;
+                        if (IsCashDenominationReenableAllowed(tableDef.TableName, remoteUpdatedUtcForTomb, localTombstone.DeletedAtUtc))
+                        {
+                            context.SyncTombstones.Remove(localTombstone);
+                        }
+                        else
+                        {
+                            continue;
+                        }
+                    }
 
                     // Check local tombstone/layout rules for records from this machine that no longer exist locally
                     if (TryGetDictValue(dict, "machine_id", out var machineIdObj) && machineIdObj != null)
@@ -3856,8 +7191,142 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
                     // ── Step 1: Remap FK values from parent GUIDs to local IDs ──
                     bool fkFailed = false;
+                    bool deferLegacyIntWithoutBlocking = false;
+                    bool creditorFkResolvedFromGuid = false;
                     foreach (var fk in tableDef.ForeignKeys)
                     {
+                        if (string.Equals(tableDef.TableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(fk.FkProperty, "ReconciledToPumpId", StringComparison.OrdinalIgnoreCase))
+                        {
+                            var guidValStr = TryGetDictValue(dict, "ReconciledToPumpGuid", out var rtpGuidObj) && rtpGuidObj != null
+                                ? rtpGuidObj.ToString()?.Trim()
+                                : null;
+                            var intValStr = TryGetDictValue(dict, "ReconciledToPumpId", out var rtpIntObj) && rtpIntObj != null
+                                ? rtpIntObj.ToString()?.Trim()
+                                : null;
+
+                            if (!string.IsNullOrWhiteSpace(guidValStr))
+                            {
+                                if (!Guid.TryParse(guidValStr, out _))
+                                {
+                                    _logger.Warning(
+                                        "Pull: Deferring DsmEntries SyncGuid={Guid} because ReconciledToPumpGuid='{Raw}' is not a valid GUID.",
+                                        remoteGuid, guidValStr);
+                                    deferLegacyIntWithoutBlocking = true;
+                                    break;
+                                }
+
+                                if (string.Equals(guidValStr, remoteGuid, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    _logger.Warning(
+                                        "Pull: Deferring self-referencing DsmEntries SyncGuid={Guid} (ReconciledToPumpGuid equals own SyncGuid).",
+                                        remoteGuid);
+                                    deferLegacyIntWithoutBlocking = true;
+                                    break;
+                                }
+
+                                int? candidatePrimaryId = null;
+                                var refMap = guidToLocal.GetValueOrDefault("DsmEntries");
+                                if (refMap != null && refMap.TryGetValue(guidValStr, out var localPrimaryId))
+                                {
+                                    candidatePrimaryId = localPrimaryId;
+                                }
+                                else
+                                {
+                                    var existingMapping = await context.SyncIdMappings
+                                        .FirstOrDefaultAsync(m => m.TableName == "DsmEntries" && m.RemoteGuid == guidValStr);
+                                    if (existingMapping != null && !IsLegacyMappingOwnedByDifferentStation(existingMapping, settings.StationId, stationProvenanceLogs))
+                                    {
+                                        if (!guidToLocal.ContainsKey("DsmEntries"))
+                                            guidToLocal["DsmEntries"] = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                                        guidToLocal["DsmEntries"][guidValStr] = existingMapping.LocalId;
+                                        candidatePrimaryId = existingMapping.LocalId;
+                                    }
+                                    else
+                                    {
+                                        var fkCacheKey = ("DSMENTRIES", guidValStr.ToLowerInvariant());
+                                        if (!verifiedParentCache.TryGetValue(fkCacheKey, out var resolvedPrimaryId))
+                                        {
+                                            resolvedPrimaryId = await FetchAndImportMissingParentAsync(
+                                                context, guidToLocal, "DsmEntries", guidValStr, settings);
+                                            verifiedParentCache[fkCacheKey] = resolvedPrimaryId;
+                                        }
+
+                                        if (resolvedPrimaryId.HasValue)
+                                        {
+                                            candidatePrimaryId = resolvedPrimaryId.Value;
+                                        }
+                                        else
+                                        {
+                                            _logger.Warning(
+                                                "Pull: FK ReconciledToPumpGuid={Val} in DsmEntries has no mapping and could not be fetched. Deferring record {Guid}.",
+                                                guidValStr, remoteGuid);
+                                            fkFailed = true;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                int? localShiftId = TryGetDictValue(dict, "ShiftId", out var lsObj) && lsObj != null && int.TryParse(lsObj.ToString(), out var lsInt)
+                                    ? lsInt
+                                    : null;
+                                var dsmNameStr = TryGetDictValue(dict, "DsmName", out var dnObj) ? dnObj?.ToString() : null;
+                                if (!candidatePrimaryId.HasValue ||
+                                    !await ValidateResolvedPrimaryDsmEntryAsync(context, candidatePrimaryId.Value, localShiftId, dsmNameStr))
+                                {
+                                    if (_loggedDeferralKeys.Add($"pull-mismatch:{remoteGuid}:{candidatePrimaryId}"))
+                                    {
+                                        _logger.Warning(
+                                            "Pull: Blocked attaching slave DsmEntries SyncGuid={Guid} (ShiftId={SlaveShift}, Dsm='{SlaveDsm}') to mismatched/slave local DsmEntryId={PrimaryId}; deferring without blocking TableLastPullTimes.",
+                                            remoteGuid, localShiftId, dsmNameStr, candidatePrimaryId);
+                                    }
+                                    deferLegacyIntWithoutBlocking = true;
+                                    break;
+                                }
+
+                                dict["ReconciledToPumpId"] = candidatePrimaryId.Value;
+                            }
+                            else if (!string.IsNullOrWhiteSpace(intValStr) && !string.Equals(intValStr, "0", StringComparison.Ordinal))
+                            {
+                                // Integer-only legacy slave row from unpatched build: resolve locally ONLY on a unique match,
+                                // otherwise defer without blocking TableLastPullTimes and never set local reference to NULL.
+                                int? uniquePrimaryId = null;
+                                if (int.TryParse(intValStr, out var legacyRemoteInt) && legacyRemoteInt > 0)
+                                {
+                                    int? localShiftId = TryGetDictValue(dict, "ShiftId", out var lsObj) && lsObj != null && int.TryParse(lsObj.ToString(), out var lsInt)
+                                        ? lsInt
+                                        : null;
+                                    var dsmNameStr = TryGetDictValue(dict, "DsmName", out var dnObj) ? dnObj?.ToString() : null;
+                                    uniquePrimaryId = await ResolveUniqueLocalPrimaryDsmEntryIdAsync(context, localShiftId, dsmNameStr);
+                                }
+
+                                if (uniquePrimaryId.HasValue)
+                                {
+                                    dict["ReconciledToPumpId"] = uniquePrimaryId.Value;
+                                    _logger.Information(
+                                        "Pull: Resolved legacy integer-only slave DsmEntries SyncGuid={Guid} (legacy ReconciledToPumpId={Raw}) uniquely to local primary DsmEntryId={PrimaryId}.",
+                                        remoteGuid, intValStr, uniquePrimaryId.Value);
+                                }
+                                else
+                                {
+                                    deferredLegacyIntegerSlaveCount++;
+                                    if (_loggedDeferralKeys.Add($"pull-legacy-int:{remoteGuid}"))
+                                    {
+                                        _logger.Information(
+                                            "Pull: Deferring unresolved/ambiguous integer-only legacy slave DsmEntries SyncGuid={Guid} (ReconciledToPumpId='{Raw}') without blocking TableLastPullTimes.",
+                                            remoteGuid, intValStr);
+                                    }
+                                    deferLegacyIntWithoutBlocking = true;
+                                    break;
+                                }
+                            }
+                            else
+                            {
+                                dict["ReconciledToPumpId"] = null;
+                            }
+                            continue;
+                        }
+
                         if (!TryGetDictValue(dict, fk.FkProperty, out var fkVal) || fkVal == null) continue;
 
                         var parentGuid = fkVal.ToString()!;
@@ -3899,6 +7368,11 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                         // Check if it looks like a GUID (not a plain integer — backward compat)
                         if (Guid.TryParse(parentGuid, out _))
                         {
+                            if (string.Equals(tableDef.TableName, "OpeningBalances", StringComparison.OrdinalIgnoreCase) &&
+                                string.Equals(fk.FkProperty, "CreditorId", StringComparison.OrdinalIgnoreCase))
+                            {
+                                creditorFkResolvedFromGuid = true;
+                            }
                             var refMap = guidToLocal.GetValueOrDefault(fk.ReferencedTable);
                             if (refMap != null && refMap.TryGetValue(parentGuid, out var localFkId))
                             {
@@ -3941,11 +7415,88 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 }
                             }
                         }
-                        // else: it's already a local integer (legacy data), leave as-is
+                        // else: raw non-GUID value
+                        else if (string.Equals(tableDef.TableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) &&
+                                 string.Equals(fk.FkProperty, "ReconciledToPumpId", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // Never convert another machine's legacy integer primary ID into a local DsmEntryId.
+                            _logger.Warning(
+                                "Pull: Rejecting legacy non-GUID ReconciledToPumpId='{RawVal}' on DsmEntries SyncGuid={Guid}; preserving existing local relationship and deferring for retry.",
+                                parentGuid, remoteGuid);
+                            tableDeferredRetryGuids.Add(remoteGuid);
+                            fkFailed = true;
+                            break;
+                        }
+                        else if (string.Equals(tableDef.TableName, "NozzleReadings", StringComparison.OrdinalIgnoreCase) &&
+                                 string.Equals(fk.FkProperty, "DsmEntryId", StringComparison.OrdinalIgnoreCase))
+                        {
+                            // Never attach an incoming NozzleReading to a local DsmEntry via raw cross-machine integer DsmEntryId.
+                            if (_loggedDeferralKeys.Add($"pull-nr-int:{remoteGuid}"))
+                            {
+                                _logger.Warning(
+                                    "Pull: Deferring legacy non-GUID DsmEntryId='{RawVal}' on NozzleReadings SyncGuid={Guid} without blocking TableLastPullTimes.",
+                                    parentGuid, remoteGuid);
+                            }
+                            deferLegacyIntWithoutBlocking = true;
+                            break;
+                        }
+                        // else: it's already a local integer (legacy data on other tables), leave as-is
+                    }
+                    if (deferLegacyIntWithoutBlocking)
+                    {
+                        tableDeferredRetryGuids.Add(remoteGuid);
+                        continue;
                     }
                     if (fkFailed)
                     {
+                        tableDeferredRetryGuids.Add(remoteGuid);
                         pullSucceededCompletely = false;
+                        tableHadMissingFkOrSaveError = true;
+                        continue;
+                    }
+
+                    // ── Protect pending/deferred DsmEntries parents (DsmEntryId children & ReconciledToPumpId slaves) BEFORE Step 2 creates or modifies ANY entity (new or existing) ──
+                    bool blockedByDeferredParent = false;
+                    foreach (var fk in tableDef.ForeignKeys)
+                    {
+                        if (!string.Equals(fk.ReferencedTable, "DsmEntries", StringComparison.OrdinalIgnoreCase))
+                            continue;
+
+                        if (!TryGetDictValue(dict, fk.FkProperty, out var resolvedFkObj) || resolvedFkObj == null)
+                            continue;
+
+                        if (int.TryParse(resolvedFkObj.ToString(), out var resolvedParentLocalId) && resolvedParentLocalId > 0)
+                        {
+                            bool isParentDeferred =
+                                conflictState.DeferredDsmEntryIds.Contains(resolvedParentLocalId) ||
+                                conflictState.PendingLogsByRecord.ContainsKey(("DsmEntries", resolvedParentLocalId));
+
+                            if (isParentDeferred)
+                            {
+                                conflictState.ConflictCount++;
+                                tableDeferredRetryGuids.Add(remoteGuid);
+                                if (string.Equals(tableDef.TableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) &&
+                                    tableMap.TryGetValue(remoteGuid, out var mappedSelfId))
+                                {
+                                    conflictState.MarkTableRecordDeferred("DsmEntries", mappedSelfId);
+                                }
+                                _logger.Warning(
+                                    "Pull conflict deferred (parent record preserved): Table={Table}, SyncGuid={Guid}, ParentTable={ParentTable}, ParentId={ParentId}, MappedLocally={Mapped}, ForcePull={ForcePull}",
+                                    tableDef.TableName, remoteGuid, fk.ReferencedTable, resolvedParentLocalId, tableMap.ContainsKey(remoteGuid), forcePull);
+                                blockedByDeferredParent = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (blockedByDeferredParent)
+                    {
+                        continue;
+                    }
+
+                    // ── Verify physical pump ownership before accepting incoming NozzleReadings ──
+                    if (string.Equals(tableDef.TableName, "NozzleReadings", StringComparison.OrdinalIgnoreCase) &&
+                        !await IsIncomingNozzleReadingPumpCompatibleAsync(context, dict, remoteGuid, tableMap).ConfigureAwait(false))
+                    {
                         continue;
                     }
 
@@ -3957,11 +7508,42 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     {
                         // We have a mapping — find the local record
                         entity = await context.FindAsync(entityType.ClrType, existingLocalId);
+                        if (entity != null &&
+                            localToGuid.TryGetValue(tableDef.TableName, out var primaryGuidMap) &&
+                            primaryGuidMap.TryGetValue(existingLocalId, out var primaryGuid) &&
+                            !string.IsNullOrWhiteSpace(primaryGuid) &&
+                            !string.Equals(primaryGuid, remoteGuid, StringComparison.OrdinalIgnoreCase))
+                        {
+                            bool hasPendingForIsolated = conflictState.PendingLogsByRecord.ContainsKey((tableDef.TableName, existingLocalId));
+                            if (hasPendingForIsolated)
+                            {
+                                conflictState.ConflictCount++;
+                            }
+                            else
+                            {
+                                conflictState.IsolatedDuplicateCount++;
+                            }
+                            _logger.Warning(
+                                "Pull duplicate identity isolated: Table={Table}, LocalId={Id}, CanonicalSyncGuid={CanonicalGuid}, DuplicateRemoteGuid={DuplicateGuid}. Preserving canonical local record without merging or overwriting.",
+                                tableDef.TableName, existingLocalId, primaryGuid, remoteGuid);
+                            continue;
+                        }
                         if (entity == null)
                         {
                             if (tableDef.TableName == "PumpMappings")
                             {
                                 // Do not resurrect locally deleted pump mappings
+                                continue;
+                            }
+                            bool hasLocalDeleteLog = await context.SyncChangeLogs
+                                .AnyAsync(l => l.TableName == tableDef.TableName
+                                    && (l.RecordId == existingLocalId || l.RecordGuid == remoteGuid)
+                                    && l.Operation == "DELETE");
+                            if (hasLocalDeleteLog)
+                            {
+                                _logger.Information(
+                                    "Pull: Skipping re-creation of locally deleted {Table} LocalId={Id} (SyncGuid={Guid}).",
+                                    tableDef.TableName, existingLocalId, remoteGuid);
                                 continue;
                             }
                             // Mapping is stale (record was deleted locally) — re-create
@@ -4035,14 +7617,22 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 int localShiftId = Convert.ToInt32(sIdObj);
                                 int pumpId = Convert.ToInt32(pIdObj);
                                 string dsmName = dNameObj.ToString()!.Trim();
+                                bool isIncomingSlave = IsDsmSlavePayload(dict);
 
                                 matchedLocalEntity = context.Set<DsmEntry>().Local
-                                    .FirstOrDefault(e => e.ShiftId == localShiftId && e.PumpId == pumpId && string.Equals(e.DsmName, dsmName, StringComparison.OrdinalIgnoreCase));
+                                    .FirstOrDefault(e => e.DsmEntryId > 0
+                                        && e.ShiftId == localShiftId
+                                        && e.PumpId == pumpId
+                                        && e.ReconciledToPumpId.HasValue == isIncomingSlave
+                                        && string.Equals((e.DsmName ?? string.Empty).Trim(), dsmName, StringComparison.OrdinalIgnoreCase));
 
                                 if (matchedLocalEntity == null)
                                 {
                                     matchedLocalEntity = await context.Set<DsmEntry>()
-                                        .FirstOrDefaultAsync(e => e.ShiftId == localShiftId && e.PumpId == pumpId && (e.DsmName != null && e.DsmName.ToLower() == dsmName.ToLower()));
+                                        .FirstOrDefaultAsync(e => e.ShiftId == localShiftId
+                                            && e.PumpId == pumpId
+                                            && (isIncomingSlave ? e.ReconciledToPumpId != null : e.ReconciledToPumpId == null)
+                                            && (e.DsmName != null && e.DsmName.Trim().ToLower() == dsmName.ToLower()));
                                 }
                             }
                         }
@@ -4101,12 +7691,47 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 int localDsmEntryId = Convert.ToInt32(dsmIdObj);
                                 string debtorName = dNameObj.ToString()!.Trim();
                                 double amt = dict.TryGetValue("Amount", out var amtObj) && amtObj != null ? Convert.ToDouble(amtObj) : 0;
-                                matchedLocalEntity = context.Set<DebitEntry>().Local
-                                    .FirstOrDefault(d => d.DsmEntryId == localDsmEntryId && string.Equals(d.DebtorName, debtorName, StringComparison.OrdinalIgnoreCase) && Math.Abs(d.Amount - amt) < 0.01);
-                                if (matchedLocalEntity == null)
+                                string incomingSlip = dict.TryGetValue("SlipNumber", out var slipNumObj) && slipNumObj != null && !string.IsNullOrWhiteSpace(slipNumObj.ToString())
+                                    ? slipNumObj.ToString()!.Trim()
+                                    : (dict.TryGetValue("ChequeNo", out var slipObj) && slipObj != null ? slipObj.ToString()!.Trim() : "");
+                                string incomingVeh = dict.TryGetValue("VehicleNumber", out var vehObj) && vehObj != null ? vehObj.ToString()!.Trim() : "";
+
+                                var candidates = context.Set<DebitEntry>().Local
+                                    .Where(d => d.DebitId > 0
+                                        && d.DsmEntryId == localDsmEntryId
+                                        && string.Equals((d.DebtorName ?? "").Trim(), debtorName, StringComparison.OrdinalIgnoreCase)
+                                        && Math.Abs(d.Amount - amt) < 0.01)
+                                    .ToList();
+                                var dbCandidates = await context.Set<DebitEntry>()
+                                    .Where(d => d.DsmEntryId == localDsmEntryId
+                                        && (d.DebtorName != null && d.DebtorName.Trim().ToLower() == debtorName.ToLower())
+                                        && Math.Abs(d.Amount - amt) < 0.01)
+                                    .ToListAsync();
+                                foreach (var dbCand in dbCandidates)
                                 {
-                                    matchedLocalEntity = await context.Set<DebitEntry>()
-                                        .FirstOrDefaultAsync(d => d.DsmEntryId == localDsmEntryId && (d.DebtorName != null && d.DebtorName.ToLower() == debtorName.ToLower()) && Math.Abs(d.Amount - amt) < 0.01);
+                                    if (!candidates.Any(c => c.DebitId == dbCand.DebitId))
+                                        candidates.Add(dbCand);
+                                }
+
+                                if (candidates.Count > 0)
+                                {
+                                    var mappedIds = localToGuid.TryGetValue("DebitEntries", out var debitGuidMap)
+                                        ? debitGuidMap.Where(kv => !string.Equals(kv.Value, remoteGuid, StringComparison.OrdinalIgnoreCase)).Select(kv => kv.Key).ToHashSet()
+                                        : new HashSet<int>();
+                                    var unmapped = candidates.Where(d => !mappedIds.Contains(d.DebitId)).ToList();
+                                    matchedLocalEntity = unmapped.FirstOrDefault(d =>
+                                            string.Equals((!string.IsNullOrWhiteSpace(d.SlipNumber) ? d.SlipNumber : d.ChequeNo ?? "").Trim(), incomingSlip, StringComparison.OrdinalIgnoreCase) &&
+                                            string.Equals((d.VehicleNumber ?? "").Trim(), incomingVeh, StringComparison.OrdinalIgnoreCase))
+                                        ?? unmapped.FirstOrDefault();
+
+                                    if (matchedLocalEntity == null && !string.IsNullOrEmpty(incomingSlip))
+                                    {
+                                        // Exact non-empty slip + vehicle match already exists under a canonical SyncGuid: isolate instead of inserting a duplicate
+                                        matchedLocalEntity = candidates.FirstOrDefault(d =>
+                                            mappedIds.Contains(d.DebitId) &&
+                                            string.Equals((!string.IsNullOrWhiteSpace(d.SlipNumber) ? d.SlipNumber : d.ChequeNo ?? "").Trim(), incomingSlip, StringComparison.OrdinalIgnoreCase) &&
+                                            string.Equals((d.VehicleNumber ?? "").Trim(), incomingVeh, StringComparison.OrdinalIgnoreCase));
+                                    }
                                 }
                             }
                         }
@@ -4123,16 +7748,29 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
                             if ((localDsmId.HasValue || localShiftId.HasValue) && !string.IsNullOrEmpty(desc))
                             {
-                                matchedLocalEntity = context.Set<Expense>().Local
-                                    .FirstOrDefault(e => (localDsmId.HasValue ? e.DsmEntryId == localDsmId : e.ShiftId == localShiftId)
-                                                         && string.Equals(e.Description, desc, StringComparison.OrdinalIgnoreCase)
-                                                         && Math.Abs(e.Amount - amt) < 0.01);
-                                if (matchedLocalEntity == null)
+                                var candidates = context.Set<Expense>().Local
+                                    .Where(e => e.ExpenseId > 0
+                                                && (localDsmId.HasValue ? e.DsmEntryId == localDsmId : e.ShiftId == localShiftId)
+                                                && string.Equals((e.Description ?? "").Trim(), desc, StringComparison.OrdinalIgnoreCase)
+                                                && Math.Abs(e.Amount - amt) < 0.01)
+                                    .ToList();
+                                var dbCandidates = await context.Set<Expense>()
+                                    .Where(e => (localDsmId.HasValue ? e.DsmEntryId == localDsmId : e.ShiftId == localShiftId)
+                                                && (e.Description != null && e.Description.Trim().ToLower() == desc.ToLower())
+                                                && Math.Abs(e.Amount - amt) < 0.01)
+                                    .ToListAsync();
+                                foreach (var dbCand in dbCandidates)
                                 {
-                                    matchedLocalEntity = await context.Set<Expense>()
-                                        .FirstOrDefaultAsync(e => (localDsmId.HasValue ? e.DsmEntryId == localDsmId : e.ShiftId == localShiftId)
-                                                                  && (e.Description != null && e.Description.ToLower() == desc.ToLower())
-                                                                  && Math.Abs(e.Amount - amt) < 0.01);
+                                    if (!candidates.Any(c => c.ExpenseId == dbCand.ExpenseId))
+                                        candidates.Add(dbCand);
+                                }
+
+                                if (candidates.Count > 0)
+                                {
+                                    var mappedIds = localToGuid.TryGetValue("Expenses", out var expGuidMap)
+                                        ? expGuidMap.Where(kv => !string.Equals(kv.Value, remoteGuid, StringComparison.OrdinalIgnoreCase)).Select(kv => kv.Key).ToHashSet()
+                                        : new HashSet<int>();
+                                    matchedLocalEntity = candidates.FirstOrDefault(e => !mappedIds.Contains(e.ExpenseId));
                                 }
                             }
                         }
@@ -4150,7 +7788,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                             if (localDsmId.HasValue)
                             {
                                 matchedLocalEntity = context.Set<KhandharePetroleumEntry>().Local
-                                    .FirstOrDefault(k => k.DsmEntryId == localDsmId && 
+                                    .FirstOrDefault(k => k.Id > 0 && k.DsmEntryId == localDsmId && 
                                                          (!string.IsNullOrEmpty(slip) ? string.Equals(k.SlipNumber, slip, StringComparison.OrdinalIgnoreCase) : (string.Equals(k.Name, name, StringComparison.OrdinalIgnoreCase) && Math.Abs(k.Amount - amt) < 0.01)));
                                 if (matchedLocalEntity == null)
                                 {
@@ -4361,11 +7999,26 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                             {
                                 string cName = nameObj.ToString()!.Trim();
                                 matchedLocalEntity = context.Set<Creditor>().Local
-                                    .FirstOrDefault(c => string.Equals(c.Name, cName, StringComparison.OrdinalIgnoreCase));
+                                    .FirstOrDefault(c => string.Equals((c.Name ?? string.Empty).Trim(), cName, StringComparison.OrdinalIgnoreCase));
                                 if (matchedLocalEntity == null)
                                 {
                                     matchedLocalEntity = await context.Set<Creditor>()
-                                        .FirstOrDefaultAsync(c => c.Name.ToLower() == cName.ToLower());
+                                        .FirstOrDefaultAsync(c => c.Name.Trim().ToLower() == cName.ToLower());
+                                }
+                            }
+                        }
+                        else if (tableDef.TableName == "DsmApprovalAudits")
+                        {
+                            if (dict.TryGetValue("SubmissionId", out var subIdObj) && subIdObj != null
+                                && Guid.TryParse(subIdObj.ToString(), out var parsedSubId) && parsedSubId != Guid.Empty)
+                            {
+                                matchedLocalEntity = context.Set<DsmApprovalAudit>().Local
+                                    .FirstOrDefault(a => a.SubmissionId == parsedSubId);
+                                if (matchedLocalEntity == null)
+                                {
+                                    matchedLocalEntity = await context.Set<DsmApprovalAudit>()
+                                        .OrderByDescending(a => a.ApprovedAt)
+                                        .FirstOrDefaultAsync(a => a.SubmissionId == parsedSubId);
                                 }
                             }
                         }
@@ -4460,8 +8113,25 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                         }
                         else if (tableDef.TableName == "OpeningBalances")
                         {
-                            var entityTypeVal = dict.GetValueOrDefault("EntityType")?.ToString();
-                            var entityIdentVal = dict.GetValueOrDefault("EntityIdentifier")?.ToString();
+                            var entityTypeVal = dict.GetValueOrDefault("EntityType")?.ToString()?.Trim();
+                            var entityIdentVal = dict.GetValueOrDefault("EntityIdentifier")?.ToString()?.Trim();
+                            int? resolvedCreditorId = null;
+                            if (creditorFkResolvedFromGuid &&
+                                TryGetDictValue(dict, "CreditorId", out var resolvedCredObj) &&
+                                resolvedCredObj != null &&
+                                int.TryParse(resolvedCredObj.ToString(), out var cidVal) &&
+                                cidVal > 0)
+                            {
+                                resolvedCreditorId = cidVal;
+                            }
+
+                            bool isDebtorOb = string.Equals(entityTypeVal, "Debtor", StringComparison.OrdinalIgnoreCase);
+                            if (isDebtorOb && resolvedCreditorId.HasValue && int.TryParse(entityIdentVal, out _))
+                            {
+                                // Re-translate machine-local integer EntityIdentifier to this PC's resolved CreditorId
+                                entityIdentVal = resolvedCreditorId.Value.ToString();
+                                dict["EntityIdentifier"] = entityIdentVal;
+                            }
 
                             // First match by SyncGuid if existing locally
                             matchedLocalEntity = context.Set<OpeningBalance>().Local
@@ -4472,15 +8142,37 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                     .FirstOrDefaultAsync(o => o.SyncGuid == remoteGuid);
                             }
 
-                            // If not matched by SyncGuid, match active record by EntityType + EntityIdentifier within station
-                            if (matchedLocalEntity == null && !string.IsNullOrEmpty(entityTypeVal) && !string.IsNullOrEmpty(entityIdentVal))
+                            // Match active Debtor opening balance by translated CreditorId first (never by un-translated remote integer ID)
+                            if (matchedLocalEntity == null && isDebtorOb && resolvedCreditorId.HasValue)
                             {
+                                string localCidStr = resolvedCreditorId.Value.ToString();
                                 matchedLocalEntity = context.Set<OpeningBalance>().Local
-                                    .FirstOrDefault(o => o.EntityType == entityTypeVal && o.EntityIdentifier == entityIdentVal && o.IsActive);
+                                    .FirstOrDefault(o => o.IsActive
+                                        && string.Equals(o.EntityType, entityTypeVal, StringComparison.OrdinalIgnoreCase)
+                                        && (o.CreditorId == resolvedCreditorId.Value || (!o.CreditorId.HasValue && o.EntityIdentifier == localCidStr)));
                                 if (matchedLocalEntity == null)
                                 {
                                     matchedLocalEntity = await context.Set<OpeningBalance>()
-                                        .FirstOrDefaultAsync(o => o.EntityType == entityTypeVal && o.EntityIdentifier == entityIdentVal && o.IsActive);
+                                        .FirstOrDefaultAsync(o => o.IsActive
+                                            && o.EntityType == entityTypeVal
+                                            && (o.CreditorId == resolvedCreditorId.Value || (o.CreditorId == null && o.EntityIdentifier == localCidStr)));
+                                }
+                            }
+
+                            // Fallback to natural key (EntityType + EntityIdentifier) ONLY when EntityIdentifier is non-numeric (or not a Debtor machine-local ID)
+                            bool isRawForeignNumericDebtorId = isDebtorOb && !resolvedCreditorId.HasValue && int.TryParse(entityIdentVal, out _);
+                            if (matchedLocalEntity == null && !isRawForeignNumericDebtorId && !string.IsNullOrEmpty(entityTypeVal) && !string.IsNullOrEmpty(entityIdentVal))
+                            {
+                                matchedLocalEntity = context.Set<OpeningBalance>().Local
+                                    .FirstOrDefault(o => o.EntityType == entityTypeVal
+                                        && string.Equals((o.EntityIdentifier ?? string.Empty).Trim(), entityIdentVal, StringComparison.OrdinalIgnoreCase)
+                                        && o.IsActive);
+                                if (matchedLocalEntity == null)
+                                {
+                                    matchedLocalEntity = await context.Set<OpeningBalance>()
+                                        .FirstOrDefaultAsync(o => o.EntityType == entityTypeVal
+                                            && o.EntityIdentifier.ToLower() == entityIdentVal.ToLower()
+                                            && o.IsActive);
                                 }
                             }
                         }
@@ -4586,9 +8278,34 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 }
                             }
 
+                            bool skipDueToLocalConflict = false;
                             if (isAlreadyMappedToDifferentGuid)
                             {
-                                if (tableDef.TableName == "DsmPumpAssignments" && matchedLocalEntity is DsmPumpAssignment pa)
+                                if (tableDef.TableName == "CashDenominations" && matchedLocalEntity is CashDenomination matchedCash)
+                                {
+                                    bool hasPendingCashOrParent = conflictState.PendingLogsByRecord.ContainsKey((tableDef.TableName, pkValue))
+                                        || conflictState.PendingLogsByRecord.ContainsKey(("DsmEntries", matchedCash.DsmEntryId))
+                                        || conflictState.DeferredDsmEntryIds.Contains(matchedCash.DsmEntryId);
+                                    if (hasPendingCashOrParent)
+                                    {
+                                        conflictState.ConflictCount++;
+                                        tableDeferredRetryGuids.Add(remoteGuid);
+                                        _logger.Warning(
+                                            "Pull conflict deferred for CashDenominations LocalId={Id} ({CashType}) under DsmEntryId={EntryId} because pending local changes exist.",
+                                            pkValue, matchedCash.CashType, matchedCash.DsmEntryId);
+                                        skipDueToLocalConflict = true;
+                                    }
+                                    else
+                                    {
+                                        _logger.Information(
+                                            "CashDenominations LocalId={Id} ({CashType}, DsmEntryId={EntryId}) was mapped to superseded GUID {OldGuid}. Adopting incoming canonical GUID {RemoteGuid}.",
+                                            pkValue, matchedCash.CashType, matchedCash.DsmEntryId, mappedGuid ?? "(db)", remoteGuid);
+
+                                        await AdoptCanonicalStationMappingAsync(context, settings, localToGuid, tableDef.TableName, pkValue, remoteGuid);
+                                        isAlreadyMappedToDifferentGuid = false;
+                                    }
+                                }
+                                else if (tableDef.TableName == "DsmPumpAssignments" && matchedLocalEntity is DsmPumpAssignment pa)
                                 {
                                     // Verify that this is the verified rejected assignment for this exact DSM and pump/shift
                                     _logger.Information("DsmPumpAssignments LocalId={Id} for DSM {DsmId} (Pump {Pump}, Shift {Shift}) was mapped to unconfirmed GUID {OldGuid}. Canonical remote GUID {RemoteGuid} supersedes it.",
@@ -4628,6 +8345,94 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
                                     isAlreadyMappedToDifferentGuid = false;
                                 }
+                                else if (tableDef.TableName == "PaymentCollections" && matchedLocalEntity is PaymentCollection matchedPc)
+                                {
+                                    bool hasPendingPaymentOrParent = conflictState.PendingLogsByRecord.ContainsKey((tableDef.TableName, pkValue))
+                                        || conflictState.PendingLogsByRecord.ContainsKey(("DsmEntries", matchedPc.DsmEntryId))
+                                        || conflictState.DeferredDsmEntryIds.Contains(matchedPc.DsmEntryId);
+
+                                    if (!hasPendingPaymentOrParent
+                                        && !IsIncompleteZeroRemotePaymentCollection(dict)
+                                        && await IsPaymentCollectionEffectivelyEmptyAsync(context, matchedPc))
+                                    {
+                                        _logger.Information(
+                                            "PaymentCollections LocalId={Id} (DsmEntryId={EntryId}) is an empty placeholder mapped to {OldGuid}; adopting non-zero canonical remote GUID {RemoteGuid}.",
+                                            pkValue, matchedPc.DsmEntryId, mappedGuid ?? "(db)", remoteGuid);
+                                        await AdoptCanonicalStationMappingAsync(context, settings, localToGuid, tableDef.TableName, pkValue, remoteGuid);
+                                        isAlreadyMappedToDifferentGuid = false;
+                                    }
+                                    else
+                                    {
+                                        // PaymentCollection has a strict 1:1 relationship per DsmEntryId; never create a duplicate local row.
+                                        conflictState.ConflictCount++;
+                                        _logger.Warning(
+                                            "Pull duplicate PaymentCollections isolated for DsmEntryId={EntryId} LocalId={Id}: canonical mapping {MappedGuid} preserved over secondary remote {RemoteGuid}.",
+                                            matchedPc.DsmEntryId, pkValue, mappedGuid ?? "(db)", remoteGuid);
+                                        skipDueToLocalConflict = true;
+                                    }
+                                }
+                                else if (tableDef.TableName == "NozzleReadings" && matchedLocalEntity is NozzleReading matchedNr)
+                                {
+                                    bool hasPendingNozzleOrParent = conflictState.PendingLogsByRecord.ContainsKey((tableDef.TableName, pkValue))
+                                        || conflictState.PendingLogsByRecord.ContainsKey(("DsmEntries", matchedNr.DsmEntryId))
+                                        || conflictState.DeferredDsmEntryIds.Contains(matchedNr.DsmEntryId);
+                                    if (hasPendingNozzleOrParent)
+                                    {
+                                        conflictState.ConflictCount++;
+                                        tableDeferredRetryGuids.Add(remoteGuid);
+                                        _logger.Warning(
+                                            "Pull conflict deferred for NozzleReadings LocalId={Id} (Nozzle {NozzleNo}) under DsmEntryId={EntryId} because pending local changes exist.",
+                                            pkValue, matchedNr.NozzleNumber, matchedNr.DsmEntryId);
+                                        skipDueToLocalConflict = true;
+                                    }
+                                    else
+                                    {
+                                        _logger.Information(
+                                            "NozzleReadings LocalId={Id} (DsmEntryId={EntryId}, Nozzle {NozzleNo}) was mapped to superseded GUID {OldGuid}. Adopting incoming canonical GUID {RemoteGuid}.",
+                                            pkValue, matchedNr.DsmEntryId, matchedNr.NozzleNumber, mappedGuid ?? "(db)", remoteGuid);
+                                        await AdoptCanonicalStationMappingAsync(context, settings, localToGuid, tableDef.TableName, pkValue, remoteGuid);
+                                        isAlreadyMappedToDifferentGuid = false;
+                                    }
+                                }
+                                else if (tableDef.TableName == "Creditors" && matchedLocalEntity is Creditor matchedCreditor)
+                                {
+                                    _logger.Information(
+                                        "Creditors LocalId={Id} ('{Name}') was mapped to superseded GUID {OldGuid}. Adopting incoming canonical GUID {RemoteGuid}.",
+                                        pkValue, matchedCreditor.Name, mappedGuid ?? "(db)", remoteGuid);
+                                    await AdoptCanonicalStationMappingAsync(context, settings, localToGuid, tableDef.TableName, pkValue, remoteGuid);
+                                    isAlreadyMappedToDifferentGuid = false;
+                                }
+                                else if (tableDef.TableName == "DsmApprovalAudits" && matchedLocalEntity is DsmApprovalAudit matchedAudit)
+                                {
+                                    _logger.Information(
+                                        "DsmApprovalAudits LocalId={Id} (SubmissionId={SubId}) was mapped to superseded GUID {OldGuid}. Adopting incoming canonical GUID {RemoteGuid}.",
+                                        pkValue, matchedAudit.SubmissionId, mappedGuid ?? "(db)", remoteGuid);
+                                    await AdoptCanonicalStationMappingAsync(context, settings, localToGuid, tableDef.TableName, pkValue, remoteGuid);
+                                    isAlreadyMappedToDifferentGuid = false;
+                                }
+                                else if (tableDef.TableName == "DebitEntries" && matchedLocalEntity is DebitEntry matchedDebit)
+                                {
+                                    bool hasPendingDebitOrParent = conflictState.PendingLogsByRecord.ContainsKey((tableDef.TableName, pkValue))
+                                        || conflictState.PendingLogsByRecord.ContainsKey(("DsmEntries", matchedDebit.DsmEntryId))
+                                        || conflictState.DeferredDsmEntryIds.Contains(matchedDebit.DsmEntryId);
+
+                                    if (hasPendingDebitOrParent)
+                                    {
+                                        conflictState.ConflictCount++;
+                                        tableDeferredRetryGuids.Add(remoteGuid);
+                                        _logger.Warning(
+                                            "Pull conflict deferred for DebitEntries LocalId={Id} (Slip='{Slip}') under DsmEntryId={EntryId} because pending local changes exist (CanonicalGuid={MappedGuid}, RemoteGuid={RemoteGuid}).",
+                                            pkValue, !string.IsNullOrWhiteSpace(matchedDebit.SlipNumber) ? matchedDebit.SlipNumber : matchedDebit.ChequeNo ?? "", matchedDebit.DsmEntryId, mappedGuid ?? "(db)", remoteGuid);
+                                    }
+                                    else
+                                    {
+                                        conflictState.IsolatedDuplicateCount++;
+                                        _logger.Warning(
+                                            "Pull duplicate DebitEntries isolated for DsmEntryId={EntryId} LocalId={Id} (Slip='{Slip}'): canonical mapping {MappedGuid} preserved over duplicate remote {RemoteGuid}.",
+                                            matchedDebit.DsmEntryId, pkValue, !string.IsNullOrWhiteSpace(matchedDebit.SlipNumber) ? matchedDebit.SlipNumber : matchedDebit.ChequeNo ?? "", mappedGuid ?? "(db)", remoteGuid);
+                                    }
+                                    skipDueToLocalConflict = true;
+                                }
                                 else
                                 {
                                     _logger.Information("Natural-key match for {Table} LocalId={Id} rejected because it is already mapped to remote GUID {MappedGuid}. Treating incoming {RemoteGuid} as a new distinct record.",
@@ -4635,6 +8440,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                     matchedLocalEntity = null; // Do not adopt an already-mapped record!
                                 }
                             }
+                            if (skipDueToLocalConflict) continue;
                         }
 
                         if (matchedLocalEntity != null)
@@ -4682,8 +8488,8 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                         {
                             InvalidateConflictCooldownIfRemoteChanged(tableDef.TableName, localPkVal, remoteUpdatedUtc);
                             conflictState.ConflictCount++;
-                            if (entity is DsmEntry)
-                                conflictState.DeferredDsmEntryIds.Add(localPkVal);
+                            tableDeferredRetryGuids.Add(remoteGuid);
+                            conflictState.MarkTableRecordDeferred(tableDef.TableName, localPkVal);
 
                             _logger.Warning(
                                 "Pull conflict deferred (preserving pending local change): Table={Table}, LocalId={Id}, SyncGuid={Guid}, ForcePull={ForcePull}, LocalUpdatedUtc={LocalUtc:o}, PendingLogCreatedUtc={PendingUtc:o}, RemoteUpdatedUtc={RemoteUtc:o}, RemoteMachineId={RemoteMachine}, Reason={Reason}",
@@ -4701,6 +8507,8 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 if (fkValObj != null && conflictState.DeferredDsmEntryIds.Contains(Convert.ToInt32(fkValObj)))
                                 {
                                     conflictState.ConflictCount++;
+                                    tableDeferredRetryGuids.Add(remoteGuid);
+                                    conflictState.MarkTableRecordDeferred(tableDef.TableName, localPkVal);
                                     _logger.Warning(
                                         "Pull conflict deferred (parent DsmEntry preserved): Table={Table}, LocalId={Id}, SyncGuid={Guid}, ParentDsmEntryId={ParentId}, ForcePull={ForcePull}",
                                         tableDef.TableName, localPkVal, remoteGuid, Convert.ToInt32(fkValObj), forcePull);
@@ -4713,8 +8521,8 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                         if (remoteUpdatedUtc.HasValue && localUpdatedUtc.HasValue && remoteUpdatedUtc.Value < localUpdatedUtc.Value.AddSeconds(-2))
                         {
                             conflictState.ConflictCount++;
-                            if (entity is DsmEntry)
-                                conflictState.DeferredDsmEntryIds.Add(localPkVal);
+                            tableDeferredRetryGuids.Add(remoteGuid);
+                            conflictState.MarkTableRecordDeferred(tableDef.TableName, localPkVal);
 
                             _logger.Warning(
                                 "Pull conflict deferred (local UpdatedAt is newer than remote): Table={Table}, LocalId={Id}, SyncGuid={Guid}, ForcePull={ForcePull}, LocalUpdatedUtc={LocalUtc:o}, RemoteUpdatedUtc={RemoteUtc:o}, RemoteMachineId={RemoteMachine}",
@@ -4730,6 +8538,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     foreach (var prop in entityType.GetProperties())
                     {
                         if (prop.IsPrimaryKey()) continue;
+                        if (entity is DsmUser && (prop.Name == nameof(DsmUser.LocalPasswordHash) ||
+                                                  prop.Name == nameof(DsmUser.PendingSyncPasswordProtected) ||
+                                                  prop.Name == nameof(DsmUser.IsCloudAuthSynced)))
+                            continue;
 
                         if (TryGetDictValue(dict, prop.Name, out var val))
                         {
@@ -4739,6 +8551,14 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 if (isNullable)
                                 {
                                     var existingPropVal = entry.Property(prop.Name).CurrentValue;
+                                    if (entity is DsmEntry &&
+                                        string.Equals(prop.Name, nameof(DsmEntry.ReconciledToPumpId), StringComparison.Ordinal) &&
+                                        existingPropVal != null &&
+                                        IsDsmSlavePayload(dict))
+                                    {
+                                        // Never clear an existing local slave reference when a payload still represents a slave.
+                                        continue;
+                                    }
                                     if (existingPropVal != null)
                                     {
                                         entry.Property(prop.Name).CurrentValue = null;
@@ -4756,6 +8576,11 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                     {
                                         TryGetDictValue(dict, "updated_at", out var remoteUpdatedAtVal);
                                         converted = SyncTimestampHelper.ParseSettingsLastUpdatedForPull(val, remoteUpdatedAtVal);
+                                    }
+                                    else if (SyncTimestampHelper.IsServerUtcWithoutOffsetColumn(entityType.ClrType, prop.Name))
+                                    {
+                                        TryGetDictValue(dict, "updated_at", out var remoteUpdatedAtVal);
+                                        converted = SyncTimestampHelper.ParseAuthorityTimestampForPull(entityType.ClrType, prop.Name, val, remoteUpdatedAtVal);
                                     }
                                     else
                                     {
@@ -4785,7 +8610,12 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 if (!AreSyncPropertyValuesEqual(existingPropVal, converted))
                                 {
                                     entry.Property(prop.Name).CurrentValue = converted;
-                                    entityHadValueChange = true;
+                                    // Updating an already-mapped entity's SyncGuid metadata mirror to match RemoteGuid
+                                    // is sync bookkeeping, not a new remote operational/business data change.
+                                    if (isNew || !string.Equals(prop.Name, "SyncGuid", StringComparison.OrdinalIgnoreCase))
+                                    {
+                                        entityHadValueChange = true;
+                                    }
                                 }
                             }
                         }
@@ -4801,13 +8631,27 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     }
 
                     if (entityHadValueChange)
+                    {
                         appliedRecordCount++;
+                        if (string.Equals(tableDef.TableName, "DsmEntries", StringComparison.OrdinalIgnoreCase))
+                        {
+                            touchedDsmEntryGuids.Add(remoteGuid);
+                        }
+                    }
                     if (isNew)
                         newEntities.Add((entity, remoteGuid));
                 }
 
                 // Save all changes for this table in one batch
-                await context.SaveChangesAsync();
+                try
+                {
+                    await context.SaveChangesAsync();
+                }
+                catch
+                {
+                    DetachPendingEntityChanges(context);
+                    throw;
+                }
 
                 // Create ID mappings for newly inserted entities
                 if (newEntities.Count > 0)
@@ -4838,11 +8682,36 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 : null
                         });
                     }
-                    await context.SaveChangesAsync();
+                        await context.SaveChangesAsync();
+                    }
+                }
+
+                if (string.Equals(tableDef.TableName, "DsmEntries", StringComparison.OrdinalIgnoreCase))
+                {
+                    var primaryRecords = records
+                        .Where(r => !IsDsmSlavePayload(r))
+                        .ToList();
+                    var slaveRecords = records
+                        .Where(IsDsmSlavePayload)
+                        .ToList();
+
+                    await ProcessPullRecordBatchAsync(primaryRecords);
+                    await ProcessPullRecordBatchAsync(slaveRecords);
+                    if (deferredLegacyIntegerSlaveCount > 0)
+                    {
+                        _logger.Warning(
+                            "DsmEntries pull deferred {Count} integer-only legacy slave row(s) without blocking TableLastPullTimes (waiting for primary or ReconciledToPumpGuid backfill).",
+                            deferredLegacyIntegerSlaveCount);
+                    }
+                }
+                else
+                {
+                    await ProcessPullRecordBatchAsync(records);
                 }
 
                 if (appliedRecordCount > 0)
                 {
+                    totalAppliedRecords += appliedRecordCount;
                     if (OperationalDsmNotificationTables.Contains(tableDef.TableName))
                         operationalDataChanged = true;
                     if (PettyCashNotificationTables.Contains(tableDef.TableName))
@@ -4948,7 +8817,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
                             var pulledWithJson = pulledLocalIds.Count > 0
                                 ? await context.PaymentCollections
-                                    .Where(p => pulledLocalIds.Contains(p.PaymentId) && !string.IsNullOrEmpty(p.DynamicItemsJson))
+                                    .Where(p => pulledLocalIds.Contains(p.PaymentId))
                                     .ToListAsync()
                                 : new List<PaymentCollection>();
 
@@ -5160,6 +9029,12 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                     FuelPro.Core.Services.DsmEntryService.RaiseStationConfigurationChanged();
                                     configOrProfileDsmChanged = true;
                                     _serviceProvider.GetService<FuelPro.Core.Services.ICollectionTypeService>()?.NotifyCollectionTypesChanged();
+                                    var featSvc = _serviceProvider.GetService<FuelPro.Core.Services.IFeatureToggleService>();
+                                    if (featSvc != null)
+                                    {
+                                        await featSvc.RefreshCacheAsync().ConfigureAwait(false);
+                                        featSvc.NotifyFeatureConfigurationChanged();
+                                    }
                                 }
                             }
                         }
@@ -5329,11 +9204,37 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                         }
                     }
                 }
+
+                // Persist per-table pull cursor ONLY when fetch, FK resolution, and local save all succeeded for this table.
+                // Any explicit conflict-deferred SyncGuids are persisted before advancing so they always retry cleanly.
+                if (!isRecoveryPass && tableFetchSucceeded && !tableHadMissingFkOrSaveError)
+                {
+                    settings.TableLastPullTimes[tableDef.TableName] = pullStartTime;
+                    if (tableDeferredRetryGuids.Count > 0)
+                    {
+                        settings.DeferredPullGuidsByTable[tableDef.TableName] = tableDeferredRetryGuids;
+                    }
+                    else
+                    {
+                        settings.DeferredPullGuidsByTable.Remove(tableDef.TableName);
+                    }
+                }
+                else if (isRecoveryPass && tableDeferredRetryGuids.Count > 0)
+                {
+                    if (!settings.DeferredPullGuidsByTable.TryGetValue(tableDef.TableName, out var existingSet))
+                    {
+                        existingSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                        settings.DeferredPullGuidsByTable[tableDef.TableName] = existingSet;
+                    }
+                    foreach (var dg in tableDeferredRetryGuids) existingSet.Add(dg);
+                }
             }
             catch (Exception ex)
             {
+                DetachPendingEntityChanges(context);
                 _logger.Error(ex, "Error processing pulled records for table {Table}", tableDef.TableName);
                 pullSucceededCompletely = false;
+                tableHadMissingFkOrSaveError = true;
             }
             finally
             {
@@ -5387,6 +9288,26 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     }
                 }
             }
+        }
+
+        if (!isRecoveryPass)
+        {
+            try
+            {
+                recoveredRecordsByTable = await FetchMissingDsmChildrenForRecoveryAsync(
+                    context, settings, localToGuid, conflictState, touchedDsmEntryGuids, fetchedGuidsByTableThisCycle).ConfigureAwait(false);
+                if (recoveredRecordsByTable.Count > 0)
+                {
+                    isRecoveryPass = true;
+                    continue;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Warning(ex, "DSM child completeness recovery check failed; will retry on next cycle.");
+            }
+        }
+        break;
         }
 
         // Targeted, idempotent backfill ONLY when evidence shows a local PaymentCollection has all zeros
@@ -5451,23 +9372,39 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
         if (conflictState.ConflictCount > 0)
         {
-            pullSucceededCompletely = false;
+            if (forcePull)
+            {
+                pullSucceededCompletely = false;
+            }
             _logger.Warning(
-                "PerformPullAsync deferred {Count} record(s) due to local change conflicts; pending SyncChangeLogs and LastPullTime preserved for retry.",
+                "PerformPullAsync deferred {Count} record(s) due to local change conflicts; deferred SyncGuids persisted for retry.",
                 conflictState.ConflictCount);
         }
 
         int remainingPendingAfterPull = await GetSyncedTablesPendingCountAsync(context);
+        int remainingReviewAfterPull = await context.SyncChangeLogs.AsNoTracking().CountAsync(l => !l.IsSynced && l.NeedsReview);
 
-        // Update checkpoints: only advance LastPullTime if all tables were pulled and saved completely
+        // Update checkpoints: advance LastPullTime unless a table fetch/save failed (or explicit forcePull with conflicts)
         if (pullSucceededCompletely)
         {
             settings.LastPullTime = pullStartTime;
-            if (remainingPendingAfterPull == 0 && string.IsNullOrWhiteSpace(_lastPushErrorMessage))
+            if (remainingPendingAfterPull == 0 && remainingReviewAfterPull == 0 && string.IsNullOrWhiteSpace(_lastPushErrorMessage))
             {
                 settings.LastSyncTime = pullStartTime;
             }
             await _configService.SaveSettingsAsync(settings);
+        }
+        else
+        {
+            await _configService.SaveSettingsAsync(settings);
+        }
+
+        _logger.Information(
+            "Pull summary: Applied={Applied}, DeferredConflicts={Conflicts}, IsolatedDuplicates={IsolatedDuplicates}, Succeeded={Succeeded}, RemainingPending={Pending}, GlobalLastPullUtc={LastPull:o}.",
+            totalAppliedRecords, conflictState.ConflictCount, conflictState.IsolatedDuplicateCount, pullSucceededCompletely, remainingPendingAfterPull, settings.LastPullTime);
+
+        if (pullSucceededCompletely)
+        {
 
             if (remainingPendingAfterPull == 0 && string.IsNullOrWhiteSpace(_lastPushErrorMessage))
             {
@@ -5496,7 +9433,9 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         }
         else
         {
-            _logger.Warning("PerformPullAsync completed with partial table failures or deferred conflicts. Checkpoint LastPullTime ({LastPullTime}) was retained to ensure retry on next cycle.", settings.LastPullTime);
+            // Retain conservative global LastPullTime/LastSyncTime while persisting independent per-table checkpoints
+            await _configService.SaveSettingsAsync(settings);
+            _logger.Warning("PerformPullAsync completed with partial table failures or deferred conflicts. Global LastPullTime ({LastPullTime}) was retained while independent clean table checkpoints progressed.", settings.LastPullTime);
             int reportedPending = Math.Max(remainingPendingAfterPull, conflictState.ConflictCount);
             var msg = conflictState.ConflictCount > 0
                 ? $"Sync conflict ({reportedPending} pending): preserved {conflictState.ConflictCount} local conflict(s) for retry"
@@ -5953,6 +9892,47 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             using var scope = _serviceProvider.CreateScope();
             using var context = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
 
+            // Protect newer pending local Settings changes from being overwritten by an older remote cloud snapshot
+            var remoteSnapshotUtc = TryParseRemoteUpdatedAtUtc(dict);
+            var existingSettingCheck = await context.Settings
+                .AsNoTracking()
+                .OrderBy(s => s.SettingId)
+                .FirstOrDefaultAsync()
+                .ConfigureAwait(false);
+            if (existingSettingCheck != null)
+            {
+                var pendingSettingsLogs = await context.SyncChangeLogs
+                    .AsNoTracking()
+                    .Where(l => l.TableName == "Settings" && l.RecordId == existingSettingCheck.SettingId && !l.IsSynced)
+                    .OrderByDescending(l => l.Id)
+                    .ToListAsync()
+                    .ConfigureAwait(false);
+                var localAuthorityUtc = existingSettingCheck.LastUpdated != default
+                    ? SyncTimestampHelper.ToUtcDateTime(existingSettingCheck.LastUpdated, SyncTimestampSemantics.LocalInstant)
+                    : (DateTime?)null;
+                if (pendingSettingsLogs.Count > 0)
+                {
+                    var latestPendingUtc = SyncTimestampHelper.ToUtcDateTime(pendingSettingsLogs[0].CreatedAt, SyncTimestampSemantics.LocalInstant);
+                    var effectiveLocalUtc = localAuthorityUtc.HasValue && localAuthorityUtc.Value > latestPendingUtc
+                        ? localAuthorityUtc.Value
+                        : latestPendingUtc;
+                    if (remoteSnapshotUtc.HasValue && remoteSnapshotUtc.Value < effectiveLocalUtc.AddSeconds(-2))
+                    {
+                        _logger.Warning(
+                            "PullStationSnapshotFromCloudAsync preserved newer pending local Settings (LocalUtc={LocalUtc:o}, RemoteUtc={RemoteUtc:o}).",
+                            effectiveLocalUtc, remoteSnapshotUtc);
+                        return (false, "Preserved newer pending local Settings changes instead of overwriting with older remote snapshot.");
+                    }
+                }
+                else if (remoteSnapshotUtc.HasValue && localAuthorityUtc.HasValue && remoteSnapshotUtc.Value < localAuthorityUtc.Value.AddSeconds(-2))
+                {
+                    _logger.Warning(
+                        "PullStationSnapshotFromCloudAsync skipped older remote Settings snapshot (LocalUtc={LocalUtc:o}, RemoteUtc={RemoteUtc:o}).",
+                        localAuthorityUtc, remoteSnapshotUtc);
+                    return (false, "Local Settings are newer than the remote snapshot; skipped overwrite.");
+                }
+            }
+
             FuelProDbContext.BypassTracking = true;
             try
             {
@@ -6289,7 +10269,12 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             FuelPro.Core.Services.DsmEntryService.RaiseStationConfigurationChanged();
             FuelPro.Core.Services.DsmEntryService.RaiseDsmEntryChanged();
             _serviceProvider.GetService<FuelPro.Core.Services.ICollectionTypeService>()?.NotifyCollectionTypesChanged();
-            _serviceProvider.GetService<FuelPro.Core.Services.IFeatureToggleService>()?.RefreshCacheAsync();
+            var snapshotFeatSvc = _serviceProvider.GetService<FuelPro.Core.Services.IFeatureToggleService>();
+            if (snapshotFeatSvc != null)
+            {
+                await snapshotFeatSvc.RefreshCacheAsync().ConfigureAwait(false);
+                snapshotFeatSvc.NotifyFeatureConfigurationChanged();
+            }
 
             _logger.Information("Successfully applied complete Station Snapshot from Supabase for station {StationId}", stationId);
             return (true, $"Successfully applied station configuration from cloud for Station '{stationId}'.");
@@ -6427,6 +10412,17 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             var pkProp = parentEntityType.FindPrimaryKey()?.Properties.FirstOrDefault();
             if (pkProp == null) return null;
 
+            var parentStationTrim = (settings.StationId ?? string.Empty).Trim();
+            bool parentTombstoned = await context.SyncTombstones.AnyAsync(t =>
+                t.TableName == parentTableName
+                && t.RecordGuid == parentGuid
+                && (string.IsNullOrEmpty(parentStationTrim) || string.IsNullOrEmpty(t.StationId) || t.StationId == parentStationTrim));
+            if (parentTombstoned)
+            {
+                _logger.Information("Skipping on-demand import of tombstoned parent {ParentTable} SyncGuid={Guid}.", parentTableName, parentGuid);
+                return null;
+            }
+
             _logger.Information("On-demand pulling missing parent {ParentTable} with SyncGuid={Guid}...", parentTableName, parentGuid);
             Dictionary<string, object?>? pDict;
             if (parentTableName == "Shifts")
@@ -6495,7 +10491,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             }
             else
             {
-                var response = await _httpClient.SendRequestAsync(HttpMethod.Get, $"{parentTableName}?SyncGuid=eq.{parentGuid}");
+                var stationQuery = string.Equals(parentTableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrWhiteSpace(settings.StationId)
+                    ? $"&station_id=eq.{Uri.EscapeDataString(settings.StationId.Trim())}"
+                    : string.Empty;
+                var response = await _httpClient.SendRequestAsync(HttpMethod.Get, $"{parentTableName}?SyncGuid=eq.{Uri.EscapeDataString(parentGuid)}{stationQuery}");
                 if (!response.IsSuccessStatusCode)
                     return null;
 
@@ -6503,6 +10502,17 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                 var records = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(json, PullJsonSettings);
                 if (records == null || records.Count == 0) return null;
                 pDict = records[0];
+
+                if (string.Equals(parentTableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) &&
+                    !string.IsNullOrWhiteSpace(settings.StationId) &&
+                    TryGetDictValue(pDict, "station_id", out var rowStationObj) &&
+                    rowStationObj != null &&
+                    !string.Equals(rowStationObj.ToString()!.Trim(), settings.StationId.Trim(), StringComparison.OrdinalIgnoreCase))
+                {
+                    _logger.Warning("Refusing to import DsmEntries parent {Guid}: belongs to station '{RemoteStation}', active station is '{ActiveStation}'.",
+                        parentGuid, rowStationObj, settings.StationId);
+                    return null;
+                }
             }
 
             // DsmUsers natural-key reconciliation: check for existing local record before blind insert
@@ -6557,17 +10567,135 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     return null;
                 }
             }
+            else if (string.Equals(parentTableName, "Creditors", StringComparison.OrdinalIgnoreCase) &&
+                     TryGetDictValue(pDict, "Name", out var cNameObj) && cNameObj != null)
+            {
+                string cName = cNameObj.ToString()!.Trim();
+                if (!string.IsNullOrEmpty(cName))
+                {
+                    var matchedCreditor = context.Creditors.Local
+                        .FirstOrDefault(c => string.Equals((c.Name ?? string.Empty).Trim(), cName, StringComparison.OrdinalIgnoreCase))
+                        ?? await context.Creditors
+                            .FirstOrDefaultAsync(c => c.Name.Trim().ToLower() == cName.ToLower());
+                    if (matchedCreditor != null)
+                    {
+                        if (!guidToLocal.ContainsKey("Creditors"))
+                            guidToLocal["Creditors"] = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                        guidToLocal["Creditors"][parentGuid] = matchedCreditor.CreditorId;
+
+                        var existingCredMap = await context.SyncIdMappings
+                            .FirstOrDefaultAsync(m => m.TableName == "Creditors" && m.LocalId == matchedCreditor.CreditorId);
+                        if (existingCredMap == null)
+                        {
+                            context.SyncIdMappings.Add(new SyncIdMapping
+                            {
+                                TableName = "Creditors",
+                                RemoteGuid = parentGuid,
+                                LocalId = matchedCreditor.CreditorId,
+                                StationId = !string.IsNullOrWhiteSpace(settings.StationId) ? settings.StationId.Trim() : null
+                            });
+                            await context.SaveChangesAsync();
+                        }
+
+                        _logger.Information("Resolved existing local Creditor '{Name}' (LocalId={Id}) for remote SyncGuid={Guid}",
+                            matchedCreditor.Name, matchedCreditor.CreditorId, parentGuid);
+                        return matchedCreditor.CreditorId;
+                    }
+                }
+            }
 
             // Resolve grandparent FKs on the parent if needed
             if (FkConfigByTable.TryGetValue(parentTableName, out var grandParentFks))
             {
                 foreach (var gpFk in grandParentFks)
                 {
-                    if (pDict.TryGetValue(gpFk.FkProperty, out var gpVal) && gpVal != null)
+                    if (string.Equals(parentTableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(gpFk.FkProperty, "ReconciledToPumpId", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var gpGuidRaw = TryGetDictValue(pDict, "ReconciledToPumpGuid", out var gpGuidObj) && gpGuidObj != null
+                            ? gpGuidObj.ToString()?.Trim()
+                            : null;
+                        var gpIntRaw = TryGetDictValue(pDict, "ReconciledToPumpId", out var gpIntObj) && gpIntObj != null
+                            ? gpIntObj.ToString()?.Trim()
+                            : null;
+
+                        if (!string.IsNullOrWhiteSpace(gpGuidRaw))
+                        {
+                            if (!Guid.TryParse(gpGuidRaw, out _))
+                            {
+                                _logger.Warning("Refusing to import parent DsmEntries {Guid}: invalid ReconciledToPumpGuid='{Raw}'.", parentGuid, gpGuidRaw);
+                                return null;
+                            }
+                            if (string.Equals(gpGuidRaw, parentGuid, StringComparison.OrdinalIgnoreCase))
+                            {
+                                _logger.Warning("Refusing self-referencing parent DsmEntries SyncGuid={Guid}.", parentGuid);
+                                return null;
+                            }
+                            int? gpCandidateId = null;
+                            var gpMap = guidToLocal.GetValueOrDefault("DsmEntries");
+                            if (gpMap != null && gpMap.TryGetValue(gpGuidRaw, out var gpLocalId))
+                            {
+                                gpCandidateId = gpLocalId;
+                            }
+                            else
+                            {
+                                var gpResolved = await FetchAndImportMissingParentAsync(context, guidToLocal, "DsmEntries", gpGuidRaw, settings);
+                                if (gpResolved.HasValue)
+                                    gpCandidateId = gpResolved.Value;
+                                else
+                                    return null;
+                            }
+
+                            int? gpLocalShiftId = TryGetDictValue(pDict, "ShiftId", out var gpLsObj) && gpLsObj != null && int.TryParse(gpLsObj.ToString(), out var gpLsInt)
+                                ? gpLsInt
+                                : null;
+                            var gpDsmNameStr = TryGetDictValue(pDict, "DsmName", out var gpDnObj) ? gpDnObj?.ToString() : null;
+                            if (!gpCandidateId.HasValue ||
+                                !await ValidateResolvedPrimaryDsmEntryAsync(context, gpCandidateId.Value, gpLocalShiftId, gpDsmNameStr))
+                            {
+                                _logger.Warning("Refusing parent DsmEntries {Guid}: ReconciledToPumpGuid={GpGuid} resolved to mismatched/slave local DsmEntryId={GpId}.",
+                                    parentGuid, gpGuidRaw, gpCandidateId);
+                                return null;
+                            }
+
+                            pDict["ReconciledToPumpId"] = gpCandidateId.Value;
+                        }
+                        else if (!string.IsNullOrWhiteSpace(gpIntRaw) && !string.Equals(gpIntRaw, "0", StringComparison.Ordinal))
+                        {
+                            int? uniqueGpPrimaryId = null;
+                            if (int.TryParse(gpIntRaw, out var gpLegacyInt) && gpLegacyInt > 0)
+                            {
+                                int? localShiftId = TryGetDictValue(pDict, "ShiftId", out var lsObj) && lsObj != null && int.TryParse(lsObj.ToString(), out var lsInt)
+                                    ? lsInt
+                                    : null;
+                                var gpDsmName = TryGetDictValue(pDict, "DsmName", out var dnObj) ? dnObj?.ToString() : null;
+                                uniqueGpPrimaryId = await ResolveUniqueLocalPrimaryDsmEntryIdAsync(context, localShiftId, gpDsmName);
+                            }
+
+                            if (!uniqueGpPrimaryId.HasValue)
+                            {
+                                _logger.Warning("Refusing to import parent DsmEntries {Guid}: unresolved integer-only ReconciledToPumpId='{Raw}'.", parentGuid, gpIntRaw);
+                                return null;
+                            }
+                            pDict["ReconciledToPumpId"] = uniqueGpPrimaryId.Value;
+                        }
+                        else
+                        {
+                            pDict["ReconciledToPumpId"] = null;
+                        }
+                        continue;
+                    }
+
+                    if (TryGetDictValue(pDict, gpFk.FkProperty, out var gpVal) && gpVal != null)
                     {
                         var gpGuid = gpVal.ToString()!;
                         if (Guid.TryParse(gpGuid, out _))
                         {
+                            if (string.Equals(gpGuid, parentGuid, StringComparison.OrdinalIgnoreCase))
+                            {
+                                _logger.Warning("Refusing self-referencing parent {ParentTable} SyncGuid={Guid}.", parentTableName, parentGuid);
+                                return null;
+                            }
                             var gpMap = guidToLocal.GetValueOrDefault(gpFk.ReferencedTable);
                             if (gpMap != null && gpMap.TryGetValue(gpGuid, out var gpLocalId))
                             {
@@ -6578,9 +10706,65 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                                 var gpResolved = await FetchAndImportMissingParentAsync(context, guidToLocal, gpFk.ReferencedTable, gpGuid, settings);
                                 if (gpResolved.HasValue)
                                     pDict[gpFk.FkProperty] = gpResolved.Value;
+                                else if (string.Equals(parentTableName, "DsmEntries", StringComparison.OrdinalIgnoreCase))
+                                    return null;
                             }
                         }
                     }
+                }
+            }
+
+            if (string.Equals(parentTableName, "DsmEntries", StringComparison.OrdinalIgnoreCase) &&
+                TryGetDictValue(pDict, "ShiftId", out var dsmShiftObj) && dsmShiftObj != null &&
+                TryGetDictValue(pDict, "PumpId", out var dsmPumpObj) && dsmPumpObj != null &&
+                TryGetDictValue(pDict, "DsmName", out var dsmNameObj) && dsmNameObj != null)
+            {
+                int resolvedShiftId = Convert.ToInt32(dsmShiftObj);
+                int resolvedPumpId = Convert.ToInt32(dsmPumpObj);
+                string resolvedDsmName = dsmNameObj.ToString()!.Trim();
+                bool isIncomingParentSlave = IsDsmSlavePayload(pDict);
+
+                var existingDsm = context.DsmEntries.Local.FirstOrDefault(e =>
+                        e.ShiftId == resolvedShiftId
+                        && e.PumpId == resolvedPumpId
+                        && e.ReconciledToPumpId.HasValue == isIncomingParentSlave
+                        && string.Equals((e.DsmName ?? string.Empty).Trim(), resolvedDsmName, StringComparison.OrdinalIgnoreCase))
+                    ?? await context.DsmEntries.FirstOrDefaultAsync(e =>
+                        e.ShiftId == resolvedShiftId
+                        && e.PumpId == resolvedPumpId
+                        && (isIncomingParentSlave ? e.ReconciledToPumpId != null : e.ReconciledToPumpId == null)
+                        && e.DsmName.Trim().ToLower() == resolvedDsmName.ToLower());
+
+                if (existingDsm != null)
+                {
+                    var existingDsmMap = await context.SyncIdMappings
+                        .FirstOrDefaultAsync(m => m.TableName == "DsmEntries" && m.LocalId == existingDsm.DsmEntryId && m.RemoteGuid != parentGuid);
+                    if (existingDsmMap != null)
+                    {
+                        _logger.Warning("Refusing on-demand DsmEntries natural-key adoption for SyncGuid={Guid}: LocalId={LocalId} already mapped to {ExistingGuid}.",
+                            parentGuid, existingDsm.DsmEntryId, existingDsmMap.RemoteGuid);
+                        return null;
+                    }
+
+                    if (!guidToLocal.ContainsKey("DsmEntries"))
+                        guidToLocal["DsmEntries"] = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+                    guidToLocal["DsmEntries"][parentGuid] = existingDsm.DsmEntryId;
+
+                    var existingRemoteMap = await context.SyncIdMappings
+                        .FirstOrDefaultAsync(m => m.TableName == "DsmEntries" && m.RemoteGuid == parentGuid);
+                    if (existingRemoteMap == null)
+                    {
+                        context.SyncIdMappings.Add(new SyncIdMapping
+                        {
+                            TableName = "DsmEntries",
+                            RemoteGuid = parentGuid,
+                            LocalId = existingDsm.DsmEntryId,
+                            StationId = !string.IsNullOrWhiteSpace(settings.StationId) ? settings.StationId.Trim() : null
+                        });
+                        await context.SaveChangesAsync();
+                    }
+
+                    return existingDsm.DsmEntryId;
                 }
             }
 
@@ -6605,7 +10789,17 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                         var targetType = Nullable.GetUnderlyingType(prop.ClrType) ?? prop.ClrType;
                         object? converted;
                         if (targetType == typeof(DateTime))
-                            converted = SyncTimestampHelper.ParseForPull(parentEntityType.ClrType, prop.Name, val);
+                        {
+                            if (SyncTimestampHelper.IsServerUtcWithoutOffsetColumn(parentEntityType.ClrType, prop.Name))
+                            {
+                                TryGetDictValue(pDict, "updated_at", out var pRemoteUpdatedAt);
+                                converted = SyncTimestampHelper.ParseAuthorityTimestampForPull(parentEntityType.ClrType, prop.Name, val, pRemoteUpdatedAt);
+                            }
+                            else
+                            {
+                                converted = SyncTimestampHelper.ParseForPull(parentEntityType.ClrType, prop.Name, val);
+                            }
+                        }
                         else if (targetType == typeof(Guid))
                             converted = Guid.Parse(val.ToString()!);
                         else if (targetType.IsEnum)
@@ -6639,6 +10833,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         }
         catch (Exception ex)
         {
+            DetachPendingEntityChanges(context);
             _logger.Error(ex, "Failed to on-demand import parent {ParentTable} SyncGuid={Guid}", parentTableName, parentGuid);
             return null;
         }
@@ -6730,6 +10925,42 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                     return canonicalGuid;
                 }
                 newGuid = canonicalGuid;
+            }
+        }
+        else if (tableName == "CashDenominations")
+        {
+            var cash = await context.CashDenominations.FindAsync(localId);
+            if (cash != null && cash.DsmEntryId > 0 && !string.IsNullOrWhiteSpace(cash.CashType))
+            {
+                var stationNormCash = (settings.StationId ?? string.Empty).Trim();
+                var cashKey = $"Sync.CashGuid.{stationNormCash}.{cash.DsmEntryId}.{cash.CashType.Trim().ToUpperInvariant()}";
+                var existingMeta = context.AppMeta.Local.FirstOrDefault(m => m.Key == cashKey)
+                    ?? await context.AppMeta.FirstOrDefaultAsync(m => m.Key == cashKey);
+
+                if (existingMeta != null && Guid.TryParse(existingMeta.Value?.Trim(), out _))
+                {
+                    var candidateGuid = existingMeta.Value.Trim();
+                    bool mappedElsewhere = await context.SyncIdMappings.AnyAsync(m =>
+                        m.TableName == "CashDenominations" &&
+                        m.RemoteGuid == candidateGuid &&
+                        m.LocalId != localId &&
+                        (string.IsNullOrEmpty(stationNormCash) || string.IsNullOrEmpty(m.StationId) || m.StationId == stationNormCash));
+                    if (!mappedElsewhere)
+                    {
+                        newGuid = candidateGuid;
+                        _logger.Information("Reusing preserved CashDenomination SyncGuid {Guid} for DsmEntryId={DsmId}, CashType={CashType} (LocalId={LocalId})",
+                            newGuid, cash.DsmEntryId, cash.CashType, localId);
+                    }
+                }
+
+                if (existingMeta != null)
+                {
+                    existingMeta.Value = newGuid;
+                }
+                else
+                {
+                    context.AppMeta.Add(new AppMeta { Key = cashKey, Value = newGuid });
+                }
             }
         }
 
@@ -6832,6 +11063,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             if (tableName == "DsmPumpAssignments" && property.Name == "CompletedDate") continue;
             if (tableName == "DsmPersonalDebtorRepayments" && (property.Name == "CardBatch" || property.Name == "CardTid")) continue;
 
+            if (tableName == "DsmUsers" && (property.Name == nameof(DsmUser.LocalPasswordHash) ||
+                                            property.Name == nameof(DsmUser.PendingSyncPasswordProtected) ||
+                                            property.Name == nameof(DsmUser.IsCloudAuthSynced))) continue;
+
             var propVal = entry.Property(property.Name).CurrentValue;
             if (propVal is DateTime dtVal)
             {
@@ -6852,7 +11087,25 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         CurrentStatus.IsConnected = connected;
         CurrentStatus.StatusMessage = message;
 
-        _logger.Information("Sync Status: {StatusMessage} | Pending: {PendingRecords} | Last Sync: {LastSyncTime}", message, pending, lastSync);
+        EmitStatusChangedIfDistinct(lastSync, pending, connected, message, logStatus: true);
+    }
+
+    private void EmitStatusChangedIfDistinct(DateTime lastSync, int pending, bool connected, string message, bool logStatus)
+    {
+        var key = (lastSync, pending, connected, message ?? string.Empty);
+        lock (_statusEmitLock)
+        {
+            if (_lastEmittedStatusKey.HasValue && _lastEmittedStatusKey.Value.Equals(key))
+            {
+                return;
+            }
+            _lastEmittedStatusKey = key;
+        }
+
+        if (logStatus)
+        {
+            _logger.Information("Sync Status: {StatusMessage} | Pending: {PendingRecords} | Last Sync: {LastSyncTime}", message, pending, lastSync);
+        }
         SyncStatusChanged?.Invoke(CurrentStatus);
     }
 

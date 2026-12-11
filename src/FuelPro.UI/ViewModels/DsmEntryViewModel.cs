@@ -66,6 +66,7 @@ public partial class DebitRow : ObservableObject
     public Action? OnRowChanged { get; set; }
     private readonly IEnumerable<Creditor> _creditors;
 
+    [ObservableProperty] private int _debitId;
     [ObservableProperty] private string _debtorName = "";
     [ObservableProperty] private string? _chequeNo;
     [ObservableProperty] private double? _amount;
@@ -132,6 +133,7 @@ public partial class ExpenseRow : ObservableObject
 {
     public Action? OnRowChanged { get; set; }
 
+    [ObservableProperty] private int _expenseId;
     [ObservableProperty] private string _description = "";
     [ObservableProperty] private double? _amount;
 
@@ -143,6 +145,8 @@ public partial class KhandharePetroleumRow : ObservableObject
 {
     public Action? OnRowChanged { get; set; }
 
+    [ObservableProperty] private int _id;
+    [ObservableProperty] private string _syncGuid = "";
     [ObservableProperty] private string _name = "";
     [ObservableProperty] private string _vehicleNumber = "";
     [ObservableProperty] private string _slipNumber = "";
@@ -158,6 +162,8 @@ public partial class QrPaymentRow : ObservableObject
 {
     public Action? OnRowChanged { get; set; }
 
+    [ObservableProperty] private int _id;
+    [ObservableProperty] private string _syncGuid = "";
     [ObservableProperty] private string _targetDsmName = "";
     [ObservableProperty] private double? _amount;
     [ObservableProperty] private string? _tid;
@@ -365,6 +371,7 @@ public partial class DynamicCollectionEntryRow : ObservableObject
 
 public partial class DsmOtpTransactionRow : ObservableObject
 {
+    [ObservableProperty] private string _transactionId = Guid.NewGuid().ToString("D");
     [ObservableProperty] private string _collectionTypeCode = "CREDIT_CARD";
     [ObservableProperty] private string _slot = "General";
     [ObservableProperty] private double _amount;
@@ -419,6 +426,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     private readonly IAgsImportRepository _agsImportRepository;
     private readonly ICollectionTypeService _collectionTypeService;
     private readonly IFeatureToggleService _featureToggleService;
+    private readonly AuthService? _authService;
+    private readonly IComputerCapabilityService? _capabilityService;
+    private Action? _capabilityChangedHandler;
+    private readonly Dictionary<int, double> _originalEntryOpeningReadings = new();
     private readonly DispatcherTimer _autoSaveTimer;
     private readonly PrintService _printService;
     private readonly ICreditorRepaymentRepository? _repaymentRepo;
@@ -465,6 +476,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _isSaved;
     [ObservableProperty] private bool _isDirty;
     [ObservableProperty] private bool _isSaveOutcomeUncertain;
+    public Action? FlushPendingUiEditsAction { get; set; }
     public bool IsNotSaving => !IsSaving;
     public bool CanSaveCurrentEntry => !IsSaving && !IsSaveOutcomeUncertain && (!IsSaved || IsDirty);
 
@@ -826,6 +838,19 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     public bool ShowCash1ScalarField => !ShowCash1DenominationFields;
     public bool IsCash2DenominationsEnabled => (_featureToggleService?.IsFeatureEnabled("Operations_Cash2", true) ?? true) && (_featureToggleService?.IsFeatureEnabled("Operations_Cash2Denominations", true) ?? true);
 
+    public bool IsWorkstationReadOnly => _capabilityService?.IsReadOnlyWorkstation ?? false;
+    public bool CanModifyWorkstationData => _capabilityService?.CanModifyOperationalData ?? true;
+    public string WorkstationCapabilityBanner => _capabilityService?.CapabilityBannerMessage ?? string.Empty;
+
+    public bool CanEditOpeningReadings =>
+        !IsWorkstationReadOnly &&
+        (_authService?.CurrentUser == null
+        || _authService.IsDeveloper
+        || _authService.IsOwner
+        || (_featureToggleService?.IsFeatureEnabled("Operations_AllowManagerEditOpeningReadings", false) ?? false));
+
+    public bool IsOpeningReadingReadOnly => !CanEditOpeningReadings;
+
     public ObservableCollection<DsmOtpTransactionRow> OtpTransactions { get; } = new();
     public ObservableCollection<string> AvailableOtpCollectionTypes { get; } = new();
     public string[] AvailableOtpSlots { get; } = { "Morning", "Day", "Night", "General" };
@@ -1093,68 +1118,123 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         OnTidTransactionsChanged();
     }
 
+    private readonly HashSet<string> _tidOwnedStandardCodes = new(StringComparer.OrdinalIgnoreCase);
+
     [RelayCommand]
     public void RemoveTidTransaction(DsmTidTransactionRow? row)
     {
         if (row != null && TidTransactions.Contains(row))
         {
             TidTransactions.Remove(row);
-            var norm = PaymentCollection.NormalizeCollectionTypeCode(row.CollectionTypeCode);
-            if (!TidTransactions.Any(t => PaymentCollection.NormalizeCollectionTypeCode(t.CollectionTypeCode) == norm))
-            {
-                if (norm == "PHONEPE") { PhonePeMorning = null; PhonePeNight = null; }
-                else if (norm == "PETROCARD") { PetroCardMorning = null; PetroCardNight = null; }
-            }
             OnTidTransactionsChanged();
         }
     }
 
     public void OnTidTransactionsChanged()
     {
-        var phTxs = TidTransactions.Where(t => PaymentCollection.NormalizeCollectionTypeCode(t.CollectionTypeCode) == "PHONEPE").ToList();
-        var pcTxs = TidTransactions.Where(t => PaymentCollection.NormalizeCollectionTypeCode(t.CollectionTypeCode) == "PETROCARD").ToList();
-
-        if (!_isHydratingEntry)
-        {
-            if (phTxs.Count > 0)
-            {
-                if (IsDayShift) PhonePeMorning = phTxs.Sum(t => t.Amount);
-                else
-                {
-                    var morningAmt = phTxs.Where(t => t.Slot != "Night").Sum(t => t.Amount);
-                    var nightAmt = phTxs.Where(t => t.Slot == "Night").Sum(t => t.Amount);
-                    PhonePeMorning = morningAmt > 0 ? morningAmt : (double?)null;
-                    if (IsNightShift) PhonePeNight = nightAmt > 0 ? nightAmt : (double?)null;
-                }
-            }
-
-            if (pcTxs.Count > 0)
-            {
-                if (IsDayShift) PetroCardMorning = pcTxs.Sum(t => t.Amount);
-                else
-                {
-                    var morningAmt = pcTxs.Where(t => t.Slot != "Night").Sum(t => t.Amount);
-                    var nightAmt = pcTxs.Where(t => t.Slot == "Night").Sum(t => t.Amount);
-                    PetroCardMorning = morningAmt > 0 ? morningAmt : (double?)null;
-                    if (IsNightShift) PetroCardNight = nightAmt > 0 ? nightAmt : (double?)null;
-                }
-            }
-        }
+        SyncStandardTidScalarsFromRows();
 
         foreach (var dynRow in DynamicCollections)
         {
-            if (dynRow.HasTidBatch)
+            var matching = TidTransactions
+                .Where(t => string.Equals(PaymentCollection.NormalizeCollectionTypeCode(t.CollectionTypeCode),
+                                          PaymentCollection.NormalizeCollectionTypeCode(dynRow.Code),
+                                          StringComparison.OrdinalIgnoreCase))
+                .ToList();
+            if (dynRow.HasTidBatch || matching.Count > 0 || dynRow.TidAmount > 0)
             {
-                var matching = TidTransactions
-                    .Where(t => string.Equals(PaymentCollection.NormalizeCollectionTypeCode(t.CollectionTypeCode), 
-                                              PaymentCollection.NormalizeCollectionTypeCode(dynRow.Code), 
-                                              StringComparison.OrdinalIgnoreCase))
-                    .ToList();
                 dynRow.TidAmount = matching.Sum(t => t.Amount);
                 dynRow.RecalculateTotal();
             }
         }
         RecalculateAll();
+    }
+
+    private void SyncStandardTidScalarsFromRows()
+    {
+        var standardCodes = new[] { "PHONEPE", "PETROCARD", "CREDIT_CARD" };
+        foreach (var code in standardCodes)
+        {
+            var txs = TidTransactions
+                .Where(t => PaymentCollection.NormalizeCollectionTypeCode(t.CollectionTypeCode) == code)
+                .ToList();
+
+            if (txs.Count > 0)
+            {
+                _tidOwnedStandardCodes.Add(code);
+                if (_isHydratingEntry) continue;
+
+                var (morningAmt, nightAmt) = ComputeSlotAmountsForUi(txs);
+                SetStandardScalarAmounts(code, morningAmt, nightAmt);
+            }
+            else if (!_isHydratingEntry && _tidOwnedStandardCodes.Remove(code))
+            {
+                SetStandardScalarAmounts(code, null, null, clearTidBatch: true);
+            }
+        }
+    }
+
+    private (double? Morning, double? Night) ComputeSlotAmountsForUi(List<DsmTidTransactionRow> txs)
+    {
+        if (IsDayShift)
+        {
+            var sum = txs.Sum(t => t.Amount);
+            return (sum > 0 ? sum : (double?)null, null);
+        }
+
+        var morningAmt = txs.Where(t => t.Slot != "Night").Sum(t => t.Amount);
+        var nightAmt = txs.Where(t => t.Slot == "Night").Sum(t => t.Amount);
+        return (morningAmt > 0 ? morningAmt : (double?)null,
+                IsNightShift && nightAmt > 0 ? nightAmt : (double?)null);
+    }
+
+    private void SetStandardScalarAmounts(string code, double? morningAmt, double? nightAmt, bool clearTidBatch = false)
+    {
+        switch (code)
+        {
+            case "PHONEPE":
+                PhonePeMorning = morningAmt;
+                if (clearTidBatch || IsNightShift) PhonePeNight = nightAmt;
+                if (clearTidBatch)
+                {
+                    PhonePeTid = PhonePeBatch = null;
+                    PhonePeTidMorning = PhonePeBatchMorning = PhonePeTidNight = PhonePeBatchNight = null;
+                }
+                break;
+            case "PETROCARD":
+                PetroCardMorning = morningAmt;
+                if (clearTidBatch || IsNightShift) PetroCardNight = nightAmt;
+                if (clearTidBatch)
+                {
+                    PetroCardTid = PetroCardBatch = null;
+                    PetroCardTidMorning = PetroCardBatchMorning = PetroCardTidNight = PetroCardBatchNight = null;
+                }
+                break;
+            case "CREDIT_CARD":
+                CreditCardMorning = morningAmt;
+                if (clearTidBatch || IsNightShift) CreditCardNight = nightAmt;
+                if (clearTidBatch)
+                {
+                    CardTid = CardBatch = null;
+                    CreditCardTidMorning = CreditCardBatchMorning = CreditCardTidNight = CreditCardBatchNight = null;
+                }
+                break;
+        }
+    }
+
+    private (double? Morning, double? Day, double? Night, string? Tid, string? Batch) ComputeSlotTidSummary(string code, bool isDay, bool isC)
+    {
+        var txs = TidTransactions
+            .Where(t => PaymentCollection.NormalizeCollectionTypeCode(t.CollectionTypeCode) == code)
+            .ToList();
+        if (txs.Count == 0) return (null, null, null, null, null);
+
+        double morning = isDay ? 0 : (isC ? 0 : txs.Where(t => t.Slot != "Night").Sum(t => t.Amount));
+        double day = isDay ? txs.Sum(t => t.Amount) : 0;
+        double night = isC ? txs.Sum(t => t.Amount) : (isDay ? 0 : txs.Where(t => t.Slot == "Night").Sum(t => t.Amount));
+        string? tid = txs.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.Tid))?.Tid;
+        string? batch = txs.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.Batch))?.Batch;
+        return (morning, day, night, tid, batch);
     }
 
     public (string? tid, string? batch) GetSharedTidBatch(string? typeCode, string? slot)
@@ -1290,6 +1370,34 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 _creditorRepo = services.GetService<ICreditorRepository>();
                 _collectionTypeService = services.GetService<ICollectionTypeService>()!;
                 _featureToggleService = services.GetService<IFeatureToggleService>()!;
+                _authService = services.GetService<AuthService>();
+                _capabilityService = services.GetService<IComputerCapabilityService>();
+                if (_capabilityService != null)
+                {
+                    _capabilityChangedHandler = () =>
+                    {
+                        void ApplyCapabilityChange()
+                        {
+                            OnPropertyChanged(nameof(IsWorkstationReadOnly));
+                            OnPropertyChanged(nameof(CanModifyWorkstationData));
+                            OnPropertyChanged(nameof(WorkstationCapabilityBanner));
+                            OnPropertyChanged(nameof(CanEditOpeningReadings));
+                            OnPropertyChanged(nameof(IsOpeningReadingReadOnly));
+                            SaveEntryCommand.NotifyCanExecuteChanged();
+                        }
+
+                        var dispatcher = Application.Current?.Dispatcher;
+                        if (dispatcher != null && !dispatcher.CheckAccess())
+                        {
+                            dispatcher.BeginInvoke(ApplyCapabilityChange);
+                        }
+                        else
+                        {
+                            ApplyCapabilityChange();
+                        }
+                    };
+                    _capabilityService.CapabilityChanged += _capabilityChangedHandler;
+                }
                 _stationConfigService = services.GetService<IStationConfigurationService>()!;
                 _shiftCycleService = services.GetService<IShiftCycleService>() ?? new ShiftCycleService();
                 _printService = services.GetService<PrintService>();
@@ -1329,6 +1437,8 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(ShowCash1DenominationFields));
                 OnPropertyChanged(nameof(ShowCash1ScalarField));
                 OnPropertyChanged(nameof(IsCash2DenominationsEnabled));
+                OnPropertyChanged(nameof(CanEditOpeningReadings));
+                OnPropertyChanged(nameof(IsOpeningReadingReadOnly));
                 OnPropertyChanged(nameof(IsCollectionReductionEnabled));
                 OnPropertyChanged(nameof(IsDebtorRepaymentEnabled));
                 _ = LoadDynamicCollectionTypesAsync();
@@ -1578,6 +1688,9 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
         // Populate pump options for default selected date
         ReloadPumpOptions();
+        var initTimings = ShiftCycleService.ResolveShiftDisplayTimings(SelectedShift, null, null, _featureToggleService);
+        StartTime = initTimings.StartTime;
+        EndTime = initTimings.EndTime;
 
         // Auto-save timer
         if (System.Windows.Application.Current != null)
@@ -2047,6 +2160,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                             var (sharedTid, sharedBatch) = GetSharedTidBatch(normType, slot);
                             OtpTransactions.Add(new DsmOtpTransactionRow
                             {
+                                TransactionId = string.IsNullOrWhiteSpace(item.TransactionId) ? Guid.NewGuid().ToString("D") : item.TransactionId,
                                 CollectionTypeCode = normType,
                                 Amount = item.Amount,
                                 Otp = item.Otp,
@@ -2085,6 +2199,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                                     Slot = slot,
                                     OnRowChanged = OnTidTransactionsChanged
                                 });
+                                if (normType is "PHONEPE" or "PETROCARD" or "CREDIT_CARD")
+                                {
+                                    _tidOwnedStandardCodes.Add(normType);
+                                }
                             }
                         }
                     }
@@ -2185,7 +2303,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             RefreshConnectablePumpOptions();
             if (!_isEditing)
             {
-                _ = HandlePumpSelectionAsync(value);
+                LastNozzleLoadTask = HandlePumpSelectionAsync(value);
             }
         }
     }
@@ -2292,7 +2410,13 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(PetroCardMorningBatchLabel));
         OnPropertyChanged(nameof(IsPetroCardNightTidVisible));
         _ = LoadDynamicCollectionTypesAsync();
-        if (!_isEditing) LoadNozzlesForPump();
+        if (!_isEditing)
+        {
+            var shiftTimings = ShiftCycleService.ResolveShiftDisplayTimings(value, null, null, _featureToggleService);
+            StartTime = shiftTimings.StartTime;
+            EndTime = shiftTimings.EndTime;
+            LoadNozzlesForPump();
+        }
     }
     partial void OnDsmNameChanged(string value)
     {
@@ -2300,6 +2424,54 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         UpdateDsmCumulativeSummary();
         UpdateDirtyState();
     }
+    /// <summary>
+    /// Toggles off the connected pump when the already-selected pump is clicked again in the dropdown.
+    /// </summary>
+    public void ToggleOrClearConnectedPump(PumpDisplayItem? clickedPump = null)
+    {
+        if (clickedPump == null || (SelectedConnectedPump != null && SelectedConnectedPump.PumpId == clickedPump.PumpId))
+        {
+            SelectedConnectedPump = null;
+            ActiveConnectedPumpIds = new List<int>();
+            RemoveDetachedConnectedPumpNozzles();
+            _ = RefreshConnectedPumpGrossSalesAsync();
+            RecalculateAll();
+            UpdateDirtyState();
+            OnPropertyChanged(nameof(ActiveConnectedPumpsDisplay));
+            OnPropertyChanged(nameof(CanSaveCurrentEntry));
+            SaveEntryCommand.NotifyCanExecuteChanged();
+        }
+        else
+        {
+            SelectedConnectedPump = clickedPump;
+        }
+    }
+
+    private void RemoveDetachedConnectedPumpNozzles()
+    {
+        if (SelectedPump == null) return;
+        var allowedPumps = new HashSet<int> { SelectedPump.PumpId };
+        if (ActiveConnectedPumpIds != null)
+        {
+            foreach (var cid in ActiveConnectedPumpIds)
+                allowedPumps.Add(cid);
+        }
+        if (SelectedConnectedPump != null)
+            allowedPumps.Add(SelectedConnectedPump.PumpId);
+
+        for (int i = NozzleReadings.Count - 1; i >= 0; i--)
+        {
+            int nrPumpId = PumpConfiguration.GetPumpIdForNozzle(NozzleReadings[i].NozzleNumber, SelectedDate);
+            if (nrPumpId > 0 && !allowedPumps.Contains(nrPumpId))
+            {
+                NozzleReadings.RemoveAt(i);
+            }
+        }
+    }
+
+    private long _nozzleLoadGeneration;
+    public Task LastNozzleLoadTask { get; private set; } = Task.CompletedTask;
+
     partial void OnSelectedConnectedPumpChanged(PumpDisplayItem? value)
     {
         if (value != null && SelectedPump != null && value.PumpId != SelectedPump.PumpId)
@@ -2309,41 +2481,86 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 ActiveConnectedPumpIds = new List<int> { value.PumpId };
             }
         }
-        else if (value == null && (ActiveConnectedPumpIds == null || ActiveConnectedPumpIds.Count <= 1))
+        else if (value == null)
         {
             ActiveConnectedPumpIds = new List<int>();
         }
+
+        if (!_isEditing)
+        {
+            if (value == null)
+            {
+                if (EditingEntryId.HasValue)
+                {
+                    RemoveDetachedConnectedPumpNozzles();
+                    RebuildTestingRowsForCurrentNozzles();
+                }
+                else
+                {
+                    LoadNozzlesForPump();
+                }
+            }
+            else
+            {
+                bool preserveRows = EditingEntryId.HasValue || HasActiveUnsavedEdits();
+                if (EditingEntryId.HasValue)
+                {
+                    RemoveDetachedConnectedPumpNozzles();
+                }
+                LastNozzleLoadTask = LoadNozzlesForPumpAsync(preserveExistingRows: preserveRows);
+            }
+        }
         _ = RefreshConnectedPumpGrossSalesAsync();
-        if (!_isEditing) LoadNozzlesForPump();
+        OnPropertyChanged(nameof(ActiveConnectedPumpsDisplay));
+        UpdateDirtyState();
+        OnPropertyChanged(nameof(CanSaveCurrentEntry));
+        SaveEntryCommand.NotifyCanExecuteChanged();
+    }
+
+    private void RebuildTestingRowsForCurrentNozzles()
+    {
+        double hsdRate = 0, msIRate = 0, msIIRate = 0, cngRate = 0;
+        foreach (var n in NozzleReadings)
+        {
+            if (n.Rate is double rVal && rVal > 0)
+            {
+                var ft = PumpConfiguration.GetFuelType(n.PumpId > 0 ? n.PumpId : (SelectedPump?.PumpId ?? 1), n.NozzleNumber, SelectedDate);
+                if (ft == FuelType.HSD && hsdRate <= 0) hsdRate = rVal;
+                else if (ft == FuelType.MS_I && msIRate <= 0) msIRate = rVal;
+                else if (ft == FuelType.MS_II && msIIRate <= 0) msIIRate = rVal;
+                else if (ft == FuelType.CNG && cngRate <= 0) cngRate = rVal;
+            }
+        }
+        RebuildTestingRows(hsdRate, msIRate, msIIRate, cngRate);
+        RecalculateAll();
     }
 
     private void LoadNozzlesForPump()
     {
-        _ = LoadNozzlesForPumpAsync();
+        LastNozzleLoadTask = LoadNozzlesForPumpAsync();
     }
 
-    private async Task LoadNozzlesForPumpAsync()
+    public Task LoadNozzlesForPumpAsync() => LoadNozzlesForPumpAsync(preserveExistingRows: false);
+
+    private async Task LoadNozzlesForPumpAsync(bool preserveExistingRows)
     {
+        var generation = System.Threading.Interlocked.Increment(ref _nozzleLoadGeneration);
+
         if (!_isEditing && SelectedPump != null && (ActiveConnectedPumpIds == null || ActiveConnectedPumpIds.Count == 0))
         {
             await ResolveActiveConnectionGroupAsync();
-        }
-
-        // Capture entered values to restore later only when active unsaved user edits exist
-        var tempReadings = new Dictionary<int, (double? Opening, double? Closing, double? Rate, bool Override)>();
-        bool preserveCurrentEdits = !_isEditing && HasActiveUnsavedEdits();
-        if (preserveCurrentEdits)
-        {
-            foreach (var r in NozzleReadings)
+            if (generation != System.Threading.Volatile.Read(ref _nozzleLoadGeneration))
             {
-                tempReadings[r.NozzleNumber] = (r.OpeningReading, r.ClosingReading, r.Rate, r.IsManualOpeningOverride);
+                return;
             }
         }
 
-        _autoFilledAgsClosingReadings.Clear();
-        NozzleReadings.Clear();
-        OpeningWarnings.Clear();
-        if (SelectedPump == null) return;
+        if (SelectedPump == null)
+        {
+            NozzleReadings.Clear();
+            OpeningWarnings.Clear();
+            return;
+        }
 
         var effectivePumps = new List<int> { SelectedPump.PumpId };
         if (ActiveConnectedPumpIds != null && ActiveConnectedPumpIds.Count > 0)
@@ -2365,6 +2582,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
         var (hsdRate, msIRate, msIIRate, cngRate) = await _dsmService.GetCurrentRatesAsync();
         var ratesMap = await _dsmService.GetFuelRatesMapAsync();
+        if (generation != System.Threading.Volatile.Read(ref _nozzleLoadGeneration))
+        {
+            return;
+        }
         
         // Fetch previous shift closings for all effective pumps in group
         var allPreviousClosings = new Dictionary<int, double>();
@@ -2378,6 +2599,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                     allPreviousClosings[kvp.Key] = kvp.Value;
                 }
             }
+        }
+        if (generation != System.Threading.Volatile.Read(ref _nozzleLoadGeneration))
+        {
+            return;
         }
 
         // Also inspect the current operational shift for earlier completed/approved entries
@@ -2435,6 +2660,27 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         var previousAgsClosings = previousShiftImport?.NozzleReadings
             .ToDictionary(r => r.NozzleNumber, r => r.ClosingReading)
             ?? new Dictionary<int, double>();
+
+        if (generation != System.Threading.Volatile.Read(ref _nozzleLoadGeneration))
+        {
+            return;
+        }
+
+        // Capture entered/existing values only right before atomic collection rebuild
+        var tempReadings = new Dictionary<int, (double? Opening, double? Closing, double? Rate, bool Override)>();
+        bool preserveCurrentEdits = preserveExistingRows || (!_isEditing && HasActiveUnsavedEdits());
+        if (preserveCurrentEdits)
+        {
+            foreach (var r in NozzleReadings)
+            {
+                tempReadings[r.NozzleNumber] = (r.OpeningReading, r.ClosingReading, r.Rate, r.IsManualOpeningOverride);
+            }
+        }
+
+        _autoFilledAgsClosingReadings.Clear();
+        _originalEntryOpeningReadings.Clear();
+        NozzleReadings.Clear();
+        OpeningWarnings.Clear();
 
         var currentShiftAutoFilledCount = 0;
         foreach (var n in nozzles)
@@ -2494,7 +2740,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             // Restore temp reading if available
             if (tempReadings.TryGetValue(n, out var temp))
             {
-                if (temp.Override && temp.Opening.HasValue) openingReading = temp.Opening;
+                if ((preserveExistingRows || temp.Override) && temp.Opening.HasValue)
+                {
+                    openingReading = temp.Opening;
+                }
                 if (temp.Closing.HasValue) closingReading = temp.Closing;
                 if (temp.Rate.HasValue) rate = temp.Rate.Value;
             }
@@ -2719,7 +2968,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         TestingRows.Clear();
         foreach (var nozzle in NozzleReadings)
         {
-            var tank = FuelPro.Core.Common.PumpConfiguration.GetTankName(SelectedPump?.PumpId ?? 1, nozzle.NozzleNumber, SelectedDate);
+            var tank = FuelPro.Core.Common.PumpConfiguration.GetTankName(nozzle.PumpId > 0 ? nozzle.PumpId : (SelectedPump?.PumpId ?? 1), nozzle.NozzleNumber, SelectedDate);
             if (!FuelPro.Core.Common.PumpConfiguration.IsTestingEnabledForTank(tank))
             {
                 continue;
@@ -3196,12 +3445,56 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
           .Append(c.Coins ?? 0).Append(';');
     }
 
-    private bool CanSaveEntry() => !IsSaving && !IsSaveOutcomeUncertain && (!IsSaved || IsDirty);
+    private bool CanSaveEntry() => !IsWorkstationReadOnly && !IsSaving && !IsSaveOutcomeUncertain && (!IsSaved || IsDirty);
+
+    [RelayCommand]
+    private async Task RecoverSaveOutcomeAsync()
+    {
+        if (IsSaving) return;
+        IsSaveOutcomeUncertain = false;
+
+        try
+        {
+            await LoadShiftEntriesAsync();
+            if (SelectedPump != null && !string.IsNullOrWhiteSpace(DsmName))
+            {
+                var cleanDsm = DsmName.Trim();
+                var match = ShiftEntries.FirstOrDefault(e =>
+                    e.PumpId == SelectedPump.PumpId &&
+                    string.Equals((e.DsmName ?? string.Empty).Trim(), cleanDsm, StringComparison.OrdinalIgnoreCase));
+                if (match != null)
+                {
+                    EditingEntryId = match.DsmEntryId;
+                    IsSaved = true;
+                    IsDirty = false;
+                    _savedFormSnapshot = CaptureFormSnapshot();
+                    StatusMessage = $"✅ Verified saved entry #{match.DsmEntryId} in local database.";
+                    return;
+                }
+            }
+
+            IsSaved = false;
+            IsDirty = true;
+            UpdateDirtyState();
+            StatusMessage = "ℹ️ No duplicate saved entry found locally. Save is unlocked — click Save again.";
+        }
+        catch (Exception ex)
+        {
+            StatusMessage = $"⚠️ Save unlocked for retry (verification note: {ex.Message}).";
+        }
+        finally
+        {
+            OnPropertyChanged(nameof(CanSaveCurrentEntry));
+            SaveEntryCommand.NotifyCanExecuteChanged();
+        }
+    }
 
     [RelayCommand(CanExecute = nameof(CanSaveEntry), AllowConcurrentExecutions = false)]
     private async Task SaveEntryAsync()
     {
         if (IsSaving || IsSaveOutcomeUncertain) return;
+
+        FlushPendingUiEditsAction?.Invoke();
 
         IsSaving = true;
         StatusMessage = "Saving...";
@@ -3213,7 +3506,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             {
                 ValidationSummary = string.Join(Environment.NewLine, validationErrors);
                 StatusMessage = $"❌ Validation failed.{Environment.NewLine}{ValidationSummary}";
-                MessageBox.Show(ValidationSummary, "Validation Summary", MessageBoxButton.OK, MessageBoxImage.Warning);
+                if (!string.Equals(Environment.GetEnvironmentVariable("FUELPRO_ENV"), "TEST", StringComparison.OrdinalIgnoreCase))
+                {
+                    MessageBox.Show(ValidationSummary, "Validation Summary", MessageBoxButton.OK, MessageBoxImage.Warning);
+                }
                 return;
             }
             var nozzleModels = NozzleReadings.Select(n => new NozzleReading
@@ -3223,26 +3519,17 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 OpeningReading = n.OpeningReading ?? 0,
                 ClosingReading = n.ClosingReading ?? 0,
                 Rate = n.Rate ?? 0,
-                IsManualOpeningOverride = n.IsManualOpeningOverride
+                IsManualOpeningOverride = (EditingEntryId.HasValue && EditingEntryId.Value > 0 && _originalEntryOpeningReadings.TryGetValue(n.NozzleNumber, out var origOpen))
+                    ? Math.Abs((n.OpeningReading ?? 0) - origOpen) > 0.0001
+                    : n.IsManualOpeningOverride
             }).ToList();
 
             var shiftNorm = _shiftCycleService.NormalizeShiftType(SelectedShift);
             var isDay = shiftNorm == "B";
             var isC = shiftNorm == "C";
-            var phTxs = TidTransactions.Where(t => PaymentCollection.NormalizeCollectionTypeCode(t.CollectionTypeCode) == "PHONEPE").ToList();
-            var pcTxs = TidTransactions.Where(t => PaymentCollection.NormalizeCollectionTypeCode(t.CollectionTypeCode) == "PETROCARD").ToList();
-
-            double? tidPhonePeMorning = phTxs.Count > 0 ? (isDay ? 0 : (isC ? 0 : phTxs.Where(t => t.Slot != "Night").Sum(t => t.Amount))) : null;
-            double? tidPhonePeDay = phTxs.Count > 0 ? (isDay ? phTxs.Sum(t => t.Amount) : 0) : null;
-            double? tidPhonePeNight = phTxs.Count > 0 ? (isC ? phTxs.Sum(t => t.Amount) : (isDay ? 0 : phTxs.Where(t => t.Slot == "Night").Sum(t => t.Amount))) : null;
-            string? tidPhonePeTid = phTxs.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.Tid))?.Tid;
-            string? tidPhonePeBatch = phTxs.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.Batch))?.Batch;
-
-            double? tidPetroMorning = pcTxs.Count > 0 ? (isDay ? 0 : (isC ? 0 : pcTxs.Where(t => t.Slot != "Night").Sum(t => t.Amount))) : null;
-            double? tidPetroDay = pcTxs.Count > 0 ? (isDay ? pcTxs.Sum(t => t.Amount) : 0) : null;
-            double? tidPetroNight = pcTxs.Count > 0 ? (isC ? pcTxs.Sum(t => t.Amount) : (isDay ? 0 : pcTxs.Where(t => t.Slot == "Night").Sum(t => t.Amount))) : null;
-            string? tidPetroTid = pcTxs.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.Tid))?.Tid;
-            string? tidPetroBatch = pcTxs.FirstOrDefault(t => !string.IsNullOrWhiteSpace(t.Batch))?.Batch;
+            var (tidPhonePeMorning, tidPhonePeDay, tidPhonePeNight, tidPhonePeTid, tidPhonePeBatch) = ComputeSlotTidSummary("PHONEPE", isDay, isC);
+            var (tidPetroMorning, tidPetroDay, tidPetroNight, tidPetroTid, tidPetroBatch) = ComputeSlotTidSummary("PETROCARD", isDay, isC);
+            var (tidCcMorning, tidCcDay, tidCcNight, tidCcTid, tidCcBatch) = ComputeSlotTidSummary("CREDIT_CARD", isDay, isC);
 
             var payment = new PaymentCollection
             {
@@ -3252,9 +3539,9 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 PhonePeMorning = tidPhonePeMorning ?? ((!isDay && !isC) ? (PhonePeMorning ?? 0) : 0),
                 PhonePeDay = tidPhonePeDay ?? (isDay ? (PhonePeMorning ?? 0) : 0),
                 PhonePeNight = tidPhonePeNight ?? (isC ? (PhonePeMorning ?? 0) : (PhonePeNight ?? 0)),
-                CreditCardMorning = (!isDay && !isC) ? (CreditCardMorning ?? 0) : 0,
-                CreditCardDay = isDay ? (CreditCardMorning ?? 0) : 0,
-                CreditCardNight = isC ? (CreditCardMorning ?? 0) : (CreditCardNight ?? 0),
+                CreditCardMorning = tidCcMorning ?? ((!isDay && !isC) ? (CreditCardMorning ?? 0) : 0),
+                CreditCardDay = tidCcDay ?? (isDay ? (CreditCardMorning ?? 0) : 0),
+                CreditCardNight = tidCcNight ?? (isC ? (CreditCardMorning ?? 0) : (CreditCardNight ?? 0)),
                 PetroCardMorning = tidPetroMorning ?? ((!isDay && !isC) ? (PetroCardMorning ?? 0) : 0),
                 PetroCardDay = tidPetroDay ?? (isDay ? (PetroCardMorning ?? 0) : 0),
                 PetroCardNight = tidPetroNight ?? (isC ? (PetroCardMorning ?? 0) : (PetroCardNight ?? 0)),
@@ -3262,8 +3549,8 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 CashDeposit = Cash1.TotalAmount,
                 CollectionReduction = CollectionReduction ?? 0,
                 CollectionReductionRemark = CollectionReductionRemark,
-                CardTid = isC ? (CreditCardTidNight ?? CreditCardTidMorning) : (isDay ? CreditCardTidMorning : (CreditCardTidMorning ?? CreditCardTidNight)),
-                CardBatch = isC ? (CreditCardBatchNight ?? CreditCardBatchMorning) : (isDay ? CreditCardBatchMorning : (CreditCardBatchMorning ?? CreditCardBatchNight)),
+                CardTid = tidCcTid ?? (isC ? (CreditCardTidNight ?? CreditCardTidMorning) : (isDay ? CreditCardTidMorning : (CreditCardTidMorning ?? CreditCardTidNight))),
+                CardBatch = tidCcBatch ?? (isC ? (CreditCardBatchNight ?? CreditCardBatchMorning) : (isDay ? CreditCardBatchMorning : (CreditCardBatchMorning ?? CreditCardBatchNight))),
                 PhonePeTid = tidPhonePeTid ?? (isC ? (PhonePeTidNight ?? PhonePeTidMorning) : (isDay ? PhonePeTidMorning : (PhonePeTidMorning ?? PhonePeTidNight))),
                 PhonePeBatch = tidPhonePeBatch ?? (isC ? (PhonePeBatchNight ?? PhonePeBatchMorning) : (isDay ? PhonePeBatchMorning : (PhonePeBatchMorning ?? PhonePeBatchNight))),
                 PetroCardTid = tidPetroTid ?? (isC ? (PetroCardTidNight ?? PetroCardTidMorning) : (isDay ? PetroCardTidMorning : (PetroCardTidMorning ?? PetroCardTidNight))),
@@ -3274,12 +3561,12 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 PhonePeBatchDay = isDay ? (tidPhonePeBatch ?? PhonePeBatchMorning) : null,
                 PhonePeTidNight = isC ? (tidPhonePeTid ?? PhonePeTidMorning) : (tidPhonePeTid ?? PhonePeTidNight),
                 PhonePeBatchNight = isC ? (tidPhonePeBatch ?? PhonePeBatchMorning) : (tidPhonePeBatch ?? PhonePeBatchNight),
-                CreditCardTidMorning = (!isDay && !isC) ? CreditCardTidMorning : null,
-                CreditCardBatchMorning = (!isDay && !isC) ? CreditCardBatchMorning : null,
-                CreditCardTidDay = isDay ? CreditCardTidMorning : null,
-                CreditCardBatchDay = isDay ? CreditCardBatchMorning : null,
-                CreditCardTidNight = isC ? CreditCardTidMorning : CreditCardTidNight,
-                CreditCardBatchNight = isC ? CreditCardBatchMorning : CreditCardBatchNight,
+                CreditCardTidMorning = tidCcTid ?? ((!isDay && !isC) ? CreditCardTidMorning : null),
+                CreditCardBatchMorning = tidCcBatch ?? ((!isDay && !isC) ? CreditCardBatchMorning : null),
+                CreditCardTidDay = isDay ? (tidCcTid ?? CreditCardTidMorning) : null,
+                CreditCardBatchDay = isDay ? (tidCcBatch ?? CreditCardBatchMorning) : null,
+                CreditCardTidNight = isC ? (tidCcTid ?? CreditCardTidMorning) : (tidCcTid ?? CreditCardTidNight),
+                CreditCardBatchNight = isC ? (tidCcBatch ?? CreditCardBatchMorning) : (tidCcBatch ?? CreditCardBatchNight),
                 PetroCardTidMorning = tidPetroTid ?? ((!isDay && !isC) ? PetroCardTidMorning : null),
                 PetroCardBatchMorning = tidPetroBatch ?? ((!isDay && !isC) ? PetroCardBatchMorning : null),
                 PetroCardTidDay = isDay ? (tidPetroTid ?? PetroCardTidMorning) : null,
@@ -3296,7 +3583,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                     var (sharedTid, sharedBatch) = GetSharedTidBatch(tx.CollectionTypeCode, tx.Slot);
                     payment.Items.Add(new PaymentCollectionItem
                     {
-                        TransactionId = Guid.NewGuid().ToString("D"),
+                        TransactionId = string.IsNullOrWhiteSpace(tx.TransactionId) ? Guid.NewGuid().ToString("D") : tx.TransactionId,
                         CollectionTypeCode = tx.CollectionTypeCode,
                         Amount = tx.Amount,
                         Tid = string.IsNullOrWhiteSpace(tx.Tid) ? sharedTid : tx.Tid,
@@ -3348,6 +3635,9 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 var normCode = PaymentCollection.NormalizeCollectionTypeCode(dyn.Code);
                 if (PaymentCollection.IsStandardCollectionCode(normCode)) continue;
 
+                // Itemized TID/OTP types are already represented by individual PaymentCollectionItems above.
+                if (dyn.HasTidBatch || dyn.TidAmount > 0 || dyn.OtpAmount > 0) continue;
+
                 double manualAmt = dyn.ManualAmount ?? ((dyn.Amount ?? 0) - dyn.TidAmount - dyn.OtpAmount);
                 if (manualAmt > 0 && !payment.Items.Any(i => string.Equals(PaymentCollection.NormalizeCollectionTypeCode(i.CollectionTypeCode), normCode, StringComparison.OrdinalIgnoreCase) && string.IsNullOrWhiteSpace(i.Tid) && string.IsNullOrWhiteSpace(i.Batch) && string.IsNullOrWhiteSpace(i.Otp)))
                 {
@@ -3382,9 +3672,11 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             var debitModels = Debits.Where(d => !string.IsNullOrWhiteSpace(d.DebtorName))
                 .Select(d => new DebitEntry 
                 { 
+                    DebitId = d.DebitId,
                     DebtorName = d.DebtorName, 
                     Amount = d.Amount ?? 0, 
                     ChequeNo = d.ChequeNo,
+                    SlipNumber = d.ChequeNo,
                     VehicleNumber = d.VehicleNumber,
                     PaymentMethod = string.IsNullOrEmpty(d.PaymentMethod) ? "Credit" : d.PaymentMethod
                 }).ToList();
@@ -3392,12 +3684,14 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             var testingModels = BuildTestingModels();
 
             var expenseModels = Expenses.Where(e => !string.IsNullOrWhiteSpace(e.Description))
-                .Select(e => new Expense { Description = e.Description, Amount = e.Amount ?? 0 }).ToList();
+                .Select(e => new Expense { ExpenseId = e.ExpenseId, Description = e.Description, Amount = e.Amount ?? 0 }).ToList();
 
             var kpModels = KhandharePetroleumEntries
                 .Where(kp => !string.IsNullOrWhiteSpace(kp.Name) || !string.IsNullOrWhiteSpace(kp.SlipNumber) || !string.IsNullOrWhiteSpace(kp.VehicleNumber) || (kp.Amount ?? 0) > 0)
                 .Select(kp => new KhandharePetroleumEntry
                 {
+                    Id = kp.Id,
+                    SyncGuid = string.IsNullOrWhiteSpace(kp.SyncGuid) ? Guid.NewGuid().ToString() : kp.SyncGuid,
                     Name = !string.IsNullOrWhiteSpace(kp.Name) ? kp.Name : (!string.IsNullOrWhiteSpace(kp.SlipNumber) ? $"Slip #{kp.SlipNumber}" : "Station Drawings"),
                     VehicleNumber = kp.VehicleNumber ?? "",
                     SlipNumber = kp.SlipNumber ?? "",
@@ -3408,6 +3702,8 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 .Where(q => (q.Amount ?? 0) > 0)
                 .Select(q => new DsmQrPaymentEntry
                 {
+                    Id = q.Id,
+                    SyncGuid = string.IsNullOrWhiteSpace(q.SyncGuid) ? Guid.NewGuid().ToString() : q.SyncGuid,
                     TargetDsmName = !string.IsNullOrWhiteSpace(q.TargetDsmName) ? q.TargetDsmName.Trim() : "General QR",
                     Amount = q.Amount ?? 0,
                     Tid = q.Tid,
@@ -3444,7 +3740,17 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             var syncCoordinator = App.Services?.GetService<FuelPro.Core.Services.ISyncSaveCoordinator>();
             if (syncCoordinator != null)
             {
-                outerSaveScope = await syncCoordinator.BeginSaveScopeAsync();
+                try
+                {
+                    outerSaveScope = await syncCoordinator.BeginSaveScopeAsync(default, preemptInFlightSyncHttp: true);
+                }
+                catch (TimeoutException tex)
+                {
+                    // No database write was attempted yet, so do not lock out Save as a potential duplicate.
+                    IsSaveOutcomeUncertain = false;
+                    StatusMessage = $"⚠️ Background sync is still busy ({tex.Message}). Please click Save again in a moment.";
+                    return;
+                }
             }
 
             double settledRepaymentsAmt = ComputeSettledDebtorRepayments();
@@ -3498,6 +3804,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
                 StatusMessage = "✅ DSM Entry saved successfully!";
                 _draftService?.ClearDraft();
+                RecalculateAll();
                 await LoadShiftEntriesAsync();
 
                 IsSaveOutcomeUncertain = false;
@@ -3535,7 +3842,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         catch (Exception ex)
         {
             IsSaveOutcomeUncertain = true;
-            StatusMessage = $"❌ Save outcome is unconfirmed ({ex.Message}). Save is disabled to prevent duplicate entries. Please verify Shift Entries or reload this shift before retrying.";
+            StatusMessage = $"⚠️ Save outcome unconfirmed ({ex.Message}). Click 'Verify & Retry Save' to check local DB and unlock Save.";
         }
         finally
         {
@@ -3729,8 +4036,9 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         IsDirty = false;
         IsSaveOutcomeUncertain = false;
         _savedFormSnapshot = null;
-        StartTime = "08:00 AM";
-        EndTime = "08:00 PM";
+        var clearTimings = ShiftCycleService.ResolveShiftDisplayTimings(SelectedShift, null, null, _featureToggleService);
+        StartTime = clearTimings.StartTime;
+        EndTime = clearTimings.EndTime;
         PhonePeCardMorning = PhonePeCardNight = null;
         PhonePeMorning = PhonePeNight = null;
         CreditCardMorning = CreditCardNight = null;
@@ -3759,6 +4067,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasSettledDebtorRepayments));
         OtpTransactions.Clear();
         OnOtpTransactionsChanged();
+        _tidOwnedStandardCodes.Clear();
         TidTransactions.Clear();
         OnTidTransactionsChanged();
         foreach (var row in DynamicCollections)
@@ -3783,6 +4092,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         RefreshAvailableTidCollectionTypes();
         RefreshAvailableOtpCollectionTypes();
         _autoFilledAgsClosingReadings.Clear();
+        _originalEntryOpeningReadings.Clear();
         NozzleReadings.Clear();
         FuelTypeSummaries.Clear();
         ValidationSummary = "";
@@ -3806,8 +4116,6 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         {
             EditingEntryId = entry.DsmEntryId;
             DsmName = entry.DsmName;
-            StartTime = string.IsNullOrEmpty(entry.StartTime) ? "08:00 AM" : entry.StartTime;
-            EndTime = string.IsNullOrEmpty(entry.EndTime) ? "08:00 PM" : entry.EndTime;
 
             if (entry.Shift != null)
             {
@@ -3815,6 +4123,9 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 var st = entry.Shift.ShiftType;
                 SelectedShift = st == "I" ? "A" : (st == "II" ? "B" : (st == "III" ? "C" : st));
             }
+            var hydratedTimings = ShiftCycleService.ResolveShiftDisplayTimings(entry.Shift?.ShiftType ?? SelectedShift, entry.StartTime, entry.EndTime, _featureToggleService);
+            StartTime = hydratedTimings.StartTime;
+            EndTime = hydratedTimings.EndTime;
 
             var pumpMatch = PumpOptions.FirstOrDefault(p => p.PumpId == entry.PumpId);
             if (pumpMatch != null) SelectedPump = pumpMatch;
@@ -3859,7 +4170,9 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                         var rawConn = entriesResult.Data
                             .Where(e => e.DsmEntryId != entry.DsmEntryId
                                 && e.PumpId == connPumpId
-                                && (e.ReconciledToPumpId == entry.DsmEntryId || e.ReconciledToPumpId == entry.PumpId || string.Equals(e.DsmName, entry.DsmName, StringComparison.OrdinalIgnoreCase)))
+                                && e.ReconciledToPumpId.HasValue
+                                && (e.ReconciledToPumpId == entry.DsmEntryId
+                                    || (e.ReconciledToPumpId == entry.PumpId && string.Equals((e.DsmName ?? "").Trim(), (entry.DsmName ?? "").Trim(), StringComparison.OrdinalIgnoreCase))))
                             .OrderBy(e => e.ReconciledToPumpId == entry.DsmEntryId ? 0 : 1)
                             .ThenBy(e => e.DsmEntryId >= entry.DsmEntryId ? (e.DsmEntryId - entry.DsmEntryId) : (100000 + Math.Abs(e.DsmEntryId - entry.DsmEntryId)))
                             .FirstOrDefault();
@@ -4054,6 +4367,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
 
             // Populate nozzle readings (override auto-loaded ones)
+            _originalEntryOpeningReadings.Clear();
             foreach (var nozzleRow in NozzleReadings)
             {
                 var savedReading = entry.NozzleReadings?.FirstOrDefault(n => n.NozzleNumber == nozzleRow.NozzleNumber);
@@ -4068,6 +4382,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
                 if (savedReading != null)
                 {
+                    _originalEntryOpeningReadings[nozzleRow.NozzleNumber] = savedReading.OpeningReading;
                     nozzleRow.OpeningReading = savedReading.OpeningReading;
                     nozzleRow.ClosingReading = savedReading.ClosingReading;
                     if (savedReading.Rate > 0) nozzleRow.Rate = savedReading.Rate;
@@ -4085,7 +4400,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                     foreach (var cd in slave.DebitEntries)
                     {
                         if (!allDebits.Any(d => (d.DebitId != 0 && d.DebitId == cd.DebitId)
-                            || (string.Equals(d.DebtorName, cd.DebtorName, StringComparison.OrdinalIgnoreCase) && Math.Abs(d.Amount - cd.Amount) < 0.001)))
+                            || (string.Equals((d.DebtorName ?? "").Trim(), (cd.DebtorName ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
+                                && Math.Abs(d.Amount - cd.Amount) < 0.001
+                                && string.Equals((d.ChequeNo ?? "").Trim(), (cd.ChequeNo ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
+                                && string.Equals((d.VehicleNumber ?? "").Trim(), (cd.VehicleNumber ?? "").Trim(), StringComparison.OrdinalIgnoreCase))))
                         {
                             allDebits.Add(cd);
                         }
@@ -4097,6 +4415,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             {
                 var row = new DebitRow(Creditors, RecalculateAll)
                 {
+                    DebitId = debit.DebitId,
                     DebtorName = debit.DebtorName,
                     ChequeNo = debit.ChequeNo,
                     Amount = debit.Amount,
@@ -4138,6 +4457,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             {
                 Expenses.Add(new ExpenseRow
                 {
+                    ExpenseId = expense.ExpenseId,
                     Description = expense.Description,
                     Amount = expense.Amount,
                     OnRowChanged = RecalculateAll
@@ -4256,6 +4576,8 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             {
                 KhandharePetroleumEntries.Add(new KhandharePetroleumRow
                 {
+                    Id = kp.Id,
+                    SyncGuid = kp.SyncGuid ?? "",
                     Name = kp.Name ?? "",
                     VehicleNumber = kp.VehicleNumber ?? "",
                     SlipNumber = kp.SlipNumber ?? "",
@@ -4287,6 +4609,8 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             {
                 QrPayments.Add(new QrPaymentRow
                 {
+                    Id = qr.Id,
+                    SyncGuid = qr.SyncGuid ?? "",
                     TargetDsmName = qr.TargetDsmName ?? "",
                     Amount = qr.Amount,
                     Tid = qr.Tid,
@@ -4351,7 +4675,8 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             // Populate cash denominations
             var cash1Data = entry.CashDenominations.FirstOrDefault(c => c.CashType == "Cash1")
                 ?? allSlaveEntries.Select(s => s.CashDenominations?.FirstOrDefault(c => c.CashType == "Cash1")).FirstOrDefault(c => c != null);
-            bool cash1HasDenoms = cash1Data != null && (cash1Data.Denom500 > 0 || cash1Data.Denom200 > 0 || cash1Data.Denom100 > 0);
+            bool cash1HasDenoms = cash1Data != null && (cash1Data.Denom500 > 0 || cash1Data.Denom200 > 0 || cash1Data.Denom100 > 0
+                || cash1Data.Denom50 > 0 || cash1Data.Denom20 > 0 || cash1Data.Denom10 > 0 || cash1Data.Coins > 0);
             double cash1ScalarTotal = (cash1Data != null && cash1Data.TotalAmount > 0) ? cash1Data.TotalAmount : (CashDeposit ?? 0);
             Cash1 = new CashDenomRow
             {
@@ -4842,95 +5167,16 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            var audit = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
-                db.DsmApprovalAudits
-                    .Where(a => a.ApprovedDataJson.Contains($"\"DsmEntryId\":{entry.DsmEntryId}")
-                             || a.ApprovedDataJson.Contains($"\"DsmEntryId\": {entry.DsmEntryId}")));
-
-            Guid? linkedSubId = audit?.SubmissionId;
-            var shiftDate = entry.Shift?.ShiftDate.Date ?? SelectedDate.Date;
-            var shiftNum = entry.Shift?.ShiftType ?? SelectedShift;
-            var dsmTag = $"DSM: {entry.DsmName}";
-
-            var existingDbReps = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
-                db.CreditorRepayments
-                    .Where(r => (entry.DsmEntryId > 0 && r.ChequeNo != null && (r.ChequeNo.Contains($"[Entry:{entry.DsmEntryId}:") || r.ChequeNo.Contains($"[Entry:{entry.DsmEntryId}]")))
-                             || (linkedSubId.HasValue && r.ChequeNo != null && (r.ChequeNo.Contains($"[Sub:{linkedSubId.Value:N}:") || r.ChequeNo.Contains($"[Sub:{linkedSubId.Value:N}]")))
-                             || (r.RepaymentDate.Date == shiftDate && r.ShiftNumber == shiftNum && r.ChequeNo != null && r.ChequeNo.Contains(dsmTag))));
-
-            var taggedDbReps = existingDbReps
-                .Where(r => RepaymentIdentityHelper.MatchesEntryAnyIndex(r.ChequeNo, entry.DsmEntryId)
-                         || (linkedSubId.HasValue && RepaymentIdentityHelper.MatchesSubmissionAnyIndex(r.ChequeNo, linkedSubId.Value)))
-                .OrderBy(r => RepaymentIdentityHelper.ExtractTagIndex(r.ChequeNo))
-                .ThenBy(r => r.CreditorRepaymentId)
-                .ToList();
-
-            if (taggedDbReps.Count > 0)
+            var rows = await FuelPro.Core.Services.DsmEntryService.ResolveEntryRepaymentRowsAsync(
+                db, entry, SelectedDate.Date, SelectedShift);
+            foreach (var r in rows)
             {
-                foreach (var r in taggedDbReps)
-                {
-                    AddHydratedRepaymentRow(
-                        r.CreditorRepaymentId,
-                        r.CreditorName,
-                        r.Amount,
-                        r.PaymentMode ?? "Cash",
-                        RepaymentIdentityHelper.ExtractUserNotes(r.ChequeNo, dsmTag));
-                }
-            }
-            else if (audit != null
-                  && !string.IsNullOrEmpty(audit.OriginalDataJson)
-                  && !(audit.Remarks?.Contains("[RepaymentsCleared]", StringComparison.Ordinal) ?? false))
-            {
-                var parsed = JsonConvert.DeserializeObject<dynamic>(audit.OriginalDataJson);
-                var repRawList = parsed?.debtorRepayments ?? parsed?.DebtorRepayments ?? parsed?.settlements;
-                if (repRawList != null)
-                {
-                    var matchedIds = new HashSet<int>();
-                    foreach (var rep in repRawList)
-                    {
-                        string auditDebtorName = (rep.debtorName ?? rep.DebtorName ?? rep.customerName ?? rep.customer ?? string.Empty).ToString();
-                        double auditAmount = System.Convert.ToDouble((object?)(rep.amount ?? rep.Amount ?? 0.0));
-                        string auditPaymentMode = (rep.paymentMode ?? rep.PaymentMode ?? rep.mode ?? "Cash").ToString();
-                        string auditNotes = (rep.notes ?? rep.Notes ?? string.Empty).ToString();
-
-                        if (auditAmount > 0 && !string.IsNullOrWhiteSpace(auditDebtorName))
-                        {
-                            var dbMatch = existingDbReps.FirstOrDefault(r =>
-                                !matchedIds.Contains(r.CreditorRepaymentId)
-                                && !RepaymentIdentityHelper.HasAnyOwnershipTag(r.ChequeNo)
-                                && string.Equals(r.CreditorName, auditDebtorName.Trim(), StringComparison.OrdinalIgnoreCase)
-                                && Math.Abs(r.Amount - auditAmount) < 0.01);
-
-                            if (dbMatch != null)
-                            {
-                                matchedIds.Add(dbMatch.CreditorRepaymentId);
-                                AddHydratedRepaymentRow(
-                                    dbMatch.CreditorRepaymentId,
-                                    dbMatch.CreditorName,
-                                    dbMatch.Amount,
-                                    dbMatch.PaymentMode ?? auditPaymentMode,
-                                    !string.IsNullOrWhiteSpace(auditNotes) ? auditNotes : RepaymentIdentityHelper.ExtractUserNotes(dbMatch.ChequeNo, dsmTag));
-                            }
-                            else if (existingDbReps.Count == 0)
-                            {
-                                AddHydratedRepaymentRow(0, auditDebtorName, auditAmount, auditPaymentMode, auditNotes);
-                            }
-                        }
-                    }
-                }
-            }
-
-            if (DebtorRepayments.Count == 0 && existingDbReps.Count > 0)
-            {
-                foreach (var r in existingDbReps.Where(r => !RepaymentIdentityHelper.HasAnyOwnershipTag(r.ChequeNo)))
-                {
-                    AddHydratedRepaymentRow(
-                        r.CreditorRepaymentId,
-                        r.CreditorName,
-                        r.Amount,
-                        r.PaymentMode ?? "Cash",
-                        RepaymentIdentityHelper.ExtractUserNotes(r.ChequeNo, dsmTag));
-                }
+                AddHydratedRepaymentRow(
+                    r.CreditorRepaymentId,
+                    r.DebtorName,
+                    r.Amount,
+                    r.PaymentMode,
+                    r.Notes);
             }
         }
         catch (System.Exception ex)
@@ -5042,97 +5288,11 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         }
     }
 
-    private static async Task<(double OilTotal, double DefTotal)> ResolveEntryOilDefTotalsAsync(
+    private static Task<(double OilTotal, double DefTotal)> ResolveEntryOilDefTotalsAsync(
         FuelPro.Data.FuelProDbContext db,
         int dsmEntryId,
         int shiftId)
-    {
-        int shiftPrimaryCount = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.CountAsync(
-            Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.DsmEntries),
-            e => e.ShiftId == shiftId && e.ReconciledToPumpId == null);
-
-        var audit = dsmEntryId > 0
-            ? await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
-                Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.DsmApprovalAudits)
-                    .Where(a => a.ApprovedDataJson.Contains($"\"DsmEntryId\":{dsmEntryId}")
-                             || a.ApprovedDataJson.Contains($"\"DsmEntryId\": {dsmEntryId}"))
-                    .OrderByDescending(a => a.ApprovedAt))
-            : null;
-
-        if (shiftPrimaryCount <= 1)
-        {
-            var shiftLogs = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
-                Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.Include(
-                    Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.AsNoTracking(db.OilDefDailyLogs),
-                    o => o.Product)
-                .Where(o => o.ShiftId == shiftId && o.SoldQuantity > 0));
-
-            if (shiftLogs.Count > 0)
-            {
-                double oil = 0;
-                double def = 0;
-                foreach (var log in shiftLogs)
-                {
-                    string cat = log.Product?.Category ?? log.ProductType ?? "Oil";
-                    double val = log.SalesValue;
-                    if (string.Equals(cat, "DEF", StringComparison.OrdinalIgnoreCase))
-                        def += val;
-                    else
-                        oil += val;
-                }
-                return (oil, def);
-            }
-        }
-
-        if (audit != null)
-        {
-            var fromApproved = TryExtractOilDefTotalsFromJson(audit.ApprovedDataJson);
-            if (fromApproved.HasSales)
-            {
-                return (fromApproved.OilTotal, fromApproved.DefTotal);
-            }
-            var fromOriginal = TryExtractOilDefTotalsFromJson(audit.OriginalDataJson);
-            if (fromOriginal.HasSales)
-            {
-                return (fromOriginal.OilTotal, fromOriginal.DefTotal);
-            }
-        }
-
-        return (0, 0);
-    }
-
-    private static (bool HasSales, double OilTotal, double DefTotal) TryExtractOilDefTotalsFromJson(string? json)
-    {
-        if (string.IsNullOrWhiteSpace(json)) return (false, 0, 0);
-        try
-        {
-            var obj = Newtonsoft.Json.Linq.JObject.Parse(json);
-            var arr = (obj["oilDefSales"] ?? obj["OilDefSales"]) as Newtonsoft.Json.Linq.JArray;
-            if (arr == null || arr.Count == 0) return (false, 0, 0);
-
-            double oil = 0;
-            double def = 0;
-            bool any = false;
-            foreach (var item in arr)
-            {
-                double qty = (double?)(item["quantity"] ?? item["Quantity"]) ?? 0;
-                if (qty <= 0) continue;
-                double price = (double?)(item["price"] ?? item["Price"]) ?? 0;
-                double total = (double?)(item["total"] ?? item["Total"]) ?? (qty * price);
-                string cat = (string?)(item["category"] ?? item["Category"]) ?? "Oil";
-                if (string.Equals(cat, "DEF", StringComparison.OrdinalIgnoreCase))
-                    def += total;
-                else
-                    oil += total;
-                any = true;
-            }
-            return (any, oil, def);
-        }
-        catch
-        {
-            return (false, 0, 0);
-        }
-    }
+        => FuelPro.Core.Services.DsmEntryService.ResolveEntryOilDefTotalsAsync(db, dsmEntryId, shiftId);
 
     public void Dispose()
     {
@@ -5141,6 +5301,9 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
         if (_featureToggleService != null && _featureChangedHandler != null)
             _featureToggleService.FeatureConfigurationChanged -= _featureChangedHandler;
+
+        if (_capabilityService != null && _capabilityChangedHandler != null)
+            _capabilityService.CapabilityChanged -= _capabilityChangedHandler;
 
         if (_stationConfigService != null && _stationConfigChangedHandler != null)
             _stationConfigService.StationConfigurationChanged -= _stationConfigChangedHandler;
@@ -5297,17 +5460,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         decimal phOtpSum = (decimal)OtpTransactions.Where(t => PaymentCollection.NormalizeCollectionTypeCode(t.CollectionTypeCode) == "PHONEPE").Sum(t => t.Amount);
 
         decimal qrSum = (decimal)QrPayments.Sum(q => q.Amount ?? 0);
-        decimal phonePeScalar = (decimal)((PhonePeMorning ?? 0) + (IsPhonePeSplitEnabled ? (PhonePeNight ?? 0) : 0) + (PhonePeCardMorning ?? 0) + (IsPhonePeSplitEnabled ? (PhonePeCardNight ?? 0) : 0));
+        decimal purePhonePeScalar = (decimal)((PhonePeMorning ?? 0) + (IsPhonePeSplitEnabled ? (PhonePeNight ?? 0) : 0));
+        decimal phonePeCardScalar = (decimal)((PhonePeCardMorning ?? 0) + (IsPhonePeSplitEnabled ? (PhonePeCardNight ?? 0) : 0));
         decimal creditCardScalar = (decimal)((CreditCardMorning ?? 0) + (IsCreditCardSplitEnabled ? (CreditCardNight ?? 0) : 0));
         decimal petroCardScalar = (decimal)((PetroCardMorning ?? 0) + (IsPetroCardSplitEnabled ? (PetroCardNight ?? 0) : 0));
-
-        decimal phonePeItemized = phonePeFromTid + phOtpSum;
-        decimal ccItemized = ccFromTid + ccOtpSum;
-        decimal pcItemized = petroCardFromTid + pcOtpSum;
-
-        decimal effectivePhonePe = ((IsPhonePeTidOrOtp || phonePeItemized > 0) ? Math.Max(phonePeItemized, phonePeScalar) : phonePeScalar) + qrSum;
-        decimal effectiveCreditCard = (IsCreditCardTidOrOtp || ccItemized > 0) ? (ccItemized > 0 ? ccItemized : creditCardScalar) : creditCardScalar;
-        decimal effectivePetroCard = (IsPetroCardTidOrOtp || pcItemized > 0) ? Math.Max(pcItemized, petroCardScalar) : petroCardScalar;
 
         var allDynamicTypes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         foreach (var t in TidTransactions.Where(t => !PaymentCollection.IsStandardCollectionCode(t.CollectionTypeCode)))
@@ -5336,23 +5492,31 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             dynamicPayments += typeTotal;
         }
 
-        return new DsmEntryDto
+        return DsmEntryCalculationBuilder.BuildDto(new DsmCalculationInputs
         {
+            DsmEntryId = EditingEntryId ?? 0,
             NozzleReadings = NozzleReadings.Select(x => new NozzleReadingDto { Amount = (decimal)x.Amount }).ToList(),
-            PaymentCollection = new PaymentCollectionDto
-            {
-                // Others is NOT included in TotalInDirect — it is informational only
-                PhonePe = effectivePhonePe,
-                CreditCard = effectiveCreditCard,
-                CashDeposit = Cash1.TotalAmount > 0 ? (decimal)Cash1.TotalAmount : (decimal)(CashDeposit ?? 0),
-                PhysicalCash = (decimal)Cash2.TotalAmount,
-                Cash3 = (decimal)Cash3.TotalAmount,
-                PetroCard = effectivePetroCard,
-                Others = (decimal)(Others ?? 0),
-                DynamicPayments = dynamicPayments,
-                CollectionReduction = (decimal)(CollectionReduction ?? 0),
-                CollectionReductionRemark = CollectionReductionRemark
-            },
+            PurePhonePeScalar = purePhonePeScalar,
+            PhonePeCardScalar = phonePeCardScalar,
+            QrPaymentsTotal = qrSum,
+            PhonePeTidTotal = phonePeFromTid,
+            PhonePeOtpTotal = phOtpSum,
+            IsPhonePeTidOrOtp = IsPhonePeTidOrOtp,
+            CreditCardScalar = creditCardScalar,
+            CreditCardTidTotal = ccFromTid,
+            CreditCardOtpTotal = ccOtpSum,
+            IsCreditCardTidOrOtp = IsCreditCardTidOrOtp,
+            PetroCardScalar = petroCardScalar,
+            PetroCardTidTotal = petroCardFromTid,
+            PetroCardOtpTotal = pcOtpSum,
+            IsPetroCardTidOrOtp = IsPetroCardTidOrOtp,
+            CashDeposit = Cash1.TotalAmount > 0 ? (decimal)Cash1.TotalAmount : (decimal)(CashDeposit ?? 0),
+            PhysicalCash = (decimal)Cash2.TotalAmount,
+            Cash3 = (decimal)Cash3.TotalAmount,
+            DynamicPayments = dynamicPayments,
+            Others = (decimal)(Others ?? 0),
+            CollectionReduction = (decimal)(CollectionReduction ?? 0),
+            CollectionReductionRemark = CollectionReductionRemark,
             DebitEntries = Debits.Select(x => new DebitEntryDto { Amount = (decimal)(x.Amount ?? 0), ChequeNo = x.ChequeNo }).ToList(),
             Expenses = Expenses.Select(x => new ExpenseDto { Amount = (decimal)(x.Amount ?? 0) })
                 .Concat(KhandharePetroleumEntries.Select(x => new ExpenseDto { Amount = (decimal)(x.Amount ?? 0) }))
@@ -5369,12 +5533,18 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 .ToList(),
             ProductSales = (decimal)OilDefSalesTotal,
             SettledDebtorRepayments = (decimal)ComputeSettledDebtorRepayments()
-        };
+        });
     }
 
     private List<string> ValidateBeforeSave()
     {
         var errors = new List<string>();
+        var capCheck = _capabilityService?.EnsureCanModifyOperationalData("Save DSM entry");
+        if (capCheck != null && !capCheck.Success && !string.IsNullOrWhiteSpace(capCheck.Error))
+        {
+            errors.Add(capCheck.Error);
+            return errors;
+        }
         foreach (var row in NozzleReadings)
         {
             row.HasValidationError = false;
@@ -5403,6 +5573,31 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             {
                 errors.Add($"Rate must be greater than zero for Nozzle {row.NozzleNumber}.");
                 row.HasValidationError = true;
+            }
+            if (!CanEditOpeningReadings)
+            {
+                bool isEditingExisting = EditingEntryId.HasValue && EditingEntryId.Value > 0;
+                if (isEditingExisting)
+                {
+                    if (_originalEntryOpeningReadings.TryGetValue(row.NozzleNumber, out var origOpening))
+                    {
+                        if (Math.Abs(row.OpeningReading.Value - origOpening) > 0.0001)
+                        {
+                            errors.Add($"Opening reading for Nozzle {row.NozzleNumber} cannot be modified when Manager Opening Reading editing is disabled.");
+                            row.HasValidationError = true;
+                        }
+                    }
+                    else if (row.IsManualOpeningOverride)
+                    {
+                        errors.Add($"Opening reading for Nozzle {row.NozzleNumber} cannot be manually edited when Manager Opening Reading editing is disabled.");
+                        row.HasValidationError = true;
+                    }
+                }
+                else if (row.IsManualOpeningOverride || (row.AutoOpeningReading.HasValue && Math.Abs(row.OpeningReading.Value - row.AutoOpeningReading.Value) > 0.0001))
+                {
+                    errors.Add($"Opening reading for Nozzle {row.NozzleNumber} cannot be manually edited when Manager Opening Reading editing is disabled.");
+                    row.HasValidationError = true;
+                }
             }
         }
 
@@ -5922,6 +6117,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 Amount        = r.Amount ?? 0
             }).ToList();
 
+        var printTimings = ShiftCycleService.ResolveShiftDisplayTimings(SelectedShift, StartTime, EndTime, _featureToggleService);
         var printData = new DsmSheetPrintData
         {
             StationName  = stationName,
@@ -5931,8 +6127,8 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             DsmName      = DsmName,
             PumpNo       = SelectedPump?.DisplayText ?? "",
             PrintedAt    = DateTime.Now.ToString("dd/MM/yyyy HH:mm", System.Globalization.CultureInfo.InvariantCulture),
-            StartTime    = StartTime,
-            EndTime      = EndTime,
+            StartTime    = printTimings.StartTime,
+            EndTime      = printTimings.EndTime,
             NozzleRows   = nozzleRows,
             TotalLitres  = TotalLitres,
             GrossSales   = GrossSales,

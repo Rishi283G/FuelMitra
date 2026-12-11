@@ -309,10 +309,106 @@ public static class SyncTimestampHelper
         throw new FormatException("Cannot parse empty Setting.LastUpdated without remote updated_at metadata.");
     }
 
-    private static bool IsServerUtcWithoutOffsetColumn(Type entityType, string propertyName)
+    /// <summary>
+    /// Resolves pulled entity audit/update timestamps (e.g. DsmEntry.UpdatedAt) against PostgreSQL's
+    /// timezone-aware <c>updated_at</c> column when available so offsetless UTC TIMESTAMP columns are
+    /// converted cleanly without double-shifting legacy local wall-clock values.
+    /// </summary>
+    public static DateTime ParseAuthorityTimestampForPull(
+        Type entityType,
+        string propertyName,
+        object? rawValue,
+        object? rawRemoteUpdatedAt,
+        TimeZoneInfo? localTimeZone = null)
     {
-        // Supabase Settings."LastUpdated" is TIMESTAMP WITHOUT TIME ZONE written as UTC ISO-8601 on push.
-        return entityType == typeof(Setting) && string.Equals(propertyName, nameof(Setting.LastUpdated), StringComparison.Ordinal);
+        var localTz = localTimeZone ?? TimeZoneInfo.Local;
+
+        if (rawValue != null && !string.IsNullOrWhiteSpace(rawValue.ToString()))
+        {
+            if (HasExplicitOffsetOrUtcValue(rawValue))
+            {
+                return ParseForPull(entityType, propertyName, rawValue, localTz);
+            }
+
+            if (rawRemoteUpdatedAt != null &&
+                HasExplicitOffsetOrUtcValue(rawRemoteUpdatedAt) &&
+                TryParseRemoteUtcCursor(rawRemoteUpdatedAt, out _, out var authUtc) &&
+                TryParseOffsetlessDateTime(rawValue, out var parsedNoOffset))
+            {
+                var assumedUtc = DateTime.SpecifyKind(parsedNoOffset, DateTimeKind.Utc);
+                var assumedLocalUtc = TimeZoneInfo.ConvertTimeToUtc(
+                    DateTime.SpecifyKind(parsedNoOffset, DateTimeKind.Unspecified),
+                    localTz);
+
+                var utcDiff = Math.Abs((assumedUtc - authUtc).TotalSeconds);
+                var localDiff = Math.Abs((assumedLocalUtc - authUtc).TotalSeconds);
+
+                // If the offsetless TIMESTAMP matches remote TIMESTAMPTZ in UTC, treat as UTC -> local.
+                if (utcDiff <= 120.0 && utcDiff <= localDiff)
+                {
+                    return DateTime.SpecifyKind(TimeZoneInfo.ConvertTimeFromUtc(assumedUtc, localTz), DateTimeKind.Local);
+                }
+
+                // Legacy pre-UTC offsetless value written in station local time: preserve wall-clock instant.
+                if (localDiff <= 120.0 && localDiff < utcDiff)
+                {
+                    return DateTime.SpecifyKind(parsedNoOffset, DateTimeKind.Unspecified);
+                }
+            }
+
+            return ParseForPull(entityType, propertyName, rawValue, localTz);
+        }
+
+        if (rawRemoteUpdatedAt != null && TryParseRemoteUtcCursor(rawRemoteUpdatedAt, out _, out var fallbackUtc))
+        {
+            return DateTime.SpecifyKind(TimeZoneInfo.ConvertTimeFromUtc(fallbackUtc, localTz), DateTimeKind.Local);
+        }
+
+        throw new FormatException($"Cannot parse empty timestamp for {entityType.Name}.{propertyName}.");
+    }
+
+    private static bool TryParseOffsetlessDateTime(object rawValue, out DateTime parsedNoOffset)
+    {
+        if (rawValue is DateTime dt)
+        {
+            parsedNoOffset = DateTime.SpecifyKind(dt, DateTimeKind.Unspecified);
+            return true;
+        }
+
+        var str = rawValue.ToString()?.Trim();
+        if (!string.IsNullOrWhiteSpace(str) &&
+            DateTime.TryParse(str, CultureInfo.InvariantCulture, DateTimeStyles.AllowWhiteSpaces, out var parsed))
+        {
+            parsedNoOffset = DateTime.SpecifyKind(parsed, DateTimeKind.Unspecified);
+            return true;
+        }
+
+        parsedNoOffset = default;
+        return false;
+    }
+
+    internal static bool IsServerUtcWithoutOffsetColumn(Type entityType, string propertyName)
+    {
+        // PostgreSQL TIMESTAMP WITHOUT TIME ZONE audit/update columns receive UTC ISO-8601 ('Z') from FormatForPush;
+        // Postgres strips the 'Z' on storage, so offsetless reads represent UTC instants.
+        if (entityType == typeof(Setting) && string.Equals(propertyName, nameof(Setting.LastUpdated), StringComparison.Ordinal))
+            return true;
+        if (entityType == typeof(DsmEntry) &&
+            (string.Equals(propertyName, nameof(DsmEntry.CreatedAt), StringComparison.Ordinal) ||
+             string.Equals(propertyName, nameof(DsmEntry.UpdatedAt), StringComparison.Ordinal)))
+            return true;
+        if (entityType == typeof(OpeningBalance) && string.Equals(propertyName, nameof(OpeningBalance.UpdatedAt), StringComparison.Ordinal))
+            return true;
+        if (entityType == typeof(FuelTanker) && string.Equals(propertyName, nameof(FuelTanker.UpdatedAt), StringComparison.Ordinal))
+            return true;
+        if (entityType == typeof(DsmSalaryPayment) && string.Equals(propertyName, nameof(DsmSalaryPayment.UpdatedAt), StringComparison.Ordinal))
+            return true;
+        if (entityType == typeof(TankDailyStock) && string.Equals(propertyName, nameof(TankDailyStock.LastUpdated), StringComparison.Ordinal))
+            return true;
+        if (entityType == typeof(AgsDailySummary) && string.Equals(propertyName, nameof(AgsDailySummary.LastUpdatedAt), StringComparison.Ordinal))
+            return true;
+
+        return false;
     }
 
     private static bool HasExplicitOffsetOrUtcValue(object rawValue)

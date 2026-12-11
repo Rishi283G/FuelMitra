@@ -1,0 +1,182 @@
+-- ==============================================================================
+-- PyroSync v1.3.85: DsmEntries.ReconciledToPumpId INTEGER -> TEXT (SyncGuid)
+-- ==============================================================================
+-- PURPOSE:
+--   Eliminate cross-computer local SQLite integer primary-key collisions on
+--   slave DsmEntries by migrating public."DsmEntries"."ReconciledToPumpId"
+--   from integer to TEXT storing the primary DsmEntry's canonical SyncGuid,
+--   matching other synced foreign keys (ShiftId, NozzleReadings.DsmEntryId).
+--
+-- SAFETY:
+--   - PREPARATION ONLY: Do NOT execute automatically against production.
+--   - Captures a one-time backup snapshot in public."DsmEntries_bak_20261207"
+--     with Row Level Security enabled before mutating public."DsmEntries".
+--   - Preserves existing column values losslessly during type conversion.
+--   - Never guesses across stations, machines, shifts, or DSMs: only resolves
+--     historical integer values when (station_id, machine_id, ShiftId,
+--     DsmName, local_id) uniquely identifies a primary DsmEntries row
+--     (ReconciledToPumpId IS NULL) within the same station_id.
+--   - Fails closed (rolls back transaction via RAISE EXCEPTION) if any
+--     ambiguous or unresolved numeric rows remain. Never sets unresolved
+--     slave rows to NULL, because a NULL slave looks like a primary and
+--     would double-count fuel sales.
+--
+-- COORDINATED ROLLOUT PROCEDURE:
+--   1. Back up Supabase public."DsmEntries" before running this migration.
+--   2. Schedule a brief maintenance window across ALL participating station
+--      workstations (e.g., ORION-PRIME and LAPTOP-R7387TFV).
+--   3. Upgrade ALL workstations sharing the station to PyroSync v1.3.85+
+--      (unpatched v1.3.84 clients call Convert.ToInt32 on ReconciledToPumpId
+--      and will throw FormatException once GUID strings appear remotely).
+--   4. Execute this migration against Supabase in a transaction.
+--   5. Run 20261207_dsmentries_reconciled_to_pump_guid_verification.sql.
+-- ==============================================================================
+
+BEGIN;
+
+-- 1. Create one-time pre-migration backup snapshot of public."DsmEntries"
+DO $$
+BEGIN
+    IF to_regclass('public."DsmEntries_bak_20261207"') IS NULL THEN
+        EXECUTE 'CREATE TABLE public."DsmEntries_bak_20261207" AS SELECT * FROM public."DsmEntries"';
+        RAISE NOTICE 'Created backup table public."DsmEntries_bak_20261207".';
+    ELSE
+        RAISE NOTICE 'Backup table public."DsmEntries_bak_20261207" already exists; preserving original snapshot.';
+    END IF;
+END $$;
+
+ALTER TABLE public."DsmEntries_bak_20261207" ENABLE ROW LEVEL SECURITY;
+
+-- 2. Alter DsmEntries.ReconciledToPumpId INTEGER -> TEXT and backfill SyncGuids (fail closed)
+DO $$
+DECLARE
+    v_col_type TEXT;
+    v_total_before INT := 0;
+    v_backfilled_count INT := 0;
+    v_ambiguous_count INT := 0;
+    v_unresolved_count INT := 0;
+    v_p0d_trig_count INT := 0;
+BEGIN
+    -- Inspect current column type
+    SELECT c.data_type INTO v_col_type
+    FROM information_schema.columns c
+    WHERE c.table_schema = 'public'
+      AND c.table_name = 'DsmEntries'
+      AND c.column_name = 'ReconciledToPumpId'
+    LIMIT 1;
+
+    IF v_col_type IS NULL THEN
+        RAISE EXCEPTION 'MIGRATION ABORT: Column public."DsmEntries"."ReconciledToPumpId" does not exist.';
+    END IF;
+
+    SELECT COUNT(*) INTO v_total_before
+    FROM public."DsmEntries"
+    WHERE "ReconciledToPumpId" IS NOT NULL;
+
+    -- Idempotent conversion INTEGER/BIGINT -> TEXT preserving existing numeric values
+    IF v_col_type IN ('integer', 'bigint', 'smallint') THEN
+        ALTER TABLE public."DsmEntries"
+            ALTER COLUMN "ReconciledToPumpId" TYPE TEXT
+            USING "ReconciledToPumpId"::TEXT;
+        RAISE NOTICE 'Converted public."DsmEntries"."ReconciledToPumpId" from % to TEXT (% non-null row(s) preserved).',
+            v_col_type, v_total_before;
+    ELSIF v_col_type IN ('text', 'character varying') THEN
+        RAISE NOTICE 'public."DsmEntries"."ReconciledToPumpId" is already % (% non-null row(s)). Continuing idempotent backfill check.',
+            v_col_type, v_total_before;
+    ELSE
+        RAISE EXCEPTION 'MIGRATION ABORT: Unexpected data type "%" on public."DsmEntries"."ReconciledToPumpId".', v_col_type;
+    END IF;
+
+    -- Safely resolve historical integer strings ONLY when station_id + machine_id + ShiftId +
+    -- DsmName + local_id uniquely identifies a primary DsmEntry (ReconciledToPumpId IS NULL).
+    WITH integer_slaves AS (
+        SELECT
+            s."SyncGuid" AS slave_guid,
+            s.station_id,
+            s.machine_id,
+            s."ShiftId" AS shift_id,
+            LOWER(TRIM(COALESCE(s."DsmName", ''))) AS norm_dsm_name,
+            s."ReconciledToPumpId" AS raw_local_ref
+        FROM public."DsmEntries" s
+        WHERE s."ReconciledToPumpId" IS NOT NULL
+          AND s."ReconciledToPumpId" ~ '^[0-9]+$'
+          AND s.station_id IS NOT NULL
+          AND s.machine_id IS NOT NULL
+    ),
+    candidate_matches AS (
+        SELECT
+            sl.slave_guid,
+            p."SyncGuid"::TEXT AS primary_guid,
+            COUNT(*) OVER (PARTITION BY sl.slave_guid) AS match_count
+        FROM integer_slaves sl
+        JOIN public."DsmEntries" p
+          ON p.station_id = sl.station_id
+         AND p.machine_id = sl.machine_id
+         AND p."ShiftId" = sl.shift_id
+         AND LOWER(TRIM(COALESCE(p."DsmName", ''))) = sl.norm_dsm_name
+         AND p.local_id IS NOT NULL
+         AND p.local_id::TEXT = sl.raw_local_ref
+         AND p."ReconciledToPumpId" IS NULL
+    ),
+    unique_matches AS (
+        SELECT slave_guid, primary_guid
+        FROM candidate_matches
+        WHERE match_count = 1
+    )
+    UPDATE public."DsmEntries" target
+       SET "ReconciledToPumpId" = u.primary_guid
+      FROM unique_matches u
+     WHERE target."SyncGuid" = u.slave_guid;
+
+    GET DIAGNOSTICS v_backfilled_count = ROW_COUNT;
+
+    -- Count any ambiguous or still-unresolved integer references
+    SELECT COUNT(*) INTO v_ambiguous_count
+    FROM (
+        SELECT sl."SyncGuid"
+        FROM public."DsmEntries" sl
+        JOIN public."DsmEntries" p
+          ON p.station_id = sl.station_id
+         AND p.machine_id = sl.machine_id
+         AND p."ShiftId" = sl."ShiftId"
+         AND LOWER(TRIM(COALESCE(p."DsmName", ''))) = LOWER(TRIM(COALESCE(sl."DsmName", '')))
+         AND p.local_id IS NOT NULL
+         AND p.local_id::TEXT = sl."ReconciledToPumpId"
+         AND p."ReconciledToPumpId" IS NULL
+        WHERE sl."ReconciledToPumpId" IS NOT NULL
+          AND sl."ReconciledToPumpId" ~ '^[0-9]+$'
+          AND sl.station_id IS NOT NULL
+          AND sl.machine_id IS NOT NULL
+        GROUP BY sl."SyncGuid"
+        HAVING COUNT(*) > 1
+    ) amb;
+
+    SELECT COUNT(*) INTO v_unresolved_count
+    FROM public."DsmEntries"
+    WHERE "ReconciledToPumpId" IS NOT NULL
+      AND "ReconciledToPumpId" ~ '^[0-9]+$';
+
+    -- Supporting index for remote primary/slave lookups
+    CREATE INDEX IF NOT EXISTS "idx_dsm_entries_reconciled_to_pump_id"
+        ON public."DsmEntries" ("ReconciledToPumpId");
+
+    -- Verify P0-D updated_at trigger compatibility
+    SELECT COUNT(*) INTO v_p0d_trig_count
+    FROM pg_trigger t
+    JOIN pg_class cls ON cls.oid = t.tgrelid
+    JOIN pg_namespace ns ON ns.oid = cls.relnamespace
+    WHERE ns.nspname = 'public'
+      AND cls.relname = 'DsmEntries'
+      AND NOT t.tgisinternal
+      AND t.tgname LIKE '%p0d_set_updated_at%';
+
+    RAISE NOTICE 'ReconciledToPumpId migration summary: backfilled=%, ambiguous=%, unresolved_numeric=%, p0d_triggers=%.',
+        v_backfilled_count, v_ambiguous_count, v_unresolved_count, v_p0d_trig_count;
+
+    IF v_ambiguous_count > 0 OR v_unresolved_count > 0 THEN
+        RAISE EXCEPTION 'MIGRATION ABORT: % ambiguous / % unresolved numeric ReconciledToPumpId rows remain; rolling back.',
+            v_ambiguous_count, v_unresolved_count;
+    END IF;
+END $$;
+
+COMMIT;

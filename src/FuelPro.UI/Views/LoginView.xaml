@@ -9,7 +9,7 @@
         Background="{DynamicResource MaterialDesign.Brush.Primary.Light}"
         TextElement.Foreground="{DynamicResource MaterialDesign.Brush.Foreground}"
         FontFamily="{materialDesign:MaterialDesignFont}"
-        Icon="pack://application:,,,/Resources/fuel-pump-icon.ico">
+        Icon="pack://application:,,,/FuelPro.UI;component/Resources/fuel-pump-icon.ico">
     
     <Grid>
         <Grid.RowDefinitions>

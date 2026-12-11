@@ -32,128 +32,133 @@
                 </Grid.ColumnDefinitions>
 
                 <!-- Left Panel: Create or Edit Account -->
-                <materialDesign:Card Grid.Column="0" Padding="20" UniformCornerRadius="12" materialDesign:ElevationAssist.Elevation="Dp3" VerticalAlignment="Top">
-                    <Grid>
-                        <!-- Provision View -->
-                        <StackPanel Visibility="{Binding IsEditingUser, Converter={StaticResource InverseBoolToVisibilityConverter}}">
-                            <StackPanel Orientation="Horizontal" Margin="0,0,0,16">
-                                <materialDesign:PackIcon Kind="AccountPlus" Width="24" Height="24" Foreground="{DynamicResource MaterialDesign.Brush.Primary}"/>
-                                <TextBlock Text="Provision DSM Account" FontSize="16" FontWeight="Bold" Margin="8,0" VerticalAlignment="Center"/>
-                            </StackPanel>
-
-                            <TextBox Text="{Binding NewEmployeeCode, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
-                                     materialDesign:HintAssist.Hint="Employee Code / ID" materialDesign:HintAssist.IsFloating="True"
-                                     Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
-
-                            <TextBox Text="{Binding NewFullName, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
-                                     materialDesign:HintAssist.Hint="DSM Full Name" materialDesign:HintAssist.IsFloating="True"
-                                     Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
-
-                            <TextBox Text="{Binding NewEmail, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
-                                     materialDesign:HintAssist.Hint="Email (Login/PWA)" materialDesign:HintAssist.IsFloating="True"
-                                     Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
-
-                            <TextBox Text="{Binding NewMobileNumber, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
-                                     materialDesign:HintAssist.Hint="Mobile Number (Login)" materialDesign:HintAssist.IsFloating="True"
-                                     Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
-
-                            <TextBox Text="{Binding NewPassword, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,16"
-                                     materialDesign:HintAssist.Hint="Temporary Password" materialDesign:HintAssist.IsFloating="True"
-                                     Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
-
-                            <Button Content="Provision Account" Command="{Binding CreateAccountCommand}" Height="40"
-                                    IsEnabled="{Binding IsCreatingAccount, Converter={StaticResource InverseBoolConverter}}"
-                                    Style="{StaticResource MaterialDesignRaisedButton}"/>
-
-                            <TextBlock Text="{Binding AccountStatusMessage}" Margin="0,12,0,0" TextWrapping="Wrap"
-                                       FontSize="12" FontWeight="SemiBold" Foreground="#D32F2F" TextAlignment="Center"/>
-                        </StackPanel>
-
-                        <!-- Edit View -->
-                        <StackPanel Visibility="{Binding IsEditingUser, Converter={StaticResource BooleanToVisibilityConverter}}">
-                            <StackPanel Orientation="Horizontal" Margin="0,0,0,16">
-                                <materialDesign:PackIcon Kind="AccountEdit" Width="24" Height="24" Foreground="{DynamicResource MaterialDesign.Brush.Primary}"/>
-                                <TextBlock Text="Edit DSM Profile" FontSize="16" FontWeight="Bold" Margin="8,0" VerticalAlignment="Center"/>
-                            </StackPanel>
-
-                            <TextBox Text="{Binding EditingEmployeeCode, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
-                                     materialDesign:HintAssist.Hint="Employee Code / ID" materialDesign:HintAssist.IsFloating="True"
-                                     Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
-
-                            <TextBox Text="{Binding EditingFullName, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
-                                     materialDesign:HintAssist.Hint="DSM Full Name" materialDesign:HintAssist.IsFloating="True"
-                                     Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
-
-                            <TextBox Text="{Binding EditingMobileNumber, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
-                                     materialDesign:HintAssist.Hint="Mobile Number" materialDesign:HintAssist.IsFloating="True"
-                                     Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
-
-                            <TextBox Text="{Binding EditingEmail, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
-                                     materialDesign:HintAssist.Hint="Email" materialDesign:HintAssist.IsFloating="True"
-                                     Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
-
-                            <!-- Password Editing Section (Locked by default, unlocked with Admin PIN) -->
-                            <Border BorderBrush="{DynamicResource MaterialDesign.Brush.Divider}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,16"
-                                    Background="{DynamicResource MaterialDesign.Brush.Card.Background}">
-                                <StackPanel>
-                                    <DockPanel LastChildFill="False" Margin="0,0,0,8">
-                                        <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
-                                            <materialDesign:PackIcon Kind="LockOutline" Width="18" Height="18" Foreground="{DynamicResource MaterialDesign.Brush.Primary}" VerticalAlignment="Center" Margin="0,0,6,0"
-                                                                     Visibility="{Binding IsPasswordEditUnlocked, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
-                                            <materialDesign:PackIcon Kind="LockOpenVariantOutline" Width="18" Height="18" Foreground="#2E7D32" VerticalAlignment="Center" Margin="0,0,6,0"
-                                                                     Visibility="{Binding IsPasswordEditUnlocked, Converter={StaticResource BooleanToVisibilityConverter}}"/>
-                                            <TextBlock Text="DSM Login Password" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center"/>
-                                        </StackPanel>
-                                        <Button DockPanel.Dock="Right" Content="Re-lock" Style="{StaticResource MaterialDesignOutlinedButton}" Height="24" Padding="8,0" FontSize="11"
-                                                Command="{Binding RelockPasswordEditCommand}"
-                                                Visibility="{Binding IsPasswordEditUnlocked, Converter={StaticResource BooleanToVisibilityConverter}}"/>
-                                    </DockPanel>
-
-                                    <!-- Locked State -->
-                                    <StackPanel Visibility="{Binding IsPasswordEditUnlocked, Converter={StaticResource InverseBoolToVisibilityConverter}}">
-                                        <TextBlock Text="Enter Admin / Manager PIN to unlock password modification:" FontSize="11" Opacity="0.7" Margin="0,0,0,6" TextWrapping="Wrap"/>
-                                        <Grid>
-                                            <Grid.ColumnDefinitions>
-                                                <ColumnDefinition Width="*"/>
-                                                <ColumnDefinition Width="8"/>
-                                                <ColumnDefinition Width="Auto"/>
-                                            </Grid.ColumnDefinitions>
-                                            <TextBox Grid.Column="0" Text="{Binding AdminUnlockPin, UpdateSourceTrigger=PropertyChanged}"
-                                                     materialDesign:HintAssist.Hint="Admin PIN" materialDesign:HintAssist.IsFloating="True"
-                                                     Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
-                                            <Button Grid.Column="2" Content="Unlock" Command="{Binding UnlockPasswordEditCommand}" Height="36" Padding="12,0"
-                                                    Style="{StaticResource MaterialDesignRaisedButton}"/>
-                                        </Grid>
-                                        <TextBlock Text="{Binding PasswordUnlockError}" Foreground="#D32F2F" FontSize="11" Margin="2,4,0,0" TextWrapping="Wrap"/>
-                                    </StackPanel>
-
-                                    <!-- Unlocked State -->
-                                    <StackPanel Visibility="{Binding IsPasswordEditUnlocked, Converter={StaticResource BooleanToVisibilityConverter}}">
-                                        <TextBox Text="{Binding EditingNewPassword, UpdateSourceTrigger=PropertyChanged}"
-                                                 materialDesign:HintAssist.Hint="New DSM Password (min 6 chars)" materialDesign:HintAssist.IsFloating="True"
-                                                 Style="{StaticResource MaterialDesignOutlinedTextBox}" Margin="0,0,0,4"/>
-                                        <TextBlock Text="Password will be updated in Supabase Auth on Save." FontSize="11" Foreground="#2E7D32" Margin="2,0,0,0"/>
-                                    </StackPanel>
+                <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,4,0">
+                    <materialDesign:Card Padding="16" UniformCornerRadius="12" materialDesign:ElevationAssist.Elevation="Dp3" VerticalAlignment="Top">
+                        <StackPanel>
+                        <Grid>
+                            <!-- Provision View -->
+                            <StackPanel Visibility="{Binding IsEditingUser, Converter={StaticResource InverseBoolToVisibilityConverter}}">
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                    <materialDesign:PackIcon Kind="AccountPlus" Width="24" Height="24" Foreground="{DynamicResource MaterialDesign.Brush.Primary}"/>
+                                    <TextBlock Text="Create DSM Profile" FontSize="16" FontWeight="Bold" Margin="8,0" VerticalAlignment="Center"/>
                                 </StackPanel>
-                            </Border>
 
-                            <Grid>
-                                <Grid.ColumnDefinitions>
-                                    <ColumnDefinition Width="*"/>
-                                    <ColumnDefinition Width="8"/>
-                                    <ColumnDefinition Width="*"/>
-                                </Grid.ColumnDefinitions>
-                                <Button Grid.Column="0" Content="Save" Command="{Binding SaveUserEditCommand}" Height="40"
+                                <TextBox Text="{Binding NewEmployeeCode, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10"
+                                         materialDesign:HintAssist.Hint="Employee Code / ID" materialDesign:HintAssist.IsFloating="True"
+                                         Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+
+                                <TextBox Text="{Binding NewFullName, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10"
+                                         materialDesign:HintAssist.Hint="DSM Full Name" materialDesign:HintAssist.IsFloating="True"
+                                         Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+
+                                <TextBox Text="{Binding NewEmail, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10"
+                                         materialDesign:HintAssist.Hint="Email (Optional)" materialDesign:HintAssist.IsFloating="True"
+                                         Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+
+                                <TextBox Text="{Binding NewMobileNumber, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,10"
+                                         materialDesign:HintAssist.Hint="Mobile Number (Optional)" materialDesign:HintAssist.IsFloating="True"
+                                         Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+
+                                <TextBox Text="{Binding NewPassword, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
+                                         materialDesign:HintAssist.Hint="Password (Optional)" materialDesign:HintAssist.IsFloating="True"
+                                         Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+
+                                <Button Content="Save DSM Profile" Command="{Binding CreateAccountCommand}" Height="40"
+                                        IsEnabled="{Binding IsCreatingAccount, Converter={StaticResource InverseBoolConverter}}"
                                         Style="{StaticResource MaterialDesignRaisedButton}"/>
-                                <Button Grid.Column="2" Content="Cancel" Command="{Binding CancelEditUserCommand}" Height="40"
-                                        Style="{StaticResource MaterialDesignOutlinedButton}"/>
-                            </Grid>
 
-                            <TextBlock Text="{Binding AccountStatusMessage}" Margin="0,12,0,0" TextWrapping="Wrap"
-                                       FontSize="12" FontWeight="SemiBold" Foreground="#D32F2F" TextAlignment="Center"/>
+                                <TextBlock Text="Creates the DSM profile immediately and syncs PWA login to cloud when a password is set."
+                                           FontSize="11" Opacity="0.7" TextWrapping="Wrap" TextAlignment="Center" Margin="0,8,0,0"/>
+                            </StackPanel>
+
+                            <!-- Edit View -->
+                            <StackPanel Visibility="{Binding IsEditingUser, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                <StackPanel Orientation="Horizontal" Margin="0,0,0,16">
+                                    <materialDesign:PackIcon Kind="AccountEdit" Width="24" Height="24" Foreground="{DynamicResource MaterialDesign.Brush.Primary}"/>
+                                    <TextBlock Text="Edit DSM Profile" FontSize="16" FontWeight="Bold" Margin="8,0" VerticalAlignment="Center"/>
+                                </StackPanel>
+
+                                <TextBox Text="{Binding EditingEmployeeCode, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
+                                         materialDesign:HintAssist.Hint="Employee Code / ID" materialDesign:HintAssist.IsFloating="True"
+                                         Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+
+                                <TextBox Text="{Binding EditingFullName, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
+                                         materialDesign:HintAssist.Hint="DSM Full Name" materialDesign:HintAssist.IsFloating="True"
+                                         Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+
+                                <TextBox Text="{Binding EditingMobileNumber, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
+                                         materialDesign:HintAssist.Hint="Mobile Number" materialDesign:HintAssist.IsFloating="True"
+                                         Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+
+                                <TextBox Text="{Binding EditingEmail, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
+                                         materialDesign:HintAssist.Hint="Email" materialDesign:HintAssist.IsFloating="True"
+                                         Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+
+                                <!-- Password Editing Section (Locked by default, unlocked with Admin PIN) -->
+                                <Border BorderBrush="{DynamicResource MaterialDesign.Brush.Divider}" BorderThickness="1" CornerRadius="8" Padding="12,10" Margin="0,0,0,16"
+                                        Background="{DynamicResource MaterialDesign.Brush.Card.Background}">
+                                    <StackPanel>
+                                        <DockPanel LastChildFill="False" Margin="0,0,0,8">
+                                            <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                                                <materialDesign:PackIcon Kind="LockOutline" Width="18" Height="18" Foreground="{DynamicResource MaterialDesign.Brush.Primary}" VerticalAlignment="Center" Margin="0,0,6,0"
+                                                                         Visibility="{Binding IsPasswordEditUnlocked, Converter={StaticResource InverseBoolToVisibilityConverter}}"/>
+                                                <materialDesign:PackIcon Kind="LockOpenVariantOutline" Width="18" Height="18" Foreground="#2E7D32" VerticalAlignment="Center" Margin="0,0,6,0"
+                                                                         Visibility="{Binding IsPasswordEditUnlocked, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+                                                <TextBlock Text="DSM Login Password" FontWeight="SemiBold" FontSize="13" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                            <Button DockPanel.Dock="Right" Content="Re-lock" Style="{StaticResource MaterialDesignOutlinedButton}" Height="24" Padding="8,0" FontSize="11"
+                                                    Command="{Binding RelockPasswordEditCommand}"
+                                                    Visibility="{Binding IsPasswordEditUnlocked, Converter={StaticResource BooleanToVisibilityConverter}}"/>
+                                        </DockPanel>
+
+                                        <!-- Locked State -->
+                                        <StackPanel Visibility="{Binding IsPasswordEditUnlocked, Converter={StaticResource InverseBoolToVisibilityConverter}}">
+                                            <TextBlock Text="Enter Admin / Manager / Owner PIN to unlock password modification:" FontSize="11" Opacity="0.7" Margin="0,0,0,6" TextWrapping="Wrap"/>
+                                            <Grid>
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="8"/>
+                                                    <ColumnDefinition Width="Auto"/>
+                                                </Grid.ColumnDefinitions>
+                                                <PasswordBox Grid.Column="0" x:Name="EditUnlockPinBox"
+                                                             PasswordChanged="EditUnlockPinBox_PasswordChanged"
+                                                             materialDesign:HintAssist.Hint="Admin / Manager / Owner PIN" materialDesign:HintAssist.IsFloating="True"
+                                                             Style="{StaticResource MaterialDesignOutlinedPasswordBox}"/>
+                                                <Button Grid.Column="2" Content="Unlock" Command="{Binding UnlockPasswordEditCommand}" Height="36" Padding="12,0"
+                                                        Style="{StaticResource MaterialDesignRaisedButton}"/>
+                                            </Grid>
+                                            <TextBlock Text="{Binding PasswordUnlockError}" Foreground="#D32F2F" FontSize="11" Margin="2,4,0,0" TextWrapping="Wrap"/>
+                                        </StackPanel>
+
+                                        <!-- Unlocked State -->
+                                        <StackPanel Visibility="{Binding IsPasswordEditUnlocked, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                            <TextBox Text="{Binding EditingNewPassword, UpdateSourceTrigger=PropertyChanged}"
+                                                     materialDesign:HintAssist.Hint="New DSM Password (min 6 chars)" materialDesign:HintAssist.IsFloating="True"
+                                                     Style="{StaticResource MaterialDesignOutlinedTextBox}" Margin="0,0,0,4"/>
+                                            <TextBlock Text="Password updates locally and syncs to PWA cloud on Save." FontSize="11" Foreground="#2E7D32" Margin="2,0,0,0"/>
+                                        </StackPanel>
+                                    </StackPanel>
+                                </Border>
+
+                                <Grid>
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="8"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Button Grid.Column="0" Content="Save" Command="{Binding SaveUserEditCommand}" Height="40"
+                                            Style="{StaticResource MaterialDesignRaisedButton}"/>
+                                    <Button Grid.Column="2" Content="Cancel" Command="{Binding CancelEditUserCommand}" Height="40"
+                                            Style="{StaticResource MaterialDesignOutlinedButton}"/>
+                                </Grid>
+                            </StackPanel>
+                        </Grid>
+
+                        <TextBlock Text="{Binding AccountStatusMessage}" Margin="0,10,0,0" TextWrapping="Wrap"
+                                   FontSize="12" FontWeight="SemiBold" Foreground="{Binding AccountStatusForeground}" TextAlignment="Center"/>
                         </StackPanel>
-                    </Grid>
-                </materialDesign:Card>
+                    </materialDesign:Card>
+                </ScrollViewer>
 
                 <!-- Right Panel: Accounts Grid -->
                 <materialDesign:Card Grid.Column="2" Padding="20" UniformCornerRadius="12" materialDesign:ElevationAssist.Elevation="Dp3">
@@ -173,6 +178,7 @@
                                 <DataGridTextColumn Header="Full Name" Binding="{Binding FullName}" Width="*"/>
                                 <DataGridTextColumn Header="Email" Binding="{Binding Email}" Width="*"/>
                                 <DataGridTextColumn Header="Mobile Number" Binding="{Binding MobileNumber}" Width="130"/>
+                                <DataGridTextColumn Header="Cloud Sync" Binding="{Binding CloudSyncStatusText}" Width="190"/>
                                 <DataGridTextColumn Header="Created Date" Binding="{Binding CreatedAt, StringFormat='dd MMM yyyy'}" Width="120"/>
                                 
                                 <DataGridTemplateColumn Header="Status" Width="100">
@@ -221,8 +227,9 @@
                 </Grid.ColumnDefinitions>
 
                 <!-- Left Panel: Create Assignment -->
-                <materialDesign:Card Grid.Column="0" Padding="20" UniformCornerRadius="12" materialDesign:ElevationAssist.Elevation="Dp3" VerticalAlignment="Top">
-                    <StackPanel>
+                <ScrollViewer Grid.Column="0" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Padding="0,0,4,0">
+                    <materialDesign:Card Padding="20" UniformCornerRadius="12" materialDesign:ElevationAssist.Elevation="Dp3" VerticalAlignment="Top">
+                        <StackPanel>
                         <StackPanel Orientation="Horizontal" Margin="0,0,0,16">
                             <materialDesign:PackIcon Kind="KeyLink" Width="24" Height="24" Foreground="{DynamicResource MaterialDesign.Brush.Primary}"/>
                             <TextBlock Text="Assign Pump &amp; Shift" FontSize="16" FontWeight="Bold" Margin="8,0" VerticalAlignment="Center"/>
@@ -265,8 +272,9 @@
 
                         <TextBlock Text="{Binding AssignmentStatusMessage}" Margin="0,12,0,0" TextWrapping="Wrap"
                                    FontSize="12" FontWeight="SemiBold" Foreground="#D32F2F" TextAlignment="Center"/>
-                    </StackPanel>
-                </materialDesign:Card>
+                        </StackPanel>
+                    </materialDesign:Card>
+                </ScrollViewer>
 
                 <!-- Right Panel: Assignments Grid -->
                 <materialDesign:Card Grid.Column="2" Padding="20" UniformCornerRadius="12" materialDesign:ElevationAssist.Elevation="Dp3">

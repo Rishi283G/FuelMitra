@@ -9,6 +9,7 @@ using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using Serilog;
@@ -49,9 +50,15 @@ public class LedgerTransactionRow
     public bool CanEdit { get; set; }
 }
 
-public partial class DebtorManagementViewModel : ObservableObject
+public partial class DebtorManagementViewModel : ObservableObject, IDisposable
 {
+    private int _debtorRefreshPending;
+    private int _debtorRefreshDispatchScheduled;
+    private int _isDebtorRefreshRunning;
+    private bool _suppressLedgerReloadOnNameChange;
+    private bool _disposed;
     private readonly ICreditorRepository _creditorRepo;
+    private readonly IServiceProvider _services;
     private readonly ICreditorRepaymentRepository _repaymentRepo;
     private readonly IDsmEntryRepository _dsmRepo;
     private readonly PrintService _printService;
@@ -187,6 +194,9 @@ public partial class DebtorManagementViewModel : ObservableObject
 
     partial void OnLedgerDebtorNameChanged(string value)
     {
+        if (_suppressLedgerReloadOnNameChange)
+            return;
+
         if (!string.IsNullOrWhiteSpace(value))
         {
             var row = Debtors.FirstOrDefault(d => d.Name.Trim().Equals(value.Trim(), StringComparison.OrdinalIgnoreCase));
@@ -354,15 +364,16 @@ public partial class DebtorManagementViewModel : ObservableObject
 
     public DebtorManagementViewModel()
     {
-        _creditorRepo = App.Services.GetRequiredService<ICreditorRepository>();
-        _repaymentRepo = App.Services.GetRequiredService<ICreditorRepaymentRepository>();
-        _dsmRepo = App.Services.GetRequiredService<IDsmEntryRepository>();
-        _printService = App.Services.GetRequiredService<PrintService>();
-        _excelExportService = App.Services.GetRequiredService<ExcelExportService>();
-        _dbContext = App.Services.GetRequiredService<FuelProDbContext>();
-        _collectionTypeService = App.Services.GetService<ICollectionTypeService>();
-        _featureService = App.Services.GetService<IFeatureToggleService>();
-        _shiftCycleService = App.Services.GetService<IShiftCycleService>() ?? new ShiftCycleService();
+        _services = App.Services;
+        _creditorRepo = _services.GetRequiredService<ICreditorRepository>();
+        _repaymentRepo = _services.GetRequiredService<ICreditorRepaymentRepository>();
+        _dsmRepo = _services.GetRequiredService<IDsmEntryRepository>();
+        _printService = _services.GetRequiredService<PrintService>();
+        _excelExportService = _services.GetRequiredService<ExcelExportService>();
+        _dbContext = _services.GetRequiredService<FuelProDbContext>();
+        _collectionTypeService = _services.GetService<ICollectionTypeService>();
+        _featureService = _services.GetService<IFeatureToggleService>();
+        _shiftCycleService = _services.GetService<IShiftCycleService>() ?? new ShiftCycleService();
         _selectedRepaymentShift = "Shift A";
 
         if (_collectionTypeService != null)
@@ -370,21 +381,95 @@ public partial class DebtorManagementViewModel : ObservableObject
             _collectionTypeService.CollectionTypesChanged += OnCollectionTypesChanged;
         }
 
-        DsmEntryService.DebtorChanged += () =>
-        {
-            var dispatcher = Application.Current?.Dispatcher;
-            if (dispatcher != null && !dispatcher.CheckAccess())
-            {
-                dispatcher.BeginInvoke(async () => await LoadDataAsync());
-            }
-            else
-            {
-                _ = LoadDataAsync();
-            }
-        };
+        DsmEntryService.DebtorChanged += OnDebtorChanged;
 
         _ = LoadPaymentModesAsync();
         _ = LoadDataAsync();
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        DsmEntryService.DebtorChanged -= OnDebtorChanged;
+        if (_collectionTypeService != null)
+        {
+            _collectionTypeService.CollectionTypesChanged -= OnCollectionTypesChanged;
+        }
+    }
+
+    private void OnDebtorChanged()
+    {
+        if (_disposed) return;
+
+        Interlocked.Exchange(ref _debtorRefreshPending, 1);
+        if (Interlocked.CompareExchange(ref _debtorRefreshDispatchScheduled, 1, 0) != 0)
+            return;
+
+        var dispatcher = Application.Current?.Dispatcher;
+        if (dispatcher != null
+            && !dispatcher.HasShutdownStarted
+            && !dispatcher.HasShutdownFinished
+            && dispatcher.Thread.IsAlive
+            && !dispatcher.CheckAccess())
+        {
+            dispatcher.BeginInvoke(async () =>
+            {
+                Interlocked.Exchange(ref _debtorRefreshDispatchScheduled, 0);
+                await ProcessDebtorRefreshQueueAsync();
+            });
+        }
+        else
+        {
+            Interlocked.Exchange(ref _debtorRefreshDispatchScheduled, 0);
+            _ = ProcessDebtorRefreshQueueAsync();
+        }
+    }
+
+    private async Task ProcessDebtorRefreshQueueAsync()
+    {
+        if (_disposed || Interlocked.CompareExchange(ref _isDebtorRefreshRunning, 1, 0) != 0)
+            return;
+
+        try
+        {
+            while (!_disposed && Interlocked.Exchange(ref _debtorRefreshPending, 0) == 1)
+            {
+                var preservedDebtorName = LedgerDebtorName;
+                var preservedStartDate = LedgerStartDate;
+                var preservedEndDate = LedgerEndDate;
+
+                await LoadDataAsync();
+
+                if (!string.IsNullOrWhiteSpace(preservedDebtorName))
+                {
+                    _suppressLedgerReloadOnNameChange = true;
+                    try
+                    {
+                        if (!string.Equals(LedgerDebtorName, preservedDebtorName, StringComparison.Ordinal))
+                        {
+                            LedgerDebtorName = preservedDebtorName;
+                        }
+                        LedgerStartDate = preservedStartDate;
+                        LedgerEndDate = preservedEndDate;
+                    }
+                    finally
+                    {
+                        _suppressLedgerReloadOnNameChange = false;
+                    }
+
+                    await LoadLedgerAsync();
+                }
+            }
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _isDebtorRefreshRunning, 0);
+            if (!_disposed && Volatile.Read(ref _debtorRefreshPending) == 1)
+            {
+                OnDebtorChanged();
+            }
+        }
     }
 
     private void OnCollectionTypesChanged()
@@ -457,7 +542,7 @@ public partial class DebtorManagementViewModel : ObservableObject
         IsLoading = true;
         try
         {
-            using var context = App.Services.GetRequiredService<FuelProDbContext>();
+            using var context = _services.GetRequiredService<FuelProDbContext>();
 
             var personalDebtorsTask = LoadDsmPersonalDebtorsAsync();
             var creditors = await context.Creditors.ToListAsync();
@@ -511,28 +596,7 @@ public partial class DebtorManagementViewModel : ObservableObject
                 .GroupBy(r => r.CreditorName.Trim().ToLower())
                 .ToDictionary(g => g.Key, g => g.Sum(r => r.Amount));
 
-            var allOpeningBalances = await context.OpeningBalances
-                .AsNoTracking()
-                .Where(o => o.EntityType == "Debtor" && o.IsActive)
-                .ToListAsync();
-
-            var obByCreditorId = new Dictionary<int, double>();
-            var obByName = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-            foreach (var ob in allOpeningBalances)
-            {
-                if (ob.CreditorId.HasValue)
-                {
-                    obByCreditorId[ob.CreditorId.Value] = ob.Amount;
-                }
-                else if (int.TryParse(ob.EntityIdentifier, out var cid))
-                {
-                    obByCreditorId[cid] = ob.Amount;
-                }
-                else if (!string.IsNullOrWhiteSpace(ob.EntityIdentifier))
-                {
-                    obByName[ob.EntityIdentifier.Trim()] = ob.Amount;
-                }
-            }
+            var openingLookup = await LoadDebtorOpeningBalanceLookupAsync(context);
 
             await personalDebtorsTask;
 
@@ -543,15 +607,7 @@ public partial class DebtorManagementViewModel : ObservableObject
                 debitsGrouped.TryGetValue(key, out var totalDebt);
                 repaymentsGrouped.TryGetValue(key, out var totalRepayment);
 
-                double openingBal = 0.0;
-                if (obByCreditorId.TryGetValue(c.CreditorId, out var obAmount))
-                {
-                    openingBal = obAmount;
-                }
-                else if (obByName.TryGetValue(c.Name.Trim(), out var obByNameAmount))
-                {
-                    openingBal = obByNameAmount;
-                }
+                double openingBal = openingLookup.Resolve(c.CreditorId, c.Name);
 
                 rows.Add(new DebtorDisplayRow
                 {
@@ -967,7 +1023,7 @@ public partial class DebtorManagementViewModel : ObservableObject
             var end = LedgerEndDate.Date;
             var name = LedgerDebtorName.Trim();
 
-            using var context = App.Services.GetRequiredService<FuelProDbContext>();
+            using var context = _services.GetRequiredService<FuelProDbContext>();
 
             // Query all debits for this debtor directly from DebitEntries table
             var rawDebits = await context.DebitEntries
@@ -1006,34 +1062,13 @@ public partial class DebtorManagementViewModel : ObservableObject
                 .Where(r => !string.IsNullOrWhiteSpace(r.CreditorName) && r.CreditorName.Trim().Equals(name, StringComparison.OrdinalIgnoreCase))
                 .ToList();
 
-            // 1. Fetch historical opening balance
-            double historicalOpening = 0.0;
+            // 1. Fetch historical opening balance using the same shared lookup as LoadDataAsync
             var creditor = await context.Creditors
                 .AsNoTracking()
-                .FirstOrDefaultAsync(c => c.Name.ToLower() == name.ToLower());
+                .FirstOrDefaultAsync(c => c.Name.Trim().ToLower() == name.ToLower());
 
-            if (creditor != null)
-            {
-                var ob = await context.OpeningBalances
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(o => o.EntityType == "Debtor" 
-                        && (o.CreditorId == creditor.CreditorId || o.EntityIdentifier == creditor.CreditorId.ToString()) 
-                        && o.IsActive);
-                if (ob != null)
-                {
-                    historicalOpening = ob.Amount;
-                }
-            }
-            else
-            {
-                var ob = await context.OpeningBalances
-                    .AsNoTracking()
-                    .FirstOrDefaultAsync(o => o.EntityType == "Debtor" && o.EntityIdentifier == name && o.IsActive);
-                if (ob != null)
-                {
-                    historicalOpening = ob.Amount;
-                }
-            }
+            var openingLookup = await LoadDebtorOpeningBalanceLookupAsync(context);
+            double historicalOpening = openingLookup.Resolve(creditor?.CreditorId, name);
 
             // 2. Calculate period opening balance before start date:
             // Period Opening Balance = Historical Opening Balance + prior operational debits - prior repayments
@@ -1042,8 +1077,8 @@ public partial class DebtorManagementViewModel : ObservableObject
             double openingBalance = historicalOpening + openingDebits - openingCredits;
 
             // Check day lock status
-            var dayLockService = App.Services.GetRequiredService<IDayLockService>();
-            var auth = App.Services.GetRequiredService<AuthService>();
+            var dayLockService = _services.GetRequiredService<IDayLockService>();
+            var auth = _services.GetRequiredService<AuthService>();
             var isOwner = auth.CurrentUser?.IsOwner ?? false;
 
             var uniqueDates = allDebits.Select(x => x.Date.Date)
@@ -1367,7 +1402,24 @@ public partial class DebtorManagementViewModel : ObservableObject
                 var entry = await context.DebitEntries.FindAsync(tx.TransactionId);
                 if (entry != null)
                 {
+                    var parentDsmEntryId = entry.DsmEntryId;
+                    var deletedAmount = (decimal)entry.Amount;
                     context.DebitEntries.Remove(entry);
+
+                    var parentDsm = await context.DsmEntries
+                        .Include(e => e.DebitEntries)
+                        .FirstOrDefaultAsync(e => e.DsmEntryId == parentDsmEntryId);
+                    if (parentDsm != null)
+                    {
+                        var remainingDebits = parentDsm.DebitEntries
+                            .Where(d => d.DebitId != entry.DebitId)
+                            .Sum(d => (decimal)d.Amount);
+                        parentDsm.TotalCreditors = remainingDebits;
+                        parentDsm.TotalCollection = parentDsm.TotalInDirect + remainingDebits;
+                        parentDsm.Mismatch = parentDsm.Mismatch - deletedAmount;
+                        parentDsm.UpdatedAt = DateTime.Now;
+                    }
+
                     await context.SaveChangesAsync();
 
                     await auditLogService.LogAsync(
@@ -1407,6 +1459,8 @@ public partial class DebtorManagementViewModel : ObservableObject
             DsmEntryService.RaiseDsmEntryChanged();
             await LoadDataAsync();
             await LoadLedgerAsync();
+            var syncEngine = App.Services.GetService<FuelPro.Sync.SyncEngine>();
+            if (syncEngine != null) _ = syncEngine.ForceSyncAsync();
         }
         catch (Exception ex)
         {
@@ -1858,22 +1912,8 @@ public partial class DebtorManagementViewModel : ObservableObject
                 .GroupBy(r => r.CreditorName.Trim().ToLower())
                 .ToDictionary(g => g.Key, g => g.Sum(r => r.Amount));
 
-            using var summaryCtx = App.Services.GetRequiredService<FuelProDbContext>();
-            var activeOpeningBalances = await summaryCtx.OpeningBalances
-                .AsNoTracking()
-                .Where(o => o.EntityType == "Debtor" && o.IsActive)
-                .ToListAsync();
-            var obByCreditorId = new Dictionary<int, double>();
-            var obByName = new Dictionary<string, double>(StringComparer.OrdinalIgnoreCase);
-            foreach (var ob in activeOpeningBalances)
-            {
-                if (ob.CreditorId.HasValue)
-                    obByCreditorId[ob.CreditorId.Value] = ob.Amount;
-                else if (int.TryParse(ob.EntityIdentifier, out var cid))
-                    obByCreditorId[cid] = ob.Amount;
-                else if (!string.IsNullOrWhiteSpace(ob.EntityIdentifier))
-                    obByName[ob.EntityIdentifier.Trim()] = ob.Amount;
-            }
+            using var summaryCtx = _services.GetRequiredService<FuelProDbContext>();
+            var openingLookup = await LoadDebtorOpeningBalanceLookupAsync(summaryCtx);
 
             double overallOutstanding = 0;
             int activeCount = 0;
@@ -1882,9 +1922,7 @@ public partial class DebtorManagementViewModel : ObservableObject
                 var key = c.Name.Trim().ToLower();
                 debitsGrouped.TryGetValue(key, out var totalDebt);
                 repaymentsGrouped.TryGetValue(key, out var totalRepayment);
-                double openingBal = obByCreditorId.TryGetValue(c.CreditorId, out var obAmt)
-                    ? obAmt
-                    : (obByName.TryGetValue(c.Name.Trim(), out var obNameAmt) ? obNameAmt : 0.0);
+                double openingBal = openingLookup.Resolve(c.CreditorId, c.Name);
                 var balance = openingBal + totalDebt - totalRepayment;
                 if (balance > 0.01)
                 {
@@ -1901,6 +1939,62 @@ public partial class DebtorManagementViewModel : ObservableObject
             _logger.Error(ex, "Failed to load financial summary in merged view");
         }
         finally { IsFinancialLoading = false; }
+    }
+
+    private static async Task<DebtorOpeningBalanceLookup> LoadDebtorOpeningBalanceLookupAsync(FuelProDbContext context)
+    {
+        var allOpeningBalances = await context.OpeningBalances
+            .AsNoTracking()
+            .Where(o => o.EntityType == "Debtor" && o.IsActive)
+            .ToListAsync();
+        return new DebtorOpeningBalanceLookup(allOpeningBalances);
+    }
+
+    internal sealed class DebtorOpeningBalanceLookup
+    {
+        private readonly Dictionary<int, double> _byCreditorId = new();
+        private readonly Dictionary<int, double> _legacyUnlinkedByIdentifierId = new();
+        private readonly Dictionary<string, double> _byName = new(StringComparer.OrdinalIgnoreCase);
+
+        public DebtorOpeningBalanceLookup(IEnumerable<OpeningBalance> activeDebtorOpeningBalances)
+        {
+            foreach (var ob in activeDebtorOpeningBalances)
+            {
+                if (ob.CreditorId.HasValue)
+                {
+                    // Explicit CreditorId owns this record exclusively; never also bind by raw EntityIdentifier.
+                    _byCreditorId[ob.CreditorId.Value] = ob.Amount;
+                }
+                else if (int.TryParse(ob.EntityIdentifier?.Trim(), out var cid))
+                {
+                    _legacyUnlinkedByIdentifierId[cid] = ob.Amount;
+                }
+                else if (!string.IsNullOrWhiteSpace(ob.EntityIdentifier))
+                {
+                    _byName[ob.EntityIdentifier.Trim()] = ob.Amount;
+                }
+            }
+        }
+
+        public double Resolve(int? creditorId, string debtorName)
+        {
+            if (creditorId.HasValue)
+            {
+                if (_byCreditorId.TryGetValue(creditorId.Value, out var obAmount))
+                    return obAmount;
+
+                if (_legacyUnlinkedByIdentifierId.TryGetValue(creditorId.Value, out var legacyAmount))
+                    return legacyAmount;
+            }
+
+            if (!string.IsNullOrWhiteSpace(debtorName) &&
+                _byName.TryGetValue(debtorName.Trim(), out var obByNameAmount))
+            {
+                return obByNameAmount;
+            }
+
+            return 0.0;
+        }
     }
 
     [RelayCommand]

@@ -45,6 +45,9 @@ public class DuplicateDataInspectionService : IDuplicateDataInspectionService
 
         report.BrokenForeignKeys = await CountBrokenForeignKeysAsync();
 
+        report.MismatchedSlavePrimaries = await FindMismatchedSlavePrimariesAsync();
+        report.DuplicateShiftDsmGroups = await FindDuplicateShiftDsmGroupsAsync();
+
         _cachedReport = report;
 
         _logger.Information(
@@ -160,19 +163,25 @@ public class DuplicateDataInspectionService : IDuplicateDataInspectionService
                     bool isDuplicate = false;
                     string reason = string.Empty;
 
-                    var slip1 = (canonical.SlipNumber ?? string.Empty).Trim();
-                    var slip2 = (candidate.SlipNumber ?? string.Empty).Trim();
+                    var slip1 = !string.IsNullOrWhiteSpace(canonical.SlipNumber)
+                        ? canonical.SlipNumber.Trim()
+                        : (canonical.ChequeNo ?? string.Empty).Trim();
+                    var slip2 = !string.IsNullOrWhiteSpace(candidate.SlipNumber)
+                        ? candidate.SlipNumber.Trim()
+                        : (candidate.ChequeNo ?? string.Empty).Trim();
 
                     var veh1 = (canonical.VehicleNumber ?? string.Empty).Trim();
                     var veh2 = (candidate.VehicleNumber ?? string.Empty).Trim();
 
-                    // If non-empty SlipNumbers exist on both, they must match
+                    // If non-empty SlipNumbers exist on both, they must match (and if both carry non-empty VehicleNumber, vehicles must not conflict)
                     if (!string.IsNullOrEmpty(slip1) && !string.IsNullOrEmpty(slip2))
                     {
-                        if (string.Equals(slip1, slip2, StringComparison.OrdinalIgnoreCase))
+                        if (string.Equals(slip1, slip2, StringComparison.OrdinalIgnoreCase)
+                            && (string.IsNullOrEmpty(veh1) || string.IsNullOrEmpty(veh2)
+                                || string.Equals(veh1, veh2, StringComparison.OrdinalIgnoreCase)))
                         {
                             isDuplicate = true;
-                            reason = $"Matching SlipNumber '{slip1}'";
+                            reason = $"Matching Slip '{slip1}'";
                         }
                     }
                     // If non-empty VehicleNumbers exist on both, they must match
@@ -455,6 +464,444 @@ public class DuplicateDataInspectionService : IDuplicateDataInspectionService
         {
             _logger.Error(ex, "Failed to find orphan records");
             return new List<OrphanRecord>();
+        }
+    }
+
+    public async Task<List<SlavePrimaryMismatchReportItem>> FindMismatchedSlavePrimariesAsync()
+    {
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            var db = GetDbContext(scope);
+
+            var entries = await db.Set<DsmEntry>()
+                .AsNoTracking()
+                .Include(e => e.Shift)
+                .ToListAsync();
+            var byId = entries.ToDictionary(e => e.DsmEntryId);
+
+            var results = new List<SlavePrimaryMismatchReportItem>();
+            foreach (var slave in entries.Where(e => e.ReconciledToPumpId.HasValue).OrderByDescending(e => e.DsmEntryId))
+            {
+                var targetId = slave.ReconciledToPumpId!.Value;
+                string? reason = null;
+                DsmEntry? primary = null;
+
+                if (targetId == slave.DsmEntryId)
+                {
+                    reason = "Self-reference (ReconciledToPumpId == own DsmEntryId)";
+                }
+                else if (targetId <= 0 || !byId.TryGetValue(targetId, out primary))
+                {
+                    reason = "Linked primary DsmEntry not found";
+                }
+                else if (primary.ReconciledToPumpId.HasValue)
+                {
+                    reason = $"Target #{targetId} is itself a slave (linked to #{primary.ReconciledToPumpId})";
+                }
+                else
+                {
+                    var reasons = new List<string>();
+                    if (primary.ShiftId != slave.ShiftId)
+                        reasons.Add($"ShiftId differs (slave={slave.ShiftId}, primary={primary.ShiftId})");
+                    var slaveName = (slave.DsmName ?? string.Empty).Trim();
+                    var primaryName = (primary.DsmName ?? string.Empty).Trim();
+                    if (!string.Equals(slaveName, primaryName, StringComparison.OrdinalIgnoreCase))
+                        reasons.Add($"DsmName differs (slave='{slaveName}', primary='{primaryName}')");
+
+                    if (reasons.Count > 0)
+                        reason = string.Join("; ", reasons);
+                }
+
+                if (reason != null)
+                {
+                    results.Add(new SlavePrimaryMismatchReportItem
+                    {
+                        SlaveDsmEntryId = slave.DsmEntryId,
+                        SlaveShiftId = slave.ShiftId,
+                        ShiftDate = slave.Shift?.ShiftDate,
+                        ShiftType = slave.Shift?.ShiftType ?? string.Empty,
+                        SlavePumpId = slave.PumpId,
+                        SlaveDsmName = slave.DsmName ?? string.Empty,
+                        ReconciledToPumpId = slave.ReconciledToPumpId,
+                        PrimaryShiftId = primary?.ShiftId,
+                        PrimaryPumpId = primary?.PumpId,
+                        PrimaryDsmName = primary?.DsmName ?? "(missing)",
+                        SlaveGrossSales = (double)slave.GrossSales,
+                        MismatchReason = reason
+                    });
+                }
+            }
+
+            return results;
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to find mismatched slave primaries");
+            return new List<SlavePrimaryMismatchReportItem>();
+        }
+    }
+
+    public async Task<List<DuplicateShiftDsmGroupReportItem>> FindDuplicateShiftDsmGroupsAsync()
+    {
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            var db = GetDbContext(scope);
+
+            var entries = await db.Set<DsmEntry>()
+                .AsNoTracking()
+                .Include(e => e.Shift)
+                .Include(e => e.NozzleReadings)
+                .Include(e => e.PaymentCollection)
+                .OrderBy(e => e.CreatedAt)
+                .ThenBy(e => e.DsmEntryId)
+                .ToListAsync();
+
+            var groups = entries
+                .GroupBy(e => new
+                {
+                    e.ShiftId,
+                    DsmName = (e.DsmName ?? string.Empty).Trim().ToLowerInvariant(),
+                    e.PumpId
+                })
+                .Where(g => g.Count() > 1)
+                .OrderByDescending(g => g.Key.ShiftId)
+                .ToList();
+
+            var results = new List<DuplicateShiftDsmGroupReportItem>();
+            foreach (var g in groups)
+            {
+                var ordered = g.OrderBy(e => e.CreatedAt).ThenBy(e => e.DsmEntryId).ToList();
+                var first = ordered[0];
+                bool readingsDiffer = !IsIdenticalNozzleReadings(ordered);
+                int primaryCount = ordered.Count(e => !e.ReconciledToPumpId.HasValue);
+                int slaveCount = ordered.Count(e => e.ReconciledToPumpId.HasValue);
+
+                results.Add(new DuplicateShiftDsmGroupReportItem
+                {
+                    ShiftId = g.Key.ShiftId,
+                    ShiftDate = first.Shift?.ShiftDate,
+                    ShiftType = first.Shift?.ShiftType ?? string.Empty,
+                    PumpId = g.Key.PumpId,
+                    DsmName = (first.DsmName ?? string.Empty).Trim(),
+                    EntryCount = ordered.Count,
+                    EntryIds = ordered.Select(e => e.DsmEntryId).ToList(),
+                    ReadingsDiffer = readingsDiffer,
+                    RoleSummary = $"Primaries={primaryCount}, Slaves={slaveCount}",
+                    Notes = readingsDiffer
+                        ? "Nozzle readings/collections differ — review before manual resolution"
+                        : "Identical nozzle readings"
+                });
+            }
+
+            return results;
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to find duplicate (ShiftId, DsmName, PumpId) groups");
+            return new List<DuplicateShiftDsmGroupReportItem>();
+        }
+    }
+
+    public async Task<ChildDuplicateScanResult> FindDuplicateChildRowsAsync()
+    {
+        var scan = new ChildDuplicateScanResult { ScannedAt = DateTime.Now };
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            var db = GetDbContext(scope);
+
+            var allMappings = await db.Set<SyncIdMapping>().AsNoTracking().ToListAsync();
+            var mappingLookup = allMappings
+                .GroupBy(m => (m.TableName, m.LocalId))
+                .ToDictionary(g => g.Key, g => g.OrderByDescending(m => m.Id).First().RemoteGuid);
+
+            var allLogs = await db.Set<SyncChangeLog>().AsNoTracking()
+                .Where(l => l.Operation != "DELETE")
+                .OrderBy(l => l.Id)
+                .ToListAsync();
+            var machineLookup = allLogs
+                .Where(l => !string.IsNullOrWhiteSpace(l.MachineId))
+                .GroupBy(l => (l.TableName, l.RecordId))
+                .ToDictionary(g => g.Key, g => g.Last().MachineId!.Trim());
+            var insertLogTimeLookup = allLogs
+                .Where(l => l.Operation == "INSERT")
+                .GroupBy(l => (l.TableName, l.RecordId))
+                .ToDictionary(g => g.Key, g => g.First().CreatedAt);
+
+            string GetGuid(string table, int id, string? inlineGuid = null)
+                => !string.IsNullOrWhiteSpace(inlineGuid)
+                    ? inlineGuid.Trim()
+                    : (mappingLookup.TryGetValue((table, id), out var mg) ? mg : "(unmapped)");
+
+            string GetMachine(string table, int id)
+                => machineLookup.TryGetValue((table, id), out var m) ? m : "(local/unknown)";
+
+            // 1. DebitEntries across all debtors
+            var debitGroups = await FindDuplicateDebitEntriesAsync();
+            foreach (var g in debitGroups)
+            {
+                g.OriginalDetails = new ChildDuplicateRowDetail
+                {
+                    TableName = "DebitEntries",
+                    EntityId = g.OriginalRecord.DebitId,
+                    DsmEntryId = g.OriginalRecord.DsmEntryId,
+                    PrimaryLabel = g.OriginalRecord.DebtorName,
+                    SecondaryLabel = $"Slip: {(!string.IsNullOrWhiteSpace(g.OriginalRecord.SlipNumber) ? g.OriginalRecord.SlipNumber : g.OriginalRecord.ChequeNo) ?? "-"} | Veh: {g.OriginalRecord.VehicleNumber ?? "-"}",
+                    Amount = g.OriginalRecord.Amount,
+                    SyncGuid = GetGuid("DebitEntries", g.OriginalRecord.DebitId),
+                    CreatedAt = g.OriginalRecord.CreatedAt,
+                    MachineId = GetMachine("DebitEntries", g.OriginalRecord.DebitId),
+                    Notes = "Canonical (kept)"
+                };
+                foreach (var dup in g.DuplicateRecords)
+                {
+                    g.DuplicateDetails.Add(new ChildDuplicateRowDetail
+                    {
+                        TableName = "DebitEntries",
+                        EntityId = dup.DebitId,
+                        DsmEntryId = dup.DsmEntryId,
+                        PrimaryLabel = dup.DebtorName,
+                        SecondaryLabel = $"Slip: {(!string.IsNullOrWhiteSpace(dup.SlipNumber) ? dup.SlipNumber : dup.ChequeNo) ?? "-"} | Veh: {dup.VehicleNumber ?? "-"}",
+                        Amount = dup.Amount,
+                        SyncGuid = GetGuid("DebitEntries", dup.DebitId),
+                        CreatedAt = dup.CreatedAt,
+                        MachineId = GetMachine("DebitEntries", dup.DebitId),
+                        Notes = g.Reason
+                    });
+                }
+            }
+            scan.DebitGroups = debitGroups;
+            scan.DebtorSummaries = debitGroups
+                .GroupBy(g => (g.OriginalRecord.DebtorName ?? string.Empty).Trim(), StringComparer.OrdinalIgnoreCase)
+                .Select(g => new DebtorDuplicateSummaryItem
+                {
+                    DebtorName = g.Key,
+                    GroupCount = g.Count(),
+                    DuplicateRowCount = g.Sum(x => x.DuplicateCount),
+                    TotalExtraAmount = g.Sum(x => x.TotalExtraAmount)
+                })
+                .OrderByDescending(s => s.TotalExtraAmount)
+                .ToList();
+
+            // 2. CashDenominations duplicate check (same DsmEntryId + CashType)
+            var cashRows = await db.Set<CashDenomination>().AsNoTracking()
+                .OrderBy(c => c.CashDenomId)
+                .ToListAsync();
+            foreach (var grp in cashRows.GroupBy(c => new { c.DsmEntryId, Type = (c.CashType ?? string.Empty).Trim().ToUpperInvariant() }).Where(g => g.Count() > 1))
+            {
+                var ordered = grp.OrderBy(c => c.CashDenomId).ToList();
+                var orig = ordered[0];
+                var dups = ordered.Skip(1).ToList();
+                var cg = new CashDenomDuplicateGroup
+                {
+                    DsmEntryId = orig.DsmEntryId,
+                    CashType = orig.CashType,
+                    OriginalRecord = orig,
+                    DuplicateRecords = dups,
+                    Reason = $"Duplicate CashDenomination ({orig.CashType}) on DsmEntry #{orig.DsmEntryId}",
+                    OriginalDetails = new ChildDuplicateRowDetail
+                    {
+                        TableName = "CashDenominations",
+                        EntityId = orig.CashDenomId,
+                        DsmEntryId = orig.DsmEntryId,
+                        PrimaryLabel = orig.CashType,
+                        Amount = orig.TotalAmount,
+                        SyncGuid = GetGuid("CashDenominations", orig.CashDenomId),
+                        CreatedAt = insertLogTimeLookup.TryGetValue(("CashDenominations", orig.CashDenomId), out var oct) ? oct : DateTime.MinValue,
+                        MachineId = GetMachine("CashDenominations", orig.CashDenomId)
+                    }
+                };
+                foreach (var d in dups)
+                {
+                    cg.DuplicateDetails.Add(new ChildDuplicateRowDetail
+                    {
+                        TableName = "CashDenominations",
+                        EntityId = d.CashDenomId,
+                        DsmEntryId = d.DsmEntryId,
+                        PrimaryLabel = d.CashType,
+                        Amount = d.TotalAmount,
+                        SyncGuid = GetGuid("CashDenominations", d.CashDenomId),
+                        CreatedAt = insertLogTimeLookup.TryGetValue(("CashDenominations", d.CashDenomId), out var dct) ? dct : DateTime.MinValue,
+                        MachineId = GetMachine("CashDenominations", d.CashDenomId),
+                        Notes = cg.Reason
+                    });
+                }
+                scan.CashDenomGroups.Add(cg);
+            }
+
+            // 3. PaymentCollections duplicate check (same DsmEntryId)
+            var pcRows = await db.Set<PaymentCollection>().AsNoTracking()
+                .Include(p => p.Items)
+                .OrderBy(p => p.PaymentId)
+                .ToListAsync();
+            foreach (var grp in pcRows.GroupBy(p => p.DsmEntryId).Where(g => g.Count() > 1))
+            {
+                var ordered = grp.OrderBy(p => p.PaymentId).ToList();
+                var orig = ordered[0];
+                var dups = ordered.Skip(1).ToList();
+                double CalcPcTotal(PaymentCollection p) => p.TotalDigitalPayments + p.CashDeposit + p.Others - p.CollectionReduction;
+                var pg = new PaymentCollectionDuplicateGroup
+                {
+                    DsmEntryId = orig.DsmEntryId,
+                    OriginalRecord = orig,
+                    DuplicateRecords = dups,
+                    Reason = $"Duplicate PaymentCollection on DsmEntry #{orig.DsmEntryId}",
+                    OriginalDetails = new ChildDuplicateRowDetail
+                    {
+                        TableName = "PaymentCollections",
+                        EntityId = orig.PaymentId,
+                        DsmEntryId = orig.DsmEntryId,
+                        PrimaryLabel = $"PaymentCollection (DsmEntry #{orig.DsmEntryId})",
+                        Amount = CalcPcTotal(orig),
+                        SyncGuid = GetGuid("PaymentCollections", orig.PaymentId),
+                        CreatedAt = insertLogTimeLookup.TryGetValue(("PaymentCollections", orig.PaymentId), out var opct) ? opct : DateTime.MinValue,
+                        MachineId = GetMachine("PaymentCollections", orig.PaymentId)
+                    }
+                };
+                foreach (var d in dups)
+                {
+                    pg.DuplicateDetails.Add(new ChildDuplicateRowDetail
+                    {
+                        TableName = "PaymentCollections",
+                        EntityId = d.PaymentId,
+                        DsmEntryId = d.DsmEntryId,
+                        PrimaryLabel = $"PaymentCollection (DsmEntry #{d.DsmEntryId})",
+                        Amount = CalcPcTotal(d),
+                        SyncGuid = GetGuid("PaymentCollections", d.PaymentId),
+                        CreatedAt = insertLogTimeLookup.TryGetValue(("PaymentCollections", d.PaymentId), out var dpct) ? dpct : DateTime.MinValue,
+                        MachineId = GetMachine("PaymentCollections", d.PaymentId),
+                        Notes = pg.Reason
+                    });
+                }
+                scan.PaymentCollectionGroups.Add(pg);
+            }
+
+            // 4. Expenses (both proven synced duplicates AND un-proven repeats flagged "Possible legitimate repeat")
+            var allExpenses = await db.Set<Expense>().AsNoTracking()
+                .Include(e => e.DsmEntry)
+                .Where(e => e.DsmEntryId.HasValue && e.DsmEntryId.Value > 0 && e.DsmEntry != null)
+                .OrderBy(e => e.ExpenseId)
+                .ToListAsync();
+            foreach (var grp in allExpenses
+                .GroupBy(e => new { DsmEntryId = e.DsmEntryId!.Value, Desc = (e.Description ?? string.Empty).Trim().ToLowerInvariant(), Amount = Math.Round(e.Amount, 2) })
+                .Where(g => g.Count() > 1))
+            {
+                var ordered = grp.OrderBy(e => e.ExpenseId).ToList();
+                var orig = ordered[0];
+                var dups = ordered.Skip(1).ToList();
+                DateTime origLogTime = insertLogTimeLookup.TryGetValue(("Expenses", orig.ExpenseId), out var ol) ? ol : (orig.DsmEntry?.CreatedAt ?? DateTime.MinValue);
+                bool hasTimeDiff = dups.Any(d =>
+                {
+                    var dt = insertLogTimeLookup.TryGetValue(("Expenses", d.ExpenseId), out var dl) ? dl : (d.DsmEntry?.CreatedAt ?? origLogTime);
+                    return Math.Abs((dt - origLogTime).TotalSeconds) > 5.0;
+                });
+
+                var eg = new ExpenseDuplicateGroup
+                {
+                    OriginalRecord = orig,
+                    DuplicateRecords = dups,
+                    IsPossibleLegitimateRepeat = !hasTimeDiff,
+                    Reason = hasTimeDiff
+                        ? "Proven synced duplicate (>5s between Expense log inserts)"
+                        : "Possible legitimate repeat",
+                    OriginalDetails = new ChildDuplicateRowDetail
+                    {
+                        TableName = "Expenses",
+                        EntityId = orig.ExpenseId,
+                        DsmEntryId = orig.DsmEntryId,
+                        PrimaryLabel = orig.Description,
+                        Amount = orig.Amount,
+                        SyncGuid = GetGuid("Expenses", orig.ExpenseId),
+                        CreatedAt = origLogTime,
+                        MachineId = GetMachine("Expenses", orig.ExpenseId)
+                    }
+                };
+                foreach (var d in dups)
+                {
+                    DateTime dTime = insertLogTimeLookup.TryGetValue(("Expenses", d.ExpenseId), out var dl) ? dl : (d.DsmEntry?.CreatedAt ?? origLogTime);
+                    eg.DuplicateDetails.Add(new ChildDuplicateRowDetail
+                    {
+                        TableName = "Expenses",
+                        EntityId = d.ExpenseId,
+                        DsmEntryId = d.DsmEntryId,
+                        PrimaryLabel = d.Description,
+                        Amount = d.Amount,
+                        SyncGuid = GetGuid("Expenses", d.ExpenseId),
+                        CreatedAt = dTime,
+                        MachineId = GetMachine("Expenses", d.ExpenseId),
+                        IsPossibleLegitimateRepeat = !hasTimeDiff,
+                        Notes = eg.Reason
+                    });
+                }
+                scan.ExpenseGroups.Add(eg);
+            }
+
+            // 5. DsmPersonalDebtors duplicate check
+            var pds = await db.Set<DsmPersonalDebtor>().AsNoTracking()
+                .OrderBy(p => p.Id)
+                .ToListAsync();
+            foreach (var grp in pds
+                .GroupBy(p => new
+                {
+                    p.DsmEntryId,
+                    Date = p.Date.Date,
+                    Dsm = (p.DsmName ?? string.Empty).Trim().ToLowerInvariant(),
+                    Remarks = (p.Remarks ?? string.Empty).Trim().ToLowerInvariant(),
+                    Amount = Math.Round(p.Amount, 2),
+                    Method = (p.PaymentMethod ?? string.Empty).Trim().ToLowerInvariant()
+                })
+                .Where(g => g.Count() > 1))
+            {
+                var ordered = grp.OrderBy(p => p.Id).ToList();
+                var orig = ordered[0];
+                var dups = ordered.Skip(1).ToList();
+                var pg = new PersonalDebtorDuplicateGroup
+                {
+                    DsmEntryId = orig.DsmEntryId,
+                    DsmName = orig.DsmName,
+                    OriginalRecord = orig,
+                    DuplicateRecords = dups,
+                    Reason = $"Duplicate DsmPersonalDebtor ({orig.DsmName}, ₹{orig.Amount:N2})",
+                    OriginalDetails = new ChildDuplicateRowDetail
+                    {
+                        TableName = "DsmPersonalDebtors",
+                        EntityId = orig.Id,
+                        DsmEntryId = orig.DsmEntryId,
+                        PrimaryLabel = orig.DsmName,
+                        SecondaryLabel = orig.Remarks ?? "-",
+                        Amount = orig.Amount,
+                        SyncGuid = GetGuid("DsmPersonalDebtors", orig.Id, orig.SyncGuid),
+                        CreatedAt = orig.CreatedAt,
+                        MachineId = GetMachine("DsmPersonalDebtors", orig.Id)
+                    }
+                };
+                foreach (var d in dups)
+                {
+                    pg.DuplicateDetails.Add(new ChildDuplicateRowDetail
+                    {
+                        TableName = "DsmPersonalDebtors",
+                        EntityId = d.Id,
+                        DsmEntryId = d.DsmEntryId,
+                        PrimaryLabel = d.DsmName,
+                        SecondaryLabel = d.Remarks ?? "-",
+                        Amount = d.Amount,
+                        SyncGuid = GetGuid("DsmPersonalDebtors", d.Id, d.SyncGuid),
+                        CreatedAt = d.CreatedAt,
+                        MachineId = GetMachine("DsmPersonalDebtors", d.Id),
+                        Notes = pg.Reason
+                    });
+                }
+                scan.PersonalDebtorGroups.Add(pg);
+            }
+
+            return scan;
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to find duplicate child rows across all tables");
+            return scan;
         }
     }
 

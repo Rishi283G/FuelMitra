@@ -121,8 +121,15 @@ public class DsmEntryService
         IEnumerable<int>? connectedPumpIds = null,
         bool suppressChangeNotification = false,
         decimal productSales = 0m,
-        decimal settledDebtorRepayments = 0m)
+        decimal settledDebtorRepayments = 0m,
+        IReadOnlyDictionary<int, double>? mobileSubmittedOpeningReadings = null)
     {
+        var capCheck = _serviceProvider?.GetService<IComputerCapabilityService>()?.EnsureCanModifyOperationalData("Save DSM entry");
+        if (capCheck != null && !capCheck.Success)
+        {
+            return Result<DsmEntry>.Fail(capCheck.Error);
+        }
+
         var syncCoordinator = _serviceProvider.GetService<ISyncSaveCoordinator>();
         IAsyncDisposable? saveScope = null;
         try
@@ -147,7 +154,7 @@ public class DsmEntryService
                         nozzleReadings, payment, debits, testingEntries, expenses, cashDenominations,
                         connectedPumpId, existingEntryId, startTime, endTime,
                         personalDebtors, khandharePetroleumEntries, qrPayments, connectedPumpIds,
-                        productSales, settledDebtorRepayments);
+                        productSales, settledDebtorRepayments, mobileSubmittedOpeningReadings);
 
                     if (!txResult.Success || txResult.Data == null)
                     {
@@ -255,6 +262,19 @@ public class DsmEntryService
                 }
             }
 
+            var capabilityCheck = _serviceProvider?.GetService<IComputerCapabilityService>()?.EnsureCanModifyOperationalData("Save DSM entry");
+            if (capabilityCheck != null && !capabilityCheck.Success)
+            {
+                return Result<DsmEntry>.Fail(capabilityCheck.Error);
+            }
+
+            var openingPermissionError = await ValidateOpeningReadingEditPermissionAsync(
+                null, date, shiftType, nozzleReadings, allEffectivePumps, existingEntryId, mobileSubmittedOpeningReadings);
+            if (openingPermissionError != null)
+            {
+                return Result<DsmEntry>.Fail(openingPermissionError);
+            }
+
             // Check shift lock
             var shiftResult = await _shiftRepo.GetOrCreateShiftAsync(date, shiftType);
             if (!shiftResult.Success) return Result<DsmEntry>.Fail(shiftResult.Error);
@@ -314,45 +334,21 @@ public class DsmEntryService
             var cashResult = await _cashRepo.SaveCashDenominationsAsync(savedEntry.DsmEntryId, cashDenominations);
             if (!cashResult.Success) return Result<DsmEntry>.Fail(cashResult.Error);
 
-            var personalDebtorResult = await _personalDebtorRepo.SavePersonalDebtorsAsync(savedEntry.DsmEntryId, personalDebtors ?? new List<DsmPersonalDebtor>());
-            if (!personalDebtorResult.Success) return Result<DsmEntry>.Fail(personalDebtorResult.Error);
+            if (personalDebtors != null)
+            {
+                var personalDebtorResult = await _personalDebtorRepo.SavePersonalDebtorsAsync(savedEntry.DsmEntryId, personalDebtors);
+                if (!personalDebtorResult.Success) return Result<DsmEntry>.Fail(personalDebtorResult.Error);
+            }
 
-            // Save Khandhare Petroleum Entries
+            // Save Khandhare Petroleum & Cross-DSM QR Entries in place by ID/SyncGuid + 1-to-1 signature fallback
             try
             {
                 using var scope = _serviceProvider.CreateScope();
                 var dbContext = scope.ServiceProvider.GetRequiredService<DbContext>();
-                var existingKP = await dbContext.Set<KhandharePetroleumEntry>().Where(kp => kp.DsmEntryId == savedEntry.DsmEntryId).ToListAsync();
-                dbContext.Set<KhandharePetroleumEntry>().RemoveRange(existingKP);
-
-                if (khandharePetroleumEntries != null && khandharePetroleumEntries.Count > 0)
-                {
-                    foreach (var kp in khandharePetroleumEntries)
-                    {
-                        kp.DsmEntryId = savedEntry.DsmEntryId;
-                        kp.DsmEntry = null;
-                        kp.DsmName = dsmName;
-                        kp.Date = shift.ShiftDate;
-                    }
-                    dbContext.Set<KhandharePetroleumEntry>().AddRange(khandharePetroleumEntries);
-                }
-
-                // Save Cross-DSM QR Payments
-                var existingQr = await dbContext.Set<DsmQrPaymentEntry>().Where(q => q.DsmEntryId == savedEntry.DsmEntryId).ToListAsync();
-                dbContext.Set<DsmQrPaymentEntry>().RemoveRange(existingQr);
-
-                if (qrPayments != null && qrPayments.Count > 0)
-                {
-                    foreach (var q in qrPayments)
-                    {
-                        q.DsmEntryId = savedEntry.DsmEntryId;
-                        q.DsmEntry = null;
-                        q.DsmName = dsmName;
-                        q.Date = shift.ShiftDate;
-                    }
-                    dbContext.Set<DsmQrPaymentEntry>().AddRange(qrPayments);
-                }
-
+                await ChildCollectionReconciler.ReconcileKhandharePetroleumEntriesAsync(
+                    dbContext, savedEntry.DsmEntryId, dsmName, shift.ShiftDate, khandharePetroleumEntries);
+                await ChildCollectionReconciler.ReconcileQrPaymentEntriesAsync(
+                    dbContext, savedEntry.DsmEntryId, dsmName, shift.ShiftDate, qrPayments);
                 await dbContext.SaveChangesAsync();
             }
             catch (Exception ex)
@@ -364,6 +360,7 @@ public class DsmEntryService
             var fullResult = await _dsmRepo.GetFullEntryAsync(savedEntry.DsmEntryId);
             if (fullResult.Success && fullResult.Data != null)
             {
+                var splitSettings = await ResolvePaymentSplitSettingsAsync(shiftType);
                 var calcDto = ToCalculationDto(
                     fullResult.Data,
                     paymentFallback: payment,
@@ -375,7 +372,8 @@ public class DsmEntryService
                     kpFallback: khandharePetroleumEntries,
                     qrFallback: qrPayments,
                     productSales: productSales,
-                    settledDebtorRepayments: settledDebtorRepayments);
+                    settledDebtorRepayments: settledDebtorRepayments,
+                    splitSettings: splitSettings);
 
                 var calc = _dsmCalculationService.Calculate(calcDto);
                 var totalConnectedGross = (decimal)effectiveConnectedPumps
@@ -384,7 +382,11 @@ public class DsmEntryService
                 var existingSlavesRes = await _dsmRepo.GetEntriesForShiftAsync(shift.ShiftId);
                 var existingSlaves = existingSlavesRes.Success && existingSlavesRes.Data != null ? existingSlavesRes.Data : new List<DsmEntry>();
                 var slaveTesting = (decimal)effectiveConnectedPumps.Sum(spId =>
-                    existingSlaves.Where(e => e.PumpId == spId && e.TestingEntries != null)
+                    existingSlaves.Where(e => e.PumpId == spId
+                                           && e.ReconciledToPumpId.HasValue
+                                           && (e.ReconciledToPumpId == savedEntry.DsmEntryId || e.ReconciledToPumpId == pumpId)
+                                           && string.Equals((e.DsmName ?? string.Empty).Trim(), (dsmName ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase)
+                                           && e.TestingEntries != null)
                                   .SelectMany(e => e.TestingEntries)
                                   .Sum(t => t.Amount));
                 var groupTesting = (fullResult.Data.TestingEntries?.Sum(t => (decimal)t.Amount) ?? 0m) + slaveTesting;
@@ -487,7 +489,11 @@ public class DsmEntryService
             foreach (var slavePumpId in effectiveConnectedPumps)
             {
                 var existingSlaveEntry = shiftEntries.FirstOrDefault(e =>
-                    savedEntry.DsmEntryId != 0 && e.ReconciledToPumpId == savedEntry.DsmEntryId && e.PumpId == slavePumpId);
+                    savedEntry.DsmEntryId != 0
+                    && e.ReconciledToPumpId == savedEntry.DsmEntryId
+                    && e.PumpId == slavePumpId
+                    && e.ShiftId == shift.ShiftId
+                    && string.Equals((e.DsmName ?? string.Empty).Trim(), (dsmName ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase));
 
                 var connectedEntry = new DsmEntry
                 {
@@ -531,11 +537,16 @@ public class DsmEntryService
                 }
             }
 
-            // Remove orphaned slave entries (e.g. if edited connection group had more slaves previously)
+            // Remove orphaned slave entries (e.g. if edited connection group removed a previously attached pump)
             var orphanedSlaves = shiftEntries.Where(e =>
                 savedEntry.DsmEntryId != 0
-                && e.ReconciledToPumpId == savedEntry.DsmEntryId
-                && !activeSlaveEntryIds.Contains(e.DsmEntryId)).ToList();
+                && e.DsmEntryId != savedEntry.DsmEntryId
+                && e.ShiftId == shift.ShiftId
+                && e.ReconciledToPumpId.HasValue
+                && (e.ReconciledToPumpId == savedEntry.DsmEntryId || (e.ReconciledToPumpId == pumpId && e.PumpId != pumpId))
+                && string.Equals((e.DsmName ?? string.Empty).Trim(), (dsmName ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase)
+                && !activeSlaveEntryIds.Contains(e.DsmEntryId)
+                && !effectiveConnectedPumps.Contains(e.PumpId)).ToList();
 
             if (orphanedSlaves.Count > 0)
             {
@@ -672,85 +683,224 @@ public class DsmEntryService
             var usedSlaveIds = new HashSet<int>();
             var summaries = new List<DsmEntrySummaryDto>();
 
-            var allPrimaryIds = new HashSet<int>(primaryEntries.Select(p => p.DsmEntryId));
-            int sequenceCounter = 1;
-            foreach (var primary in primaryEntries)
+            DbContext? readDb = null;
+            IServiceScope? readScope = null;
+            List<CollectionTypeMaster>? collectionTypes = null;
+            try
             {
-                var primaryConnectedPumps = primary.GetEffectiveConnectedPumpIds();
-                var connectedSlaves = allSlaves
-                    .Where(e => !usedSlaveIds.Contains(e.DsmEntryId)
-                        && (e.ReconciledToPumpId == primary.DsmEntryId 
-                            || (!allPrimaryIds.Contains(e.ReconciledToPumpId!.Value)
-                                && ((primaryConnectedPumps.Contains(e.PumpId) && string.Equals((e.DsmName ?? "").Trim(), (primary.DsmName ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
-                                    || (primary.ConnectedPumpId.HasValue && e.PumpId == primary.ConnectedPumpId.Value && string.Equals((e.DsmName ?? "").Trim(), (primary.DsmName ?? "").Trim(), StringComparison.OrdinalIgnoreCase))
-                                    || (e.ReconciledToPumpId == primary.PumpId && string.Equals((e.DsmName ?? "").Trim(), (primary.DsmName ?? "").Trim(), StringComparison.OrdinalIgnoreCase))))))
-                    .ToList();
-
-                foreach (var s in connectedSlaves)
+                if (_serviceProvider != null)
                 {
-                    usedSlaveIds.Add(s.DsmEntryId);
+                    readScope = _serviceProvider.CreateScope();
+                    readDb = ResolveAtomicDbContext(readScope.ServiceProvider);
+                    var colSvc = readScope.ServiceProvider.GetService<ICollectionTypeService>();
+                    if (colSvc != null)
+                    {
+                        collectionTypes = await colSvc.GetAllCollectionTypesAsync();
+                    }
                 }
 
-                var group = new List<DsmEntry> { primary };
-                group.AddRange(connectedSlaves);
-
-                var distinctNozzles = group
-                    .SelectMany(e => (e.NozzleReadings ?? new List<NozzleReading>()).Select(n => (PumpId: e.PumpId, Reading: n)))
-                    .GroupBy(x => (x.PumpId, x.Reading.NozzleNumber))
-                    .Select(g => g.First().Reading)
-                    .ToList();
-
-                double totalGrossSales = primary.GrossSales > 0 
-                    ? (double)primary.GrossSales 
-                    : (distinctNozzles.Count > 0 ? distinctNozzles.Sum(n => (double)n.Amount) : (double)group.Sum(e => e.GrossSales));
-
-                var calcDto = ToCalculationDto(primary);
-                var calc = _dsmCalculationService.Calculate(calcDto);
-
-                double totalCollection = (primary.TotalCollection > 0)
-                    ? (double)primary.TotalCollection
-                    : (double)calc.TotalCollection;
-
-                double totalTesting = (double)group
-                    .SelectMany(e => e.TestingEntries ?? new List<TestingEntry>())
-                    .Sum(t => t.Amount);
-
-                double netSales = (primary.GrossSales > 0 && primary.NetGrossSales > 0)
-                    ? (double)primary.NetGrossSales
-                    : (totalGrossSales - totalTesting);
-
-                double mismatch;
-                if (primary.TotalCollection > 0)
+                string? shiftType = primaryEntries.FirstOrDefault()?.Shift?.ShiftType ?? allEntries.FirstOrDefault()?.Shift?.ShiftType;
+                if (string.IsNullOrWhiteSpace(shiftType) && readDb != null)
                 {
-                    mismatch = (double)primary.Mismatch;
+                    shiftType = await readDb.Set<Shift>().AsNoTracking()
+                        .Where(s => s.ShiftId == shiftId)
+                        .Select(s => s.ShiftType)
+                        .FirstOrDefaultAsync();
                 }
-                else if (calc.TotalCollection > 0)
+                var splitSettings = await ResolvePaymentSplitSettingsAsync(shiftType, collectionTypes);
+
+                static bool IsOperatorCompatible(string? a, string? b)
                 {
-                    mismatch = totalCollection - netSales;
-                }
-                else
-                {
-                    mismatch = (double)primary.Mismatch;
+                    var left = (a ?? string.Empty).Trim();
+                    var right = (b ?? string.Empty).Trim();
+                    if (string.IsNullOrEmpty(left) || string.IsNullOrEmpty(right)) return true;
+                    return string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
                 }
 
-                summaries.Add(new DsmEntrySummaryDto
+                var allPrimaryIds = new HashSet<int>(primaryEntries.Select(p => p.DsmEntryId));
+                var slavesByPrimaryId = primaryEntries.ToDictionary(p => p.DsmEntryId, _ => new List<DsmEntry>());
+
+                // Pass 1: Assign explicit FK slaves (ReconciledToPumpId == primary.DsmEntryId) with operator compatibility
+                foreach (var primary in primaryEntries)
                 {
-                    SequenceNo = sequenceCounter++,
-                    DsmEntryId = primary.DsmEntryId,
-                    DsmName = primary.DsmName,
-                    PumpId = primary.PumpId,
-                    ConnectedPumpId = primary.ConnectedPumpId ?? connectedSlaves.FirstOrDefault()?.PumpId,
-                    ConnectedPumpIdsJson = primary.ConnectedPumpIdsJson ?? (connectedSlaves.Count > 0 ? System.Text.Json.JsonSerializer.Serialize(connectedSlaves.Select(s => s.PumpId).Distinct()) : null),
-                    ReconciledToPumpId = null,
-                    GrossSales = totalGrossSales,
-                    TestingAmount = totalTesting,
-                    NetSales = netSales,
-                    TotalPaymentIn = totalCollection,
-                    Difference = mismatch,
-                    CreatedAt = primary.CreatedAt
-                });
+                    var explicitSlaves = allSlaves
+                        .Where(e => !usedSlaveIds.Contains(e.DsmEntryId)
+                                 && e.ReconciledToPumpId == primary.DsmEntryId
+                                 && IsOperatorCompatible(e.DsmName, primary.DsmName))
+                        .ToList();
+                    foreach (var s in explicitSlaves)
+                    {
+                        usedSlaveIds.Add(s.DsmEntryId);
+                        slavesByPrimaryId[primary.DsmEntryId].Add(s);
+                    }
+                }
+
+                static bool IsStrictOperatorMatch(string? a, string? b)
+                {
+                    var left = (a ?? string.Empty).Trim();
+                    var right = (b ?? string.Empty).Trim();
+                    return !string.IsNullOrEmpty(left)
+                        && !string.IsNullOrEmpty(right)
+                        && string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+                }
+
+                // Pass 2: Fallback only for unclaimed slaves whose ReconciledToPumpId is not an active primary DsmEntryId
+                // and that are not claimed by any other primary (never steal another DSM's or another primary's connected pump)
+                foreach (var primary in primaryEntries)
+                {
+                    var primaryConnectedPumps = primary.GetEffectiveConnectedPumpIds();
+                    var fallbackSlaves = allSlaves
+                        .Where(e => !usedSlaveIds.Contains(e.DsmEntryId)
+                                 && e.ReconciledToPumpId.HasValue
+                                 && !allPrimaryIds.Contains(e.ReconciledToPumpId.Value)
+                                 && IsStrictOperatorMatch(e.DsmName, primary.DsmName)
+                                 && !primaryEntries.Any(other =>
+                                     other.DsmEntryId != primary.DsmEntryId
+                                     && IsOperatorCompatible(e.DsmName, other.DsmName)
+                                     && (other.DsmEntryId == e.ReconciledToPumpId.Value
+                                         || (other.PumpId == e.ReconciledToPumpId.Value && other.GetEffectiveConnectedPumpIds().Contains(e.PumpId))))
+                                 && e.ReconciledToPumpId == primary.PumpId
+                                 && (primaryConnectedPumps.Count == 0 || primaryConnectedPumps.Contains(e.PumpId)))
+                        .OrderBy(e => e.ReconciledToPumpId == primary.PumpId ? 0 : 1)
+                        .ThenBy(e => e.DsmEntryId)
+                        .ToList();
+
+                    foreach (var s in fallbackSlaves)
+                    {
+                        usedSlaveIds.Add(s.DsmEntryId);
+                        slavesByPrimaryId[primary.DsmEntryId].Add(s);
+                    }
+                }
+
+                var dbNozzleToPump = readDb != null
+                    ? (await readDb.Set<PumpMapping>().AsNoTracking().ToListAsync())
+                        .GroupBy(m => m.NozzleNumber)
+                        .ToDictionary(g => g.Key, g => (g.FirstOrDefault(x => x.IsActive) ?? g.First()).PumpId)
+                    : null;
+
+                var shiftDateForNozzles = primaryEntries.FirstOrDefault()?.Shift?.ShiftDate;
+                int sequenceCounter = 1;
+                foreach (var primary in primaryEntries)
+                {
+                    var connectedSlaves = slavesByPrimaryId[primary.DsmEntryId];
+                    var group = new List<DsmEntry> { primary };
+                    group.AddRange(connectedSlaves);
+
+                    var distinctNozzles = DsmEntryCalculationBuilder.CollectScopedDistinctNozzleReadings(group, shiftDateForNozzles, dbNozzleToPump);
+
+                    decimal productSales = 0m;
+                    decimal settledDebtorRepayments = 0m;
+                    if (readDb != null)
+                    {
+                        var (oilTotal, defTotal) = await ResolveEntryOilDefTotalsAsync(readDb, primary.DsmEntryId, primary.ShiftId);
+                        productSales = (decimal)(oilTotal + defTotal);
+                        settledDebtorRepayments = (decimal)await ResolveEntrySettledDebtorRepaymentsAsync(readDb, primary, collectionTypes);
+                    }
+
+                    bool hasAnyChildRecords =
+                        group.Any(e => (e.NozzleReadings != null && e.NozzleReadings.Count > 0)
+                                    || e.PaymentCollection != null
+                                    || (e.CashDenominations != null && e.CashDenominations.Count > 0)
+                                    || (e.DebitEntries != null && e.DebitEntries.Count > 0)
+                                    || (e.Expenses != null && e.Expenses.Count > 0)
+                                    || (e.TestingEntries != null && e.TestingEntries.Count > 0)
+                                    || (e.KhandharePetroleumEntries != null && e.KhandharePetroleumEntries.Count > 0)
+                                    || (e.QrPayments != null && e.QrPayments.Count > 0))
+                        || productSales > 0m
+                        || settledDebtorRepayments > 0m;
+
+                    double totalGrossSales;
+                    double totalTesting;
+                    double netSales;
+                    double totalCollection;
+                    double mismatch;
+
+                    if (hasAnyChildRecords)
+                    {
+                        var calcDto = DsmEntryCalculationBuilder.FromEntryGroup(
+                            group,
+                            splitSettings: splitSettings,
+                            productSales: productSales,
+                            settledDebtorRepayments: settledDebtorRepayments,
+                            dbNozzleToPump: dbNozzleToPump);
+
+                        // Historical fallback for entries whose child nozzle rows are absent or zeroed while primary.GrossSales holds meter total
+                        bool hasNonZeroNozzle = distinctNozzles.Any(n => n.Amount > 0 || n.ClosingReading > 0);
+                        if (!hasNonZeroNozzle && primary.GrossSales > 0 && calcDto.NozzleReadings.Sum(r => r.Amount) == 0m)
+                        {
+                            calcDto.NozzleReadings = new List<NozzleReadingDto> { new() { Amount = primary.GrossSales } };
+                        }
+
+                        var calc = _dsmCalculationService.Calculate(calcDto);
+                        totalGrossSales = (double)calc.GrossSales;
+                        totalTesting = (double)calc.TotalTesting;
+                        netSales = (double)calc.NetGrossSales;
+
+                        // Preserve legacy summary-only totals ONLY if entry has no child collections yet still has stored summary amounts
+                        bool hasExplicitChildCollections =
+                            group.Any(e => e.PaymentCollection != null
+                                        || (e.CashDenominations != null && e.CashDenominations.Count > 0)
+                                        || (e.DebitEntries != null && e.DebitEntries.Count > 0)
+                                        || (e.Expenses != null && e.Expenses.Count > 0)
+                                        || (e.KhandharePetroleumEntries != null && e.KhandharePetroleumEntries.Count > 0)
+                                        || (e.QrPayments != null && e.QrPayments.Count > 0))
+                            || productSales > 0m
+                            || settledDebtorRepayments > 0m;
+
+                        if (!hasExplicitChildCollections && calc.TotalCollection == 0m && primary.TotalCollection > 0m)
+                        {
+                            totalCollection = (double)primary.TotalCollection;
+                            mismatch = (double)primary.Mismatch;
+                        }
+                        else
+                        {
+                            totalCollection = (double)calc.TotalCollection;
+                            mismatch = (double)calc.Mismatch;
+                        }
+                    }
+                    else
+                    {
+                        // Historical summary-only row without any child collections or nozzles
+                        totalGrossSales = (double)primary.GrossSales;
+                        totalTesting = 0d;
+                        netSales = (double)primary.NetGrossSales;
+                        totalCollection = (double)primary.TotalCollection;
+                        mismatch = (double)primary.Mismatch;
+                    }
+
+                    var configuredConnectedPumps = primary.GetEffectiveConnectedPumpIds();
+                    bool hasGenuineConnectedNozzle = distinctNozzles.Any(n =>
+                    {
+                        int mappedPump = DsmEntryCalculationBuilder.ResolvePhysicalPumpId(n.NozzleNumber, primary.Shift?.ShiftDate ?? shiftDateForNozzles, dbNozzleToPump);
+                        return mappedPump > 0 && mappedPump != primary.PumpId && configuredConnectedPumps.Contains(mappedPump);
+                    });
+                    bool preservePrimaryConnectedMeta = !string.IsNullOrWhiteSpace(primary.ConnectedPumpIdsJson) || hasGenuineConnectedNozzle;
+
+                    summaries.Add(new DsmEntrySummaryDto
+                    {
+                        SequenceNo = sequenceCounter++,
+                        DsmEntryId = primary.DsmEntryId,
+                        DsmName = primary.DsmName,
+                        PumpId = primary.PumpId,
+                        ConnectedPumpId = connectedSlaves.FirstOrDefault()?.PumpId
+                            ?? (preservePrimaryConnectedMeta ? primary.ConnectedPumpId : null),
+                        ConnectedPumpIdsJson = connectedSlaves.Count > 0
+                            ? System.Text.Json.JsonSerializer.Serialize(connectedSlaves.Select(s => s.PumpId).Distinct())
+                            : (preservePrimaryConnectedMeta ? primary.ConnectedPumpIdsJson : null),
+                        ReconciledToPumpId = null,
+                        GrossSales = totalGrossSales,
+                        TestingAmount = totalTesting,
+                        NetSales = netSales,
+                        TotalPaymentIn = totalCollection,
+                        Difference = mismatch,
+                        CreatedAt = primary.CreatedAt
+                    });
+                }
             }
-
+            finally
+            {
+                readScope?.Dispose();
+            }
 
             return Result<List<DsmEntrySummaryDto>>.Ok(summaries);
         }
@@ -812,6 +962,261 @@ public class DsmEntryService
         return result.Success ? result.Data! : new List<string>();
     }
 
+    private async Task<DsmPaymentSplitSettings> ResolvePaymentSplitSettingsAsync(
+        string? shiftType,
+        List<CollectionTypeMaster>? cachedTypes = null)
+    {
+        bool useMorningNight = true;
+        var featureSvc = _serviceProvider?.GetService<IFeatureToggleService>();
+        if (featureSvc != null)
+        {
+            useMorningNight = featureSvc.IsFeatureEnabled("Collection_UseMorningNight", true);
+        }
+
+        var types = cachedTypes;
+        if (types == null)
+        {
+            var colSvc = _serviceProvider?.GetService<ICollectionTypeService>();
+            if (colSvc != null)
+            {
+                types = await colSvc.GetAllCollectionTypesAsync();
+            }
+        }
+
+        bool phNight = types?.FirstOrDefault(t => string.Equals(PaymentCollection.NormalizeCollectionTypeCode(t.Code), "PHONEPE", StringComparison.OrdinalIgnoreCase))?.EnableNight ?? true;
+        bool ccNight = types?.FirstOrDefault(t => string.Equals(PaymentCollection.NormalizeCollectionTypeCode(t.Code), "CREDIT_CARD", StringComparison.OrdinalIgnoreCase))?.EnableNight ?? true;
+        bool pcNight = types?.FirstOrDefault(t => string.Equals(PaymentCollection.NormalizeCollectionTypeCode(t.Code), "PETROCARD", StringComparison.OrdinalIgnoreCase))?.EnableNight ?? true;
+
+        return new DsmPaymentSplitSettings(shiftType ?? string.Empty, useMorningNight, phNight, ccNight, pcNight);
+    }
+
+    public static async Task<(double OilTotal, double DefTotal)> ResolveEntryOilDefTotalsAsync(
+        DbContext db,
+        int dsmEntryId,
+        int shiftId)
+    {
+        int shiftPrimaryCount = await db.Set<DsmEntry>()
+            .AsNoTracking()
+            .CountAsync(e => e.ShiftId == shiftId && e.ReconciledToPumpId == null);
+
+        var audit = dsmEntryId > 0
+            ? await db.Set<DsmApprovalAudit>()
+                .AsNoTracking()
+                .Where(a => a.ApprovedDataJson.Contains($"\"DsmEntryId\":{dsmEntryId}")
+                         || a.ApprovedDataJson.Contains($"\"DsmEntryId\": {dsmEntryId}"))
+                .OrderByDescending(a => a.ApprovedAt)
+                .FirstOrDefaultAsync()
+            : null;
+
+        if (shiftPrimaryCount <= 1)
+        {
+            var shiftLogs = await db.Set<OilDefDailyLog>()
+                .AsNoTracking()
+                .Include(o => o.Product)
+                .Where(o => o.ShiftId == shiftId && o.SoldQuantity > 0)
+                .ToListAsync();
+
+            if (shiftLogs.Count > 0)
+            {
+                double oil = 0;
+                double def = 0;
+                foreach (var log in shiftLogs)
+                {
+                    string cat = log.Product?.Category ?? log.ProductType ?? "Oil";
+                    double val = log.SalesValue;
+                    if (string.Equals(cat, "DEF", StringComparison.OrdinalIgnoreCase))
+                        def += val;
+                    else
+                        oil += val;
+                }
+                return (oil, def);
+            }
+        }
+
+        if (audit != null)
+        {
+            var fromApproved = TryExtractOilDefTotalsFromJson(audit.ApprovedDataJson);
+            if (fromApproved.HasSales)
+            {
+                return (fromApproved.OilTotal, fromApproved.DefTotal);
+            }
+            var fromOriginal = TryExtractOilDefTotalsFromJson(audit.OriginalDataJson);
+            if (fromOriginal.HasSales)
+            {
+                return (fromOriginal.OilTotal, fromOriginal.DefTotal);
+            }
+        }
+
+        return (0, 0);
+    }
+
+    public static (bool HasSales, double OilTotal, double DefTotal) TryExtractOilDefTotalsFromJson(string? json)
+    {
+        if (string.IsNullOrWhiteSpace(json)) return (false, 0, 0);
+        try
+        {
+            var obj = Newtonsoft.Json.Linq.JObject.Parse(json);
+            var arr = (obj["oilDefSales"] ?? obj["OilDefSales"]) as Newtonsoft.Json.Linq.JArray;
+            if (arr == null || arr.Count == 0) return (false, 0, 0);
+
+            double oil = 0;
+            double def = 0;
+            bool any = false;
+            foreach (var item in arr)
+            {
+                double qty = (double?)(item["quantity"] ?? item["Quantity"]) ?? 0;
+                if (qty <= 0) continue;
+                double price = (double?)(item["price"] ?? item["Price"]) ?? 0;
+                double total = (double?)(item["total"] ?? item["Total"]) ?? (qty * price);
+                string cat = (string?)(item["category"] ?? item["Category"]) ?? "Oil";
+                if (string.Equals(cat, "DEF", StringComparison.OrdinalIgnoreCase))
+                    def += total;
+                else
+                    oil += total;
+                any = true;
+            }
+            return (any, oil, def);
+        }
+        catch
+        {
+            return (false, 0, 0);
+        }
+    }
+
+    public sealed record ResolvedEntryRepaymentRow(int CreditorRepaymentId, string DebtorName, double Amount, string PaymentMode, string? Notes);
+
+    public static async Task<List<ResolvedEntryRepaymentRow>> ResolveEntryRepaymentRowsAsync(
+        DbContext db,
+        DsmEntry entry,
+        DateTime? fallbackDate = null,
+        string? fallbackShiftType = null)
+    {
+        var resolved = new List<ResolvedEntryRepaymentRow>();
+        if (entry == null) return resolved;
+
+        var audit = entry.DsmEntryId > 0
+            ? await db.Set<DsmApprovalAudit>()
+                .AsNoTracking()
+                .Where(a => a.ApprovedDataJson.Contains($"\"DsmEntryId\":{entry.DsmEntryId}")
+                         || a.ApprovedDataJson.Contains($"\"DsmEntryId\": {entry.DsmEntryId}"))
+                .FirstOrDefaultAsync()
+            : null;
+
+        Guid? linkedSubId = audit?.SubmissionId;
+        var shiftDate = entry.Shift?.ShiftDate.Date ?? (fallbackDate?.Date ?? entry.CreatedAt.Date);
+        var shiftNum = entry.Shift?.ShiftType ?? fallbackShiftType ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(shiftNum) && entry.ShiftId > 0)
+        {
+            var sInfo = await db.Set<Shift>().AsNoTracking()
+                .Where(s => s.ShiftId == entry.ShiftId)
+                .Select(s => new { s.ShiftDate, s.ShiftType })
+                .FirstOrDefaultAsync();
+            if (sInfo != null)
+            {
+                shiftDate = sInfo.ShiftDate.Date;
+                shiftNum = sInfo.ShiftType;
+            }
+        }
+
+        var dsmTag = $"DSM: {entry.DsmName}";
+        var existingDbReps = await db.Set<CreditorRepayment>()
+            .AsNoTracking()
+            .Where(r => (entry.DsmEntryId > 0 && r.ChequeNo != null && (r.ChequeNo.Contains($"[Entry:{entry.DsmEntryId}:") || r.ChequeNo.Contains($"[Entry:{entry.DsmEntryId}]")))
+                     || (linkedSubId.HasValue && r.ChequeNo != null && (r.ChequeNo.Contains($"[Sub:{linkedSubId.Value:N}:") || r.ChequeNo.Contains($"[Sub:{linkedSubId.Value:N}]")))
+                     || (r.RepaymentDate.Date == shiftDate && r.ShiftNumber == shiftNum && r.ChequeNo != null && r.ChequeNo.Contains(dsmTag)))
+            .ToListAsync();
+
+        var taggedDbReps = existingDbReps
+            .Where(r => DsmRepaymentIdentityHelper.MatchesEntryAnyIndex(r.ChequeNo, entry.DsmEntryId)
+                     || (linkedSubId.HasValue && DsmRepaymentIdentityHelper.MatchesSubmissionAnyIndex(r.ChequeNo, linkedSubId.Value)))
+            .OrderBy(r => DsmRepaymentIdentityHelper.ExtractTagIndex(r.ChequeNo))
+            .ThenBy(r => r.CreditorRepaymentId)
+            .ToList();
+
+        if (taggedDbReps.Count > 0)
+        {
+            foreach (var r in taggedDbReps)
+            {
+                resolved.Add(new ResolvedEntryRepaymentRow(
+                    r.CreditorRepaymentId,
+                    r.CreditorName,
+                    r.Amount,
+                    r.PaymentMode ?? "Cash",
+                    DsmRepaymentIdentityHelper.ExtractUserNotes(r.ChequeNo, dsmTag)));
+            }
+        }
+        else if (audit != null
+              && !string.IsNullOrEmpty(audit.OriginalDataJson)
+              && !(audit.Remarks?.Contains("[RepaymentsCleared]", StringComparison.Ordinal) ?? false))
+        {
+            var parsed = Newtonsoft.Json.JsonConvert.DeserializeObject<dynamic>(audit.OriginalDataJson);
+            var repRawList = parsed?.debtorRepayments ?? parsed?.DebtorRepayments ?? parsed?.settlements;
+            if (repRawList != null)
+            {
+                var matchedIds = new HashSet<int>();
+                foreach (var rep in repRawList)
+                {
+                    string auditDebtorName = (rep.debtorName ?? rep.DebtorName ?? rep.customerName ?? rep.customer ?? string.Empty).ToString();
+                    double auditAmount = Convert.ToDouble((object?)(rep.amount ?? rep.Amount ?? 0.0));
+                    string auditPaymentMode = (rep.paymentMode ?? rep.PaymentMode ?? rep.mode ?? "Cash").ToString();
+                    string auditNotes = (rep.notes ?? rep.Notes ?? string.Empty).ToString();
+
+                    if (auditAmount > 0 && !string.IsNullOrWhiteSpace(auditDebtorName))
+                    {
+                        var dbMatch = existingDbReps.FirstOrDefault(r =>
+                            !matchedIds.Contains(r.CreditorRepaymentId)
+                            && !DsmRepaymentIdentityHelper.HasAnyOwnershipTag(r.ChequeNo)
+                            && string.Equals(r.CreditorName, auditDebtorName.Trim(), StringComparison.OrdinalIgnoreCase)
+                            && Math.Abs(r.Amount - auditAmount) < 0.01);
+
+                        if (dbMatch != null)
+                        {
+                            matchedIds.Add(dbMatch.CreditorRepaymentId);
+                            resolved.Add(new ResolvedEntryRepaymentRow(
+                                dbMatch.CreditorRepaymentId,
+                                dbMatch.CreditorName,
+                                dbMatch.Amount,
+                                dbMatch.PaymentMode ?? auditPaymentMode,
+                                !string.IsNullOrWhiteSpace(auditNotes) ? auditNotes : DsmRepaymentIdentityHelper.ExtractUserNotes(dbMatch.ChequeNo, dsmTag)));
+                        }
+                        else if (existingDbReps.Count == 0)
+                        {
+                            resolved.Add(new ResolvedEntryRepaymentRow(0, auditDebtorName, auditAmount, auditPaymentMode, auditNotes));
+                        }
+                    }
+                }
+            }
+        }
+
+        if (resolved.Count == 0 && existingDbReps.Count > 0)
+        {
+            foreach (var r in existingDbReps.Where(r => !DsmRepaymentIdentityHelper.HasAnyOwnershipTag(r.ChequeNo)))
+            {
+                resolved.Add(new ResolvedEntryRepaymentRow(
+                    r.CreditorRepaymentId,
+                    r.CreditorName,
+                    r.Amount,
+                    r.PaymentMode ?? "Cash",
+                    DsmRepaymentIdentityHelper.ExtractUserNotes(r.ChequeNo, dsmTag)));
+            }
+        }
+
+        return resolved;
+    }
+
+    public static async Task<double> ResolveEntrySettledDebtorRepaymentsAsync(
+        DbContext db,
+        DsmEntry entry,
+        IEnumerable<CollectionTypeMaster>? collectionTypes = null)
+    {
+        var rows = await ResolveEntryRepaymentRowsAsync(db, entry);
+        return rows
+            .Where(r => !string.IsNullOrWhiteSpace(r.DebtorName)
+                     && r.Amount > 0
+                     && DebtorRepaymentAccountingHelper.IsDrawerOrDigitalCollectionMode(r.PaymentMode, collectionTypes))
+            .Sum(r => r.Amount);
+    }
+
     private static DsmEntryDto ToCalculationDto(
         DsmEntry entry,
         PaymentCollection? paymentFallback = null,
@@ -823,80 +1228,21 @@ public class DsmEntryService
         List<KhandharePetroleumEntry>? kpFallback = null,
         List<DsmQrPaymentEntry>? qrFallback = null,
         decimal productSales = 0m,
-        decimal settledDebtorRepayments = 0m)
+        decimal settledDebtorRepayments = 0m,
+        DsmPaymentSplitSettings? splitSettings = null)
     {
-        var effectiveCash = (entry.CashDenominations != null && entry.CashDenominations.Count > 0)
-            ? entry.CashDenominations
-            : (cashFallback ?? new List<CashDenomination>());
-
-        var cash1Total = effectiveCash.Where(c => c.CashType == "Cash1").Sum(c => c.TotalAmount);
-        var cash2Total = effectiveCash.Where(c => c.CashType == "Cash2").Sum(c => c.TotalAmount);
-        var cash3Total = effectiveCash.Where(c => c.CashType == "Cash3").Sum(c => c.TotalAmount);
-
-        var effectivePayment = entry.PaymentCollection ?? paymentFallback;
-        var effectiveQr = (entry.QrPayments != null && entry.QrPayments.Count > 0)
-            ? entry.QrPayments
-            : (qrFallback ?? new List<DsmQrPaymentEntry>());
-
-        var phonePe = (decimal)((effectivePayment?.PhonePe ?? 0) + (effectiveQr.Sum(q => q.Amount)));
-        var creditCard = (decimal)(effectivePayment?.CreditCard ?? 0);
-        var petroCard = (decimal)(effectivePayment?.PetroCard ?? 0);
-        var cashDeposit = (decimal)(cash1Total > 0 ? cash1Total : (effectivePayment?.CashDeposit ?? 0));
-        var cash3 = (decimal)cash3Total;
-        var dynamicPayments = (decimal)(effectivePayment?.DynamicItemsTotal ?? 0);
-
-        var physicalCash = cash2Total > 0
-            ? (decimal)cash2Total
-            : Math.Max(0m, entry.TotalInDirect - (phonePe + creditCard + petroCard + cashDeposit + cash3 + dynamicPayments));
-
-        var effectiveDebits = (entry.DebitEntries != null && entry.DebitEntries.Count > 0)
-            ? entry.DebitEntries
-            : (debitsFallback ?? new List<DebitEntry>());
-
-        var effectiveExpenses = (entry.Expenses != null && entry.Expenses.Count > 0)
-            ? entry.Expenses
-            : (expensesFallback ?? new List<Expense>());
-
-        var effectiveKp = (entry.KhandharePetroleumEntries != null && entry.KhandharePetroleumEntries.Count > 0)
-            ? entry.KhandharePetroleumEntries
-            : (kpFallback ?? new List<KhandharePetroleumEntry>());
-
-        var effectiveTesting = (entry.TestingEntries != null && entry.TestingEntries.Count > 0)
-            ? entry.TestingEntries
-            : (testingFallback ?? new List<TestingEntry>());
-
-        return new DsmEntryDto
-        {
-            DSMEntryId = entry.DsmEntryId,
-            NozzleReadings = (entry.NozzleReadings ?? new List<NozzleReading>()).Select(n => new NozzleReadingDto { Amount = (decimal)n.Amount }).ToList(),
-            PaymentCollection = new PaymentCollectionDto
-            {
-                // Others is NOT included in TotalInDirect — it is informational only
-                PhonePe      = phonePe,
-                CreditCard   = creditCard,
-                PetroCard    = petroCard,
-                CashDeposit  = cashDeposit,
-                PhysicalCash = physicalCash,
-                Cash3        = cash3,
-                DynamicPayments = dynamicPayments,
-                Others       = (decimal)(effectivePayment?.Others ?? 0),
-                CollectionReduction = (decimal)(effectivePayment?.CollectionReduction ?? 0),
-                CollectionReductionRemark = effectivePayment?.CollectionReductionRemark
-            },
-            DebitEntries   = effectiveDebits.Select(d => new DebitEntryDto { Amount = (decimal)d.Amount }).ToList(),
-            Expenses       = effectiveExpenses.Select(e => new ExpenseDto { Amount = (decimal)e.Amount })
-                                .Concat(effectiveKp.Select(kp => new ExpenseDto { Amount = (decimal)kp.Amount }))
-                                .ToList(),
-            TestingEntries = effectiveTesting.Select(t => new TestingEntryDto
-            {
-                FuelType = t.FuelType,
-                Litres = (decimal)t.Litres,
-                Rate = (decimal)t.Rate,
-                Amount = (decimal)t.Amount
-            }).ToList(),
-            ProductSales = productSales,
-            SettledDebtorRepayments = settledDebtorRepayments
-        };
+        return DsmEntryCalculationBuilder.FromEntryGroup(
+            new[] { entry },
+            splitSettings: splitSettings,
+            paymentFallback: paymentFallback,
+            debitsFallback: debitsFallback,
+            testingFallback: testingFallback,
+            expensesFallback: expensesFallback,
+            cashFallback: cashFallback,
+            kpFallback: kpFallback,
+            qrFallback: qrFallback,
+            productSales: productSales,
+            settledDebtorRepayments: settledDebtorRepayments);
     }
 
     public async Task<Result> PropagateNozzleReadingsAsync(DateTime startDate, string startShiftType)
@@ -924,7 +1270,8 @@ public class DsmEntryService
         List<DsmQrPaymentEntry>? qrPayments = null,
         IEnumerable<int>? connectedPumpIds = null,
         decimal productSales = 0m,
-        decimal settledDebtorRepayments = 0m)
+        decimal settledDebtorRepayments = 0m,
+        IReadOnlyDictionary<int, double>? mobileSubmittedOpeningReadings = null)
     {
         try
         {
@@ -984,6 +1331,19 @@ public class DsmEntryService
                 {
                     return Result<DsmEntry>.Fail($"Nozzle {nr.NozzleNumber} belongs to Pump {nozzlePumpId}, which is not part of connection group [{string.Join(", ", allEffectivePumps)}].");
                 }
+            }
+
+            var capabilityCheck = _serviceProvider?.GetService<IComputerCapabilityService>()?.EnsureCanModifyOperationalData("Save DSM entry");
+            if (capabilityCheck != null && !capabilityCheck.Success)
+            {
+                return Result<DsmEntry>.Fail(capabilityCheck.Error);
+            }
+
+            var openingPermissionError = await ValidateOpeningReadingEditPermissionAsync(
+                context, date, shiftType, nozzleReadings, allEffectivePumps, existingEntryId, mobileSubmittedOpeningReadings);
+            if (openingPermissionError != null)
+            {
+                return Result<DsmEntry>.Fail(openingPermissionError);
             }
 
             var dateOnly = date.Date;
@@ -1070,15 +1430,8 @@ public class DsmEntryService
             await context.SaveChangesAsync();
             var savedEntryId = entry.DsmEntryId;
 
-            // Save nozzle readings
-            var existingNozzles = await context.Set<NozzleReading>().Where(r => r.DsmEntryId == savedEntryId).ToListAsync();
-            context.Set<NozzleReading>().RemoveRange(existingNozzles);
-            foreach (var r in primaryReadings)
-            {
-                r.DsmEntryId = savedEntryId;
-                r.DsmEntry = null;
-            }
-            context.Set<NozzleReading>().AddRange(primaryReadings);
+            // Save nozzle readings in place so (DsmEntryId, NozzleNumber) identity and SyncGuid remain stable across edits
+            await ReconcileNozzleReadingsAsync(context, savedEntryId, primaryReadings);
 
             // Save Payment Collection
             var existingPayment = await context.Set<PaymentCollection>().FirstOrDefaultAsync(p => p.DsmEntryId == savedEntryId);
@@ -1153,91 +1506,33 @@ public class DsmEntryService
                 context.Set<PaymentCollection>().Add(payment);
             }
 
-            // Save Debits
-            var existingDebits = await context.Set<DebitEntry>().Where(d => d.DsmEntryId == savedEntryId).ToListAsync();
-            context.Set<DebitEntry>().RemoveRange(existingDebits);
-            foreach (var d in debits)
-            {
-                d.DsmEntryId = savedEntryId;
-                d.DsmEntry = null;
-            }
-            context.Set<DebitEntry>().AddRange(debits);
+            // Save Debits in place by PK + 1-to-1 signature fallback so IDs & SyncGuids stay stable across edits
+            await ChildCollectionReconciler.ReconcileDebitEntriesAsync(context, savedEntryId, debits);
 
-            // Save Testing
-            var existingTesting = await context.Set<TestingEntry>().Where(t => t.DsmEntryId == savedEntryId).ToListAsync();
-            context.Set<TestingEntry>().RemoveRange(existingTesting);
-            foreach (var t in testingEntries)
-            {
-                t.DsmEntryId = savedEntryId;
-                t.DsmEntry = null;
-            }
-            context.Set<TestingEntry>().AddRange(testingEntries);
+            // Save Testing in place by FuelType to preserve TestingId & SyncGuid across edits
+            await ReconcileTestingEntriesAsync(context, savedEntryId, testingEntries);
 
-            // Save Expenses
-            var existingExpenses = await context.Set<Expense>().Where(e => e.DsmEntryId == savedEntryId).ToListAsync();
-            context.Set<Expense>().RemoveRange(existingExpenses);
-            foreach (var e in expenses)
-            {
-                e.DsmEntryId = savedEntryId;
-                e.DsmEntry = null;
-            }
-            context.Set<Expense>().AddRange(expenses);
+            // Save Expenses in place
+            await ChildCollectionReconciler.ReconcileExpensesAsync(context, savedEntryId, expenses);
 
-            // Save Cash Denominations
-            var existingCash = await context.Set<CashDenomination>().Where(c => c.DsmEntryId == savedEntryId).ToListAsync();
-            context.Set<CashDenomination>().RemoveRange(existingCash);
-            foreach (var c in cashDenominations)
-            {
-                c.DsmEntryId = savedEntryId;
-                c.DsmEntry = null;
-            }
-            context.Set<CashDenomination>().AddRange(cashDenominations);
+            // Save Cash Denominations in place so (DsmEntryId, CashType) unique identity
+            // and SyncIdMappings GUIDs remain stable across edits.
+            await ReconcileCashDenominationsAsync(context, savedEntryId, cashDenominations);
 
-            // Save Personal Debtors
-            var existingPD = await context.Set<DsmPersonalDebtor>().Where(p => p.DsmEntryId == savedEntryId).ToListAsync();
-            context.Set<DsmPersonalDebtor>().RemoveRange(existingPD);
+            // Save Personal Debtors in place when explicitly provided
             if (personalDebtors != null)
             {
-                foreach (var p in personalDebtors)
-                {
-                    p.DsmEntryId = savedEntryId;
-                    p.DsmName = dsmName;
-                    p.Date = shift.ShiftDate;
-                    if (string.IsNullOrEmpty(p.Time))
-                    {
-                        p.Time = DateTime.Now.ToString("hh:mm tt");
-                    }
-                }
-                context.Set<DsmPersonalDebtor>().AddRange(personalDebtors);
+                await ChildCollectionReconciler.ReconcilePersonalDebtorsAsync(
+                    context, savedEntryId, dsmName, shift.ShiftDate, personalDebtors);
             }
 
-            // Save Khandhare Petroleum Drawings
-            var existingKP = await context.Set<KhandharePetroleumEntry>().Where(kp => kp.DsmEntryId == savedEntryId).ToListAsync();
-            context.Set<KhandharePetroleumEntry>().RemoveRange(existingKP);
-            if (khandharePetroleumEntries != null)
-            {
-                foreach (var kp in khandharePetroleumEntries)
-                {
-                    kp.DsmEntryId = savedEntryId;
-                    kp.DsmName = dsmName;
-                    kp.Date = shift.ShiftDate;
-                }
-                context.Set<KhandharePetroleumEntry>().AddRange(khandharePetroleumEntries);
-            }
+            // Save Khandhare Petroleum Drawings in place
+            await ChildCollectionReconciler.ReconcileKhandharePetroleumEntriesAsync(
+                context, savedEntryId, dsmName, shift.ShiftDate, khandharePetroleumEntries);
 
-            // Save Cross-DSM QR Payments
-            var existingQr = await context.Set<DsmQrPaymentEntry>().Where(q => q.DsmEntryId == savedEntryId).ToListAsync();
-            context.Set<DsmQrPaymentEntry>().RemoveRange(existingQr);
-            if (qrPayments != null)
-            {
-                foreach (var q in qrPayments)
-                {
-                    q.DsmEntryId = savedEntryId;
-                    q.DsmName = dsmName;
-                    q.Date = shift.ShiftDate;
-                }
-                context.Set<DsmQrPaymentEntry>().AddRange(qrPayments);
-            }
+            // Save Cross-DSM QR Payments in place
+            await ChildCollectionReconciler.ReconcileQrPaymentEntriesAsync(
+                context, savedEntryId, dsmName, shift.ShiftDate, qrPayments);
 
             await context.SaveChangesAsync();
 
@@ -1264,6 +1559,7 @@ public class DsmEntryService
             if (fullEntry != null || entry != null)
             {
                 var targetEntry = fullEntry ?? entry;
+                var splitSettings = await ResolvePaymentSplitSettingsAsync(shiftType);
                 var calcDto = ToCalculationDto(
                     targetEntry,
                     paymentFallback: payment,
@@ -1275,14 +1571,19 @@ public class DsmEntryService
                     kpFallback: khandharePetroleumEntries,
                     qrFallback: qrPayments,
                     productSales: productSales,
-                    settledDebtorRepayments: settledDebtorRepayments);
+                    settledDebtorRepayments: settledDebtorRepayments,
+                    splitSettings: splitSettings);
 
                 var calc = _dsmCalculationService.Calculate(calcDto);
                 var totalConnectedGross = (decimal)effectiveConnectedPumps
                     .Sum(slavePumpId => readingsByPump.TryGetValue(slavePumpId, out var sr) ? sr.Sum(x => x.Amount) : 0);
 
                 var slaveTesting = (decimal)effectiveConnectedPumps.Sum(spId =>
-                    shiftEntries.Where(e => e.PumpId == spId && e.TestingEntries != null)
+                    shiftEntries.Where(e => e.PumpId == spId
+                                         && e.ReconciledToPumpId.HasValue
+                                         && (e.ReconciledToPumpId == savedEntryId || e.ReconciledToPumpId == pumpId)
+                                         && string.Equals((e.DsmName ?? string.Empty).Trim(), (dsmName ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase)
+                                         && e.TestingEntries != null)
                                 .SelectMany(e => e.TestingEntries)
                                 .Sum(t => t.Amount));
                 var groupTesting = ((fullEntry?.TestingEntries ?? testingEntries)?.Sum(t => (decimal)t.Amount) ?? 0m) + slaveTesting;
@@ -1371,6 +1672,9 @@ public class DsmEntryService
 
             // Save connected pump entries (slaves)
             shiftEntries = await context.Set<DsmEntry>()
+                .Include(e => e.DebitEntries)
+                .Include(e => e.Expenses)
+                .Include(e => e.NozzleReadings)
                 .Where(e => e.ShiftId == shift.ShiftId)
                 .ToListAsync();
             var activeSlaveEntryIds = new HashSet<int>();
@@ -1378,7 +1682,11 @@ public class DsmEntryService
             foreach (var slavePumpId in effectiveConnectedPumps)
             {
                 var existingConnectedEntry = shiftEntries.FirstOrDefault(e =>
-                    entry.DsmEntryId != 0 && e.ReconciledToPumpId == entry.DsmEntryId && e.PumpId == slavePumpId);
+                    entry.DsmEntryId != 0
+                    && e.ReconciledToPumpId == entry.DsmEntryId
+                    && e.PumpId == slavePumpId
+                    && e.ShiftId == shift.ShiftId
+                    && string.Equals((e.DsmName ?? string.Empty).Trim(), (dsmName ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase));
 
                 DsmEntry connectedEntry;
                 if (existingConnectedEntry != null)
@@ -1410,18 +1718,9 @@ public class DsmEntryService
                 var savedConnEntryId = connectedEntry.DsmEntryId;
                 activeSlaveEntryIds.Add(savedConnEntryId);
 
-                // Save nozzle readings for connected pump
-                var existingConnNozzles = await context.Set<NozzleReading>().Where(r => r.DsmEntryId == savedConnEntryId).ToListAsync();
-                context.Set<NozzleReading>().RemoveRange(existingConnNozzles);
+                // Save nozzle readings for connected pump in place
                 var slaveReadings = readingsByPump.TryGetValue(slavePumpId, out var sr) ? sr : new List<NozzleReading>();
-                foreach (var r in slaveReadings)
-                {
-                    r.DsmEntryId = savedConnEntryId;
-                    r.DsmEntry = null;
-                    r.SaleLitres = r.ClosingReading - r.OpeningReading;
-                    r.Amount = r.SaleLitres * r.Rate;
-                }
-                context.Set<NozzleReading>().AddRange(slaveReadings);
+                await ReconcileNozzleReadingsAsync(context, savedConnEntryId, slaveReadings);
 
                 // Save empty child tables for connected pump to avoid null refs
                 var existingConnPayment = await context.Set<PaymentCollection>().FirstOrDefaultAsync(p => p.DsmEntryId == savedConnEntryId);
@@ -1432,12 +1731,10 @@ public class DsmEntryService
                 
                 var existingConnDebits = await context.Set<DebitEntry>().Where(d => d.DsmEntryId == savedConnEntryId).ToListAsync();
                 context.Set<DebitEntry>().RemoveRange(existingConnDebits);
-                var existingConnTesting = await context.Set<TestingEntry>().Where(t => t.DsmEntryId == savedConnEntryId).ToListAsync();
-                context.Set<TestingEntry>().RemoveRange(existingConnTesting);
+                await ReconcileTestingEntriesAsync(context, savedConnEntryId, new List<TestingEntry>());
                 var existingConnExpenses = await context.Set<Expense>().Where(e => e.DsmEntryId == savedConnEntryId).ToListAsync();
                 context.Set<Expense>().RemoveRange(existingConnExpenses);
-                var existingConnCash = await context.Set<CashDenomination>().Where(c => c.DsmEntryId == savedConnEntryId).ToListAsync();
-                context.Set<CashDenomination>().RemoveRange(existingConnCash);
+                await ReconcileCashDenominationsAsync(context, savedConnEntryId, new List<CashDenomination>());
 
                 await context.SaveChangesAsync();
 
@@ -1467,11 +1764,16 @@ public class DsmEntryService
                 }
             }
 
-            // Remove orphaned slave entries
+            // Remove orphaned slave entries (including legacy pump-ID linked slaves removed during edit)
             var orphanedSlaves = shiftEntries.Where(e =>
                 entry.DsmEntryId != 0
-                && e.ReconciledToPumpId == entry.DsmEntryId
-                && !activeSlaveEntryIds.Contains(e.DsmEntryId)).ToList();
+                && e.DsmEntryId != entry.DsmEntryId
+                && e.ShiftId == shift.ShiftId
+                && e.ReconciledToPumpId.HasValue
+                && (e.ReconciledToPumpId == entry.DsmEntryId || (e.ReconciledToPumpId == pumpId && e.PumpId != pumpId))
+                && string.Equals((e.DsmName ?? string.Empty).Trim(), (dsmName ?? string.Empty).Trim(), StringComparison.OrdinalIgnoreCase)
+                && !activeSlaveEntryIds.Contains(e.DsmEntryId)
+                && !effectiveConnectedPumps.Contains(e.PumpId)).ToList();
 
             if (orphanedSlaves.Count > 0)
             {
@@ -1512,6 +1814,477 @@ public class DsmEntryService
         // Saved entries are finalized upon submission and must not be retroactively mutated.
         await Task.CompletedTask;
         return Result.Ok();
+    }
+
+    /// <summary>
+    /// Updates existing NozzleReading rows in place by NozzleNumber so cross-computer edits
+    /// preserve local primary keys and SyncIdMappings without delete/insert churn or duplicates.
+    /// </summary>
+    public static async Task ReconcileNozzleReadingsAsync(
+        DbContext context,
+        int dsmEntryId,
+        List<NozzleReading>? incoming)
+    {
+        var existing = await context.Set<NozzleReading>()
+            .Where(r => r.DsmEntryId == dsmEntryId)
+            .OrderBy(r => r.NozzleReadingId)
+            .ToListAsync();
+
+        var existingByNozzle = new Dictionary<int, NozzleReading>();
+        var duplicateRows = new List<NozzleReading>();
+        foreach (var row in existing)
+        {
+            if (!existingByNozzle.ContainsKey(row.NozzleNumber))
+            {
+                existingByNozzle[row.NozzleNumber] = row;
+            }
+            else
+            {
+                duplicateRows.Add(row);
+            }
+        }
+
+        if (duplicateRows.Count > 0)
+        {
+            context.Set<NozzleReading>().RemoveRange(duplicateRows);
+        }
+
+        var normalizedIncoming = new Dictionary<int, NozzleReading>();
+        if (incoming != null)
+        {
+            foreach (var item in incoming)
+            {
+                if (item.ClosingReading < item.OpeningReading)
+                {
+                    throw new ArgumentException("Closing cannot be less than opening");
+                }
+                normalizedIncoming[item.NozzleNumber] = item;
+            }
+        }
+
+        foreach (var (nozzleNo, item) in normalizedIncoming)
+        {
+            item.SaleLitres = item.ClosingReading - item.OpeningReading;
+            item.Amount = item.SaleLitres * item.Rate;
+
+            if (existingByNozzle.TryGetValue(nozzleNo, out var match))
+            {
+                match.FuelType = item.FuelType;
+                match.OpeningReading = item.OpeningReading;
+                match.ClosingReading = item.ClosingReading;
+                match.SaleLitres = item.SaleLitres;
+                match.Rate = item.Rate;
+                match.Amount = item.Amount;
+                match.IsManualOpeningOverride = item.IsManualOpeningOverride;
+                if (context.Entry(match).State == EntityState.Unchanged)
+                {
+                    context.Entry(match).State = EntityState.Modified;
+                }
+            }
+            else
+            {
+                item.NozzleReadingId = 0;
+                item.DsmEntryId = dsmEntryId;
+                item.DsmEntry = null;
+                context.Set<NozzleReading>().Add(item);
+            }
+        }
+
+        foreach (var (nozzleNo, row) in existingByNozzle)
+        {
+            if (!normalizedIncoming.ContainsKey(nozzleNo))
+            {
+                context.Set<NozzleReading>().Remove(row);
+            }
+        }
+    }
+
+    private static async Task ReconcileTestingEntriesAsync(
+        DbContext context,
+        int dsmEntryId,
+        List<TestingEntry>? incoming)
+    {
+        var existing = await context.Set<TestingEntry>()
+            .Where(t => t.DsmEntryId == dsmEntryId)
+            .OrderBy(t => t.TestingId)
+            .ToListAsync();
+
+        var existingByFuel = new Dictionary<string, TestingEntry>(StringComparer.OrdinalIgnoreCase);
+        var duplicateRows = new List<TestingEntry>();
+        foreach (var row in existing)
+        {
+            var key = (row.FuelType ?? string.Empty).Trim();
+            if (!existingByFuel.ContainsKey(key))
+            {
+                existingByFuel[key] = row;
+            }
+            else
+            {
+                duplicateRows.Add(row);
+            }
+        }
+
+        if (duplicateRows.Count > 0)
+        {
+            context.Set<TestingEntry>().RemoveRange(duplicateRows);
+        }
+
+        var normalizedIncoming = new Dictionary<string, TestingEntry>(StringComparer.OrdinalIgnoreCase);
+        if (incoming != null)
+        {
+            foreach (var item in incoming)
+            {
+                var key = (item.FuelType ?? string.Empty).Trim();
+                normalizedIncoming[key] = item;
+            }
+        }
+
+        foreach (var (fuelKey, item) in normalizedIncoming)
+        {
+            if (existingByFuel.TryGetValue(fuelKey, out var match))
+            {
+                match.FuelType = item.FuelType;
+                match.Litres = item.Litres;
+                match.Rate = item.Rate;
+                match.Amount = item.Amount;
+                if (context.Entry(match).State == EntityState.Unchanged)
+                {
+                    context.Entry(match).State = EntityState.Modified;
+                }
+            }
+            else
+            {
+                item.TestingId = 0;
+                item.DsmEntryId = dsmEntryId;
+                item.DsmEntry = null;
+                context.Set<TestingEntry>().Add(item);
+            }
+        }
+
+        foreach (var (fuelKey, row) in existingByFuel)
+        {
+            if (!normalizedIncoming.ContainsKey(fuelKey))
+            {
+                context.Set<TestingEntry>().Remove(row);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Updates existing CashDenomination rows in place by CashType so edits neither violate
+    /// the UNIQUE (DsmEntryId, CashType) index nor churn SyncIdMappings via delete+reinsert.
+    /// </summary>
+    private static async Task ReconcileCashDenominationsAsync(
+        DbContext context,
+        int dsmEntryId,
+        List<CashDenomination> incoming)
+    {
+        var existing = await context.Set<CashDenomination>()
+            .Where(c => c.DsmEntryId == dsmEntryId)
+            .OrderBy(c => c.CashDenomId)
+            .ToListAsync();
+
+        var existingByType = new Dictionary<string, CashDenomination>(StringComparer.OrdinalIgnoreCase);
+        var duplicateRows = new List<CashDenomination>();
+        foreach (var row in existing)
+        {
+            var key = (row.CashType ?? string.Empty).Trim();
+            if (!existingByType.ContainsKey(key))
+            {
+                existingByType[key] = row;
+            }
+            else
+            {
+                duplicateRows.Add(row);
+            }
+        }
+
+        if (duplicateRows.Count > 0)
+        {
+            context.Set<CashDenomination>().RemoveRange(duplicateRows);
+        }
+
+        var normalizedIncoming = new Dictionary<string, CashDenomination>(StringComparer.OrdinalIgnoreCase);
+        if (incoming != null)
+        {
+            foreach (var item in incoming)
+            {
+                var key = (item.CashType ?? string.Empty).Trim();
+                if (string.IsNullOrEmpty(key)) continue;
+                normalizedIncoming[key] = item;
+            }
+        }
+
+        foreach (var (cashTypeKey, item) in normalizedIncoming)
+        {
+            item.DsmEntryId = dsmEntryId;
+            item.DsmEntry = null;
+            item.CashType = cashTypeKey;
+            item.RecalculateTotal();
+
+            if (existingByType.TryGetValue(cashTypeKey, out var match))
+            {
+                match.CashType = cashTypeKey;
+                match.Denom500 = item.Denom500;
+                match.Denom200 = item.Denom200;
+                match.Denom100 = item.Denom100;
+                match.Denom50 = item.Denom50;
+                match.Denom20 = item.Denom20;
+                match.Denom10 = item.Denom10;
+                match.Coins = item.Coins;
+                match.TotalAmount = item.TotalAmount;
+                if (context.Entry(match).State == EntityState.Unchanged)
+                {
+                    context.Entry(match).State = EntityState.Modified;
+                }
+            }
+            else
+            {
+                context.Set<CashDenomination>().Add(item);
+            }
+        }
+
+        foreach (var (cashTypeKey, row) in existingByType)
+        {
+            if (!normalizedIncoming.ContainsKey(cashTypeKey))
+            {
+                context.Set<CashDenomination>().Remove(row);
+            }
+        }
+    }
+
+    private async Task<string?> ValidateOpeningReadingEditPermissionAsync(
+        DbContext? context,
+        DateTime date,
+        string shiftType,
+        IReadOnlyList<NozzleReading> nozzleReadings,
+        IReadOnlyCollection<int> effectivePumpIds,
+        int? existingEntryId,
+        IReadOnlyDictionary<int, double>? mobileSubmittedOpeningReadings)
+    {
+        var authService = _serviceProvider?.GetService<AuthService>();
+        if (authService?.CurrentUser == null || authService.IsDeveloper || authService.IsOwner || !authService.IsManager)
+        {
+            return null;
+        }
+
+        var featureToggleService = _serviceProvider?.GetService<IFeatureToggleService>();
+        bool managerAllowed = featureToggleService?.IsFeatureEnabled("Operations_AllowManagerEditOpeningReadings", defaultIfMissing: false) ?? false;
+        if (managerAllowed)
+        {
+            return null;
+        }
+
+        const string deniedPrefix = "Permission denied: Editing nozzle Opening Readings is disabled for Manager users by Developer configuration.";
+
+        if (existingEntryId.HasValue && existingEntryId.Value > 0)
+        {
+            var storedOpenings = new Dictionary<int, double>();
+            if (context != null)
+            {
+                var relatedIds = await context.Set<DsmEntry>()
+                    .AsNoTracking()
+                    .Where(e => e.DsmEntryId == existingEntryId.Value || e.ReconciledToPumpId == existingEntryId.Value)
+                    .Select(e => e.DsmEntryId)
+                    .ToListAsync();
+                if (relatedIds.Count > 0)
+                {
+                    var storedRows = await context.Set<NozzleReading>()
+                        .AsNoTracking()
+                        .Where(r => relatedIds.Contains(r.DsmEntryId))
+                        .ToListAsync();
+                    foreach (var sr in storedRows)
+                    {
+                        storedOpenings[sr.NozzleNumber] = sr.OpeningReading;
+                    }
+                }
+            }
+            else
+            {
+                var full = await _dsmRepo.GetFullEntryAsync(existingEntryId.Value);
+                if (full.Success && full.Data?.NozzleReadings != null)
+                {
+                    foreach (var sr in full.Data.NozzleReadings)
+                    {
+                        storedOpenings[sr.NozzleNumber] = sr.OpeningReading;
+                    }
+                }
+            }
+
+            foreach (var nr in nozzleReadings)
+            {
+                if (storedOpenings.TryGetValue(nr.NozzleNumber, out var existingOpening))
+                {
+                    if (Math.Abs(nr.OpeningReading - existingOpening) > 0.0001)
+                    {
+                        return $"{deniedPrefix} (Nozzle {nr.NozzleNumber} opening {nr.OpeningReading:F2} differs from stored {existingOpening:F2}).";
+                    }
+                }
+                else if (nr.IsManualOpeningOverride)
+                {
+                    return $"{deniedPrefix} (Manual opening override attempted on Nozzle {nr.NozzleNumber}).";
+                }
+            }
+
+            return null;
+        }
+
+        if (mobileSubmittedOpeningReadings != null)
+        {
+            foreach (var nr in nozzleReadings)
+            {
+                if (mobileSubmittedOpeningReadings.TryGetValue(nr.NozzleNumber, out var submittedOpening))
+                {
+                    if (Math.Abs(nr.OpeningReading - submittedOpening) > 0.0001)
+                    {
+                        return $"{deniedPrefix} (Nozzle {nr.NozzleNumber} opening {nr.OpeningReading:F2} differs from mobile submission {submittedOpening:F2}).";
+                    }
+                }
+                else if (nr.IsManualOpeningOverride)
+                {
+                    return $"{deniedPrefix} (Manual opening override attempted on Nozzle {nr.NozzleNumber}).";
+                }
+            }
+
+            return null;
+        }
+
+        var expectedAutoOpenings = await ResolveExpectedAutoOpeningReadingsAsync(date, shiftType, effectivePumpIds);
+        foreach (var nr in nozzleReadings)
+        {
+            if (nr.IsManualOpeningOverride)
+            {
+                return $"{deniedPrefix} (Manual opening override attempted on Nozzle {nr.NozzleNumber}).";
+            }
+
+            if (expectedAutoOpenings.TryGetValue(nr.NozzleNumber, out var expectedAuto) &&
+                Math.Abs(nr.OpeningReading - expectedAuto) > 0.0001)
+            {
+                return $"{deniedPrefix} (Nozzle {nr.NozzleNumber} opening {nr.OpeningReading:F2} does not match expected continuity reading {expectedAuto:F2}).";
+            }
+        }
+
+        return null;
+    }
+
+    private async Task<Dictionary<int, double>> ResolveExpectedAutoOpeningReadingsAsync(
+        DateTime date,
+        string shiftType,
+        IReadOnlyCollection<int> effectivePumpIds)
+    {
+        var previousClosings = new Dictionary<int, double>();
+        foreach (var pId in effectivePumpIds)
+        {
+            var prev = await _nozzleRepo.GetPreviousShiftClosingsAsync(date, shiftType, pId);
+            if (prev.Success && prev.Data != null)
+            {
+                foreach (var kvp in prev.Data)
+                {
+                    previousClosings[kvp.Key] = kvp.Value;
+                }
+            }
+        }
+
+        try
+        {
+            var shiftRes = await _shiftRepo.GetShiftAsync(date, shiftType);
+            if (shiftRes.Success && shiftRes.Data != null)
+            {
+                var sameShiftEntries = await _dsmRepo.GetEntriesForShiftAsync(shiftRes.Data.ShiftId);
+                if (sameShiftEntries.Success && sameShiftEntries.Data != null)
+                {
+                    foreach (var e in sameShiftEntries.Data.OrderBy(x => x.CreatedAt).ThenBy(x => x.ReconciledToPumpId ?? x.DsmEntryId))
+                    {
+                        if (e.NozzleReadings == null) continue;
+                        foreach (var nr in e.NozzleReadings)
+                        {
+                            if (nr.ClosingReading > 0)
+                            {
+                                previousClosings[nr.NozzleNumber] = nr.ClosingReading;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "Could not inspect same-shift closings while checking opening-reading permission.");
+        }
+
+        var expected = new Dictionary<int, double>();
+        try
+        {
+            var agsRepo = _serviceProvider?.GetService<IAgsImportRepository>();
+            if (agsRepo != null)
+            {
+                var currentImportRes = await agsRepo.GetActiveShiftImportAsync(date, shiftType);
+                var currentShiftImport = currentImportRes.Success ? currentImportRes.Data : null;
+                var currentAgsReadings = currentShiftImport?.NozzleReadings?.ToDictionary(r => r.NozzleNumber, r => r);
+
+                var (prevDate, prevShift) = await _nozzleRepo.ResolvePreviousShiftAsync(date, shiftType);
+                FuelPro.Core.Models.AGS.AgsShiftImport? prevShiftImport = null;
+                if (!string.IsNullOrWhiteSpace(prevShift))
+                {
+                    var prevImportRes = await agsRepo.GetActiveShiftImportAsync(prevDate, prevShift);
+                    if (prevImportRes.Success)
+                    {
+                        prevShiftImport = prevImportRes.Data;
+                    }
+                }
+                var prevAgsClosings = prevShiftImport?.NozzleReadings?.ToDictionary(r => r.NozzleNumber, r => r.ClosingReading)
+                    ?? new Dictionary<int, double>();
+
+                var allNozzles = previousClosings.Keys
+                    .Concat(currentAgsReadings?.Keys ?? Enumerable.Empty<int>())
+                    .Concat(prevAgsClosings.Keys)
+                    .Distinct();
+
+                foreach (var n in allNozzles)
+                {
+                    double? opening = null;
+                    if (previousClosings.TryGetValue(n, out var prevDsm) && prevDsm > 0)
+                    {
+                        opening = prevDsm;
+                        if (currentAgsReadings != null && currentAgsReadings.TryGetValue(n, out var curAgs) && curAgs.OpeningReading > opening)
+                        {
+                            opening = curAgs.OpeningReading;
+                        }
+                        else if (prevAgsClosings.TryGetValue(n, out var prevAgs) && prevAgs > opening)
+                        {
+                            opening = prevAgs;
+                        }
+                    }
+                    else if (currentAgsReadings != null && currentAgsReadings.TryGetValue(n, out var curAgs) && curAgs.OpeningReading > 0)
+                    {
+                        opening = curAgs.OpeningReading;
+                    }
+                    else if (prevAgsClosings.TryGetValue(n, out var prevAgs) && prevAgs > 0)
+                    {
+                        opening = prevAgs;
+                    }
+
+                    if (opening.HasValue)
+                    {
+                        expected[n] = opening.Value;
+                    }
+                }
+                return expected;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "Could not inspect AGS imports while checking opening-reading permission.");
+        }
+
+        foreach (var kvp in previousClosings)
+        {
+            if (kvp.Value > 0)
+            {
+                expected[kvp.Key] = kvp.Value;
+            }
+        }
+        return expected;
     }
 }
 

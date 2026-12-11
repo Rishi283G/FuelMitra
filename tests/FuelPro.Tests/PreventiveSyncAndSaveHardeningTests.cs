@@ -167,7 +167,12 @@ public class PreventiveSyncAndSaveHardeningTests : IDisposable
 
     private static async Task InvokePushAsync(SyncEngine engine, SyncSettings settings)
     {
-        var method = typeof(SyncEngine).GetMethod("PerformPushAsync", BindingFlags.NonPublic | BindingFlags.Instance);
+        var method = typeof(SyncEngine).GetMethod(
+            "PerformPushAsync",
+            BindingFlags.NonPublic | BindingFlags.Instance,
+            binder: null,
+            types: new[] { typeof(SyncSettings) },
+            modifiers: null);
         Assert.NotNull(method);
         await (Task)method!.Invoke(engine, new object[] { settings })!;
     }

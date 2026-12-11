@@ -49,6 +49,7 @@ public partial class SettingsViewModel : ObservableObject
     private readonly FuelPro.Sync.SyncEngine _syncEngine;
     private readonly FuelPro.Sync.StationPairingService? _pairingService;
     private readonly IStationConfigurationService? _stationConfigService;
+    private readonly IComputerCapabilityService? _capabilityService;
 
     [ObservableProperty] private string _pumpStationName = "";
     [ObservableProperty] private string _stationSubtitle = "";
@@ -62,14 +63,21 @@ public partial class SettingsViewModel : ObservableObject
     // Dynamic Fuel Rates
     public ObservableCollection<FuelRateItemVm> FuelRateItems { get; } = new();
 
-    // Cloud Sync Settings
-    [ObservableProperty] private string _supabaseUrl = "";
-    [ObservableProperty] private string _supabaseApiKey = "";
+    // Cloud Sync Settings (Client-safe status only; no project URLs or keys exposed on Settings)
     [ObservableProperty] private string _syncStationId = "";
     [ObservableProperty] private string _syncMachineId = "";
     [ObservableProperty] private bool _syncEnabled;
     [ObservableProperty] private string _syncStatusMessage = "";
     [ObservableProperty] private string _lastSyncTimeDisplay = "—";
+    [ObservableProperty] private string _cloudConnectionStatusText = "Offline";
+    [ObservableProperty] private int _pendingSyncCount;
+    [ObservableProperty] private bool _isCloudCredentialConfigured;
+    [ObservableProperty] private string _computerRoleDisplay = "Primary";
+    [ObservableProperty] private string _computerCapabilityBanner = "";
+
+    public bool IsPrimaryComputer => _capabilityService?.IsPrimaryComputer ?? true;
+    public bool IsTertiaryComputer => _capabilityService?.IsTertiaryComputer ?? false;
+    public bool CanManagePairing => _capabilityService?.CanManagePairing ?? true;
 
     // Multi-Computer Access Settings
     [ObservableProperty] private bool _isMultiComputerEnabled;
@@ -78,7 +86,12 @@ public partial class SettingsViewModel : ObservableObject
     private string _pairingCodeDisplay = "";
 
     public bool HasPairingCode => !string.IsNullOrWhiteSpace(PairingCodeDisplay);
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasPairingBundle))]
+    private string _pairingBundleToken = "";
+    public bool HasPairingBundle => !string.IsNullOrWhiteSpace(PairingBundleToken);
     [ObservableProperty] private string _pairingCodeInput = "";
+    [ObservableProperty] private string _secondarySetupBundleInput = "";
     [ObservableProperty] private string _deviceFriendlyName = Environment.MachineName;
     [ObservableProperty] private string _multiComputerStatusMessage = "";
     [ObservableProperty] private bool _isPairingInProgress;
@@ -156,19 +169,26 @@ public partial class SettingsViewModel : ObservableObject
 
     public OpeningBalanceManagementViewModel OpeningBalanceVm { get; }
 
-    public SettingsViewModel()
+    public SettingsViewModel() : this(App.Services)
     {
-        _settingsRepo = App.Services.GetRequiredService<ISettingsRepository>();
-        _authService = App.Services.GetRequiredService<AuthService>();
-        _userRepo = App.Services.GetRequiredService<IUserRepository>();
-        _creditorRepo = App.Services.GetRequiredService<ICreditorRepository>();
-        _licenseManager = App.Services.GetRequiredService<LicenseManager>();
-        _syncConfigService = App.Services.GetRequiredService<FuelPro.Sync.SyncConfigService>();
-        _syncEngine = App.Services.GetRequiredService<FuelPro.Sync.SyncEngine>();
-        _pairingService = App.Services.GetService<FuelPro.Sync.StationPairingService>();
-        _profileRepo = App.Services.GetRequiredService<IDsmProfileRepository>();
-        _stationConfigService = App.Services.GetService<IStationConfigurationService>();
-        OpeningBalanceVm = App.Services.GetRequiredService<OpeningBalanceManagementViewModel>();
+    }
+
+    [ActivatorUtilitiesConstructor]
+    public SettingsViewModel(IServiceProvider? serviceProvider)
+    {
+        var sp = serviceProvider ?? App.Services;
+        _settingsRepo = sp.GetRequiredService<ISettingsRepository>();
+        _authService = sp.GetRequiredService<AuthService>();
+        _userRepo = sp.GetRequiredService<IUserRepository>();
+        _creditorRepo = sp.GetRequiredService<ICreditorRepository>();
+        _licenseManager = sp.GetRequiredService<LicenseManager>();
+        _syncConfigService = sp.GetRequiredService<FuelPro.Sync.SyncConfigService>();
+        _syncEngine = sp.GetRequiredService<FuelPro.Sync.SyncEngine>();
+        _pairingService = sp.GetService<FuelPro.Sync.StationPairingService>();
+        _profileRepo = sp.GetRequiredService<IDsmProfileRepository>();
+        _stationConfigService = sp.GetService<IStationConfigurationService>();
+        _capabilityService = sp.GetService<IComputerCapabilityService>();
+        OpeningBalanceVm = sp.GetRequiredService<OpeningBalanceManagementViewModel>();
 
         if (_stationConfigService != null)
         {
@@ -254,7 +274,7 @@ public partial class SettingsViewModel : ObservableObject
         }
     }
 
-    private async Task LoadAsync()
+    public async Task LoadAsync()
     {
         await LoadDsmsAsync();
         var result = await _settingsRepo.GetSettingsAsync();
@@ -279,15 +299,24 @@ public partial class SettingsViewModel : ObservableObject
 
         await LoadFuelRatesAsync();
 
-        // Load Cloud Sync Settings
+        // Load Cloud Sync Settings (without exposing credentials to client Settings UI)
         var syncSettings = await _syncConfigService.GetSettingsAsync();
-        SupabaseUrl = syncSettings.SupabaseUrl;
-        SupabaseApiKey = syncSettings.SupabaseApiKey;
         SyncStationId = syncSettings.StationId;
-        SyncMachineId = syncSettings.MachineId;
+        SyncMachineId = FuelPro.Sync.SyncSettings.MaskOrShortenIdentifier(syncSettings.MachineId);
         SyncEnabled = syncSettings.SyncEnabled;
         IsMultiComputerEnabled = syncSettings.MultiComputerEnabled;
-        LastSyncTimeDisplay = syncSettings.LastSyncTime.ToString("dd MMM yyyy hh:mm tt");
+        IsCloudCredentialConfigured = !string.IsNullOrWhiteSpace(syncSettings.SupabaseUrl) && !string.IsNullOrWhiteSpace(syncSettings.SupabaseApiKey);
+        LastSyncTimeDisplay = syncSettings.LastSyncTime == DateTime.MinValue ? "Never" : syncSettings.LastSyncTime.ToString("dd MMM yyyy hh:mm tt");
+
+        var currentSync = _syncEngine.CurrentStatus;
+        PendingSyncCount = currentSync.PendingRecords;
+        CloudConnectionStatusText = currentSync.IsConnected ? "Connected" : (IsCloudCredentialConfigured ? "Configured (Offline)" : "Not Configured");
+
+        if (_capabilityService != null)
+        {
+            await _capabilityService.RefreshAsync();
+        }
+        RefreshComputerCapabilityProperties(syncSettings);
 
         if (IsMultiComputerEnabled)
         {
@@ -536,7 +565,7 @@ public partial class SettingsViewModel : ObservableObject
         if (result.Success)
         {
             NewUsername = ""; NewPin = "";
-            StatusMessage = "✅ User created!";
+            StatusMessage = "✅ User created locally! Manager/Owner accounts require Developer operator enrollment ('Sync / Enroll Station Operators') before administering cloud DSM accounts.";
             await LoadAsync();
         }
         else StatusMessage = $"❌ {result.Error}";
@@ -548,7 +577,9 @@ public partial class SettingsViewModel : ObservableObject
         if (_authService.CurrentUser == null) return;
         var result = await _authService.ChangePinAsync(
             _authService.CurrentUser.UserId, CurrentPin, NewPinChange);
-        PinStatusMessage = result.Success ? "✅ PIN changed!" : $"❌ {result.Error}";
+        PinStatusMessage = result.Success
+            ? "✅ PIN changed locally! Manager/Owner operator enrollment or cloud session refresh may be required before administering cloud DSM accounts."
+            : $"❌ {result.Error}";
         CurrentPin = ""; NewPinChange = "";
     }
 
@@ -786,14 +817,15 @@ public partial class SettingsViewModel : ObservableObject
             var oldStationId = settings.StationId;
             FuelPro.Sync.SyncConfigService.ApplyAdminSyncSettings(
                 settings,
-                SupabaseUrl,
-                SupabaseApiKey,
+                settings.SupabaseUrl,
+                settings.SupabaseApiKey,
                 newStationId,
-                SyncMachineId,
+                settings.MachineId,
                 SyncEnabled,
                 IsMultiComputerEnabled,
                 _syncEngine.CurrentStatus.LastSyncTime);
             await _syncConfigService.SaveSettingsAsync(settings);
+            RefreshComputerCapabilityProperties(settings);
 
             SyncStatusMessage = "✅ Sync settings saved!";
 
@@ -831,6 +863,54 @@ public partial class SettingsViewModel : ObservableObject
     }
 
     [RelayCommand]
+    private void CopyPairingBundle()
+    {
+        if (!string.IsNullOrEmpty(PairingBundleToken))
+        {
+            System.Windows.Clipboard.SetText(PairingBundleToken);
+            MultiComputerStatusMessage = "✅ Encrypted Setup Bundle copied! Secondary PC also needs the Pairing Code.";
+        }
+    }
+
+    [RelayCommand]
+    private void ExportPairingFile()
+    {
+        if (string.IsNullOrEmpty(PairingBundleToken))
+        {
+            MultiComputerStatusMessage = "❌ Generate a pairing code first before exporting the pairing file.";
+            return;
+        }
+
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = "Export PyroSync Pairing Bundle",
+            Filter = "PyroSync Pairing Bundle (*.pyrosync-pair)|*.pyrosync-pair",
+            FileName = $"station_{(string.IsNullOrWhiteSpace(SyncStationId) ? "pair" : SyncStationId.Trim().ToLowerInvariant())}.pyrosync-pair",
+            DefaultExt = ".pyrosync-pair"
+        };
+        if (dlg.ShowDialog() == true)
+        {
+            System.IO.File.WriteAllText(dlg.FileName, PairingBundleToken, System.Text.Encoding.UTF8);
+            MultiComputerStatusMessage = "✅ Encrypted '.pyrosync-pair' file exported! Share the Pairing Code separately.";
+        }
+    }
+
+    [RelayCommand]
+    private void ImportPairingFile()
+    {
+        var dlg = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "Import PyroSync Pairing Bundle",
+            Filter = "PyroSync Pairing Bundle (*.pyrosync-pair)|*.pyrosync-pair|All Files (*.*)|*.*"
+        };
+        if (dlg.ShowDialog() == true)
+        {
+            SecondarySetupBundleInput = System.IO.File.ReadAllText(dlg.FileName, System.Text.Encoding.UTF8).Trim();
+            MultiComputerStatusMessage = "✅ Setup bundle loaded. Enter the Pairing Code from the Primary PC and click Connect & Pair.";
+        }
+    }
+
+    [RelayCommand]
     private async Task ForceSyncAsync()
     {
         SyncStatusMessage = "⏳ Syncing...";
@@ -848,6 +928,21 @@ public partial class SettingsViewModel : ObservableObject
     }
 
     [RelayCommand]
+    private async Task RepairConnectedSlavesAsync()
+    {
+        SyncStatusMessage = "⏳ Repairing connected slaves...";
+        try
+        {
+            var (ok, _, _, message) = await _syncEngine.RepairConnectedSlavesAsync(forceRun: true);
+            SyncStatusMessage = ok ? $"✅ {message}" : $"❌ {message}";
+        }
+        catch (System.Exception ex)
+        {
+            SyncStatusMessage = $"❌ Repair error: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
     public async Task RefreshDevicesAsync()
     {
         if (_pairingService == null || string.IsNullOrWhiteSpace(SyncStationId)) return;
@@ -858,6 +953,10 @@ public partial class SettingsViewModel : ObservableObject
             foreach (var d in devices)
             {
                 StationDevices.Add(d);
+            }
+            if (_pairingService.LastListUsedOfflineCache)
+            {
+                MultiComputerStatusMessage = _pairingService.LastListCacheNote ?? $"Offline — showing {devices.Count} cached workstation(s).";
             }
         }
         catch (Exception ex)
@@ -870,6 +969,16 @@ public partial class SettingsViewModel : ObservableObject
     public async Task GeneratePairingCodeAsync()
     {
         if (_pairingService == null) return;
+        if (_capabilityService != null)
+        {
+            var pairingCheck = _capabilityService.EnsureCanManagePairing();
+            if (!pairingCheck.Success)
+            {
+                PairingCodeDisplay = "";
+                MultiComputerStatusMessage = $"❌ {pairingCheck.Error}";
+                return;
+            }
+        }
         if (!IsMultiComputerEnabled)
         {
             PairingCodeDisplay = "";
@@ -882,61 +991,68 @@ public partial class SettingsViewModel : ObservableObject
             MultiComputerStatusMessage = "❌ Station ID is required before generating a pairing code.";
             return;
         }
-        if (string.IsNullOrWhiteSpace(SupabaseUrl) || string.IsNullOrWhiteSpace(SupabaseApiKey))
+        var existingSettings = await _syncConfigService.GetSettingsAsync();
+        if (string.IsNullOrWhiteSpace(existingSettings.SupabaseUrl) || string.IsNullOrWhiteSpace(existingSettings.SupabaseApiKey))
         {
             PairingCodeDisplay = "";
-            MultiComputerStatusMessage = "❌ Supabase URL and API key must be configured before generating a pairing code.";
+            MultiComputerStatusMessage = "❌ Cloud connection is not initialized yet. Configure cloud sync in Developer Tools first.";
             return;
         }
-        if (SupabaseApiKey.Contains("service_role", StringComparison.OrdinalIgnoreCase))
+        if (FuelPro.Sync.Security.PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(existingSettings.SupabaseApiKey))
         {
             PairingCodeDisplay = "";
-            MultiComputerStatusMessage = "❌ Administrative service_role keys cannot be used for pairing. Enter the standard client API key.";
+            PairingBundleToken = "";
+            MultiComputerStatusMessage = "❌ Administrative service_role keys cannot be used for pairing.";
             return;
         }
         if (!SyncEnabled)
         {
             PairingCodeDisplay = "";
+            PairingBundleToken = "";
             MultiComputerStatusMessage = "❌ Enable Cloud Synchronization and save Cloud Settings before generating a pairing code.";
             return;
         }
 
         IsPairingInProgress = true;
         PairingCodeDisplay = "";
-        MultiComputerStatusMessage = "Generating secure pairing code...";
+        PairingBundleToken = "";
+        MultiComputerStatusMessage = "Generating secure pairing code and encrypted setup bundle...";
         try
         {
-            // Persist current explicit UI cloud & multi-computer settings before publishing code
+            // Persist current explicit UI station & multi-computer settings before publishing code
             var currentSettings = await _syncConfigService.GetSettingsAsync();
             FuelPro.Sync.SyncConfigService.ApplyAdminSyncSettings(
                 currentSettings,
-                SupabaseUrl,
-                SupabaseApiKey,
+                currentSettings.SupabaseUrl,
+                currentSettings.SupabaseApiKey,
                 SyncStationId,
-                string.IsNullOrWhiteSpace(SyncMachineId) ? currentSettings.MachineId : SyncMachineId,
+                currentSettings.MachineId,
                 SyncEnabled,
                 IsMultiComputerEnabled,
                 _syncEngine.CurrentStatus.LastSyncTime);
             await _syncConfigService.SaveSettingsAsync(currentSettings);
-            SyncMachineId = currentSettings.MachineId;
+            SyncMachineId = FuelPro.Sync.SyncSettings.MaskOrShortenIdentifier(currentSettings.MachineId);
 
-            var result = await _pairingService.GeneratePairingCodeAsync();
-            if (result.Success && !string.IsNullOrEmpty(result.Data))
+            var result = await _pairingService.GeneratePairingCodeWithBundleAsync();
+            if (result.Success && result.Data != null)
             {
-                PairingCodeDisplay = result.Data;
-                System.Windows.Clipboard.SetText(result.Data);
-                MultiComputerStatusMessage = "✅ Code copied to clipboard! Valid for 15 minutes.";
+                PairingCodeDisplay = result.Data.FormattedCode;
+                PairingBundleToken = result.Data.BootstrapToken;
+                System.Windows.Clipboard.SetText(result.Data.FormattedCode);
+                MultiComputerStatusMessage = "✅ Pairing code copied! Export '.pyrosync-pair' or share Setup Bundle + Code (valid 15 min).";
                 await RefreshDevicesAsync();
             }
             else
             {
                 PairingCodeDisplay = "";
+                PairingBundleToken = "";
                 MultiComputerStatusMessage = $"❌ {result.Error}";
             }
         }
         catch (Exception ex)
         {
             PairingCodeDisplay = "";
+            PairingBundleToken = "";
             MultiComputerStatusMessage = $"❌ Error: {ex.Message}";
         }
         finally
@@ -959,27 +1075,38 @@ public partial class SettingsViewModel : ObservableObject
             MultiComputerStatusMessage = "❌ Please enter a pairing code.";
             return;
         }
-        if (string.IsNullOrWhiteSpace(SupabaseUrl) || string.IsNullOrWhiteSpace(SupabaseApiKey))
+
+        var currentSettings = await _syncConfigService.GetSettingsAsync();
+        var hasSetupBundle = !string.IsNullOrWhiteSpace(SecondarySetupBundleInput);
+        var hasPreconfiguredEndpoint = !string.IsNullOrWhiteSpace(currentSettings.SupabaseUrl) &&
+                                       !string.IsNullOrWhiteSpace(currentSettings.SupabaseApiKey);
+
+        if (!hasSetupBundle && !hasPreconfiguredEndpoint)
         {
-            MultiComputerStatusMessage = "❌ Cloud URL and API key must be configured to redeem code.";
+            MultiComputerStatusMessage = "❌ Cloud endpoint is not configured yet. Import the '.pyrosync-pair' file or paste the Setup Bundle from the Primary PC.";
             return;
         }
-        if (SupabaseApiKey.Contains("service_role", StringComparison.OrdinalIgnoreCase))
+        if (!hasSetupBundle && FuelPro.Sync.Security.PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(currentSettings.SupabaseApiKey))
         {
-            MultiComputerStatusMessage = "❌ Administrative service_role keys cannot be used for pairing. Enter the standard client API key.";
+            MultiComputerStatusMessage = "❌ Administrative service_role keys cannot be used for pairing.";
             return;
         }
 
         IsPairingInProgress = true;
-        MultiComputerStatusMessage = "Redeeming pairing code and connecting...";
+        MultiComputerStatusMessage = "Redeeming pairing code and enrolling workstation key...";
         try
         {
-            var result = await _pairingService.RedeemPairingCodeAsync(PairingCodeInput, DeviceFriendlyName, SupabaseUrl.Trim(), SupabaseApiKey.Trim());
+            var result = hasSetupBundle
+                ? await _pairingService.RedeemPairingBundleAndCodeAsync(SecondarySetupBundleInput, PairingCodeInput, DeviceFriendlyName)
+                : await _pairingService.RedeemPairingCodeAsync(PairingCodeInput, DeviceFriendlyName, currentSettings.SupabaseUrl, currentSettings.SupabaseApiKey);
+
             if (result.Success && result.Data != null)
             {
                 SyncStationId = result.Data.StationId;
+                IsCloudCredentialConfigured = true;
                 IsMultiComputerEnabled = true;
                 PairingCodeInput = "";
+                SecondarySetupBundleInput = "";
                 MultiComputerStatusMessage = "✅ Successfully paired! Synchronization activated.";
                 await RefreshDevicesAsync();
                 await ForceSyncAsync();
@@ -1003,25 +1130,44 @@ public partial class SettingsViewModel : ObservableObject
     public async Task RevokeDeviceAsync(StationDevice? device)
     {
         if (_pairingService == null) return;
+        if (_capabilityService != null)
+        {
+            var pairingCheck = _capabilityService.EnsureCanManagePairing();
+            if (!pairingCheck.Success)
+            {
+                MultiComputerStatusMessage = $"❌ {pairingCheck.Error}";
+                return;
+            }
+        }
         var target = device ?? SelectedDevice;
         if (target == null) return;
 
-        if (string.Equals(target.MachineId, SyncMachineId, StringComparison.OrdinalIgnoreCase))
+        var currentSettings = await _syncConfigService.GetSettingsAsync();
+        if (string.Equals(target.MachineId, currentSettings.MachineId, StringComparison.OrdinalIgnoreCase))
         {
             MultiComputerStatusMessage = "⚠️ You cannot revoke authorization for the current computer.";
             return;
         }
 
-        var success = await _pairingService.RevokeDeviceAsync(SyncStationId, target.MachineId, "Revoked by Administrator");
-        if (success)
+        var result = await _pairingService.SetDeviceAuthorizationAsync(SyncStationId, target.MachineId, false, "Revoked by Administrator");
+        if (result.Success)
         {
             MultiComputerStatusMessage = $"✅ Device '{target.MachineName}' revoked.";
             await RefreshDevicesAsync();
         }
         else
         {
-            MultiComputerStatusMessage = "❌ Failed to revoke device.";
+            MultiComputerStatusMessage = $"❌ {result.Error ?? "Failed to revoke device."}";
         }
+    }
+
+    private void RefreshComputerCapabilityProperties(FuelPro.Sync.SyncSettings settings)
+    {
+        ComputerRoleDisplay = _capabilityService?.CurrentComputerRoleDisplay ?? settings.ComputerRole;
+        ComputerCapabilityBanner = _capabilityService?.CapabilityBannerMessage ?? $"Workstation Role: {ComputerRoleDisplay}";
+        OnPropertyChanged(nameof(IsPrimaryComputer));
+        OnPropertyChanged(nameof(IsTertiaryComputer));
+        OnPropertyChanged(nameof(CanManagePairing));
     }
 
     // ───────────────────────────────────────────────

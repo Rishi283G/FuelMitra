@@ -33,4 +33,21 @@ public class DsmUser
     public bool IsActive { get; set; } = true;
 
     public DateTime CreatedAt { get; set; } = DateTime.Now;
+
+    // ── Local-only offline provisioning columns (never pushed to Supabase cloud) ──
+    [MaxLength(255)]
+    public string? LocalPasswordHash { get; set; }
+
+    public string? PendingSyncPasswordProtected { get; set; }
+
+    public bool IsCloudAuthSynced { get; set; } = true;
+
+    [NotMapped]
+    public bool HasPendingCloudAuthSync => !IsCloudAuthSynced || !string.IsNullOrEmpty(PendingSyncPasswordProtected);
+
+    [NotMapped]
+    public string CloudSyncStatusText =>
+        HasPendingCloudAuthSync ? "Pending Cloud"
+        : string.IsNullOrWhiteSpace(AuthUserId) ? "Desktop Only"
+        : "Synced";
 }

@@ -9,6 +9,8 @@ using FuelPro.Core.Repositories;
 using FuelPro.Data.Repositories;
 using FuelPro.Core.Services;
 using FuelPro.Data.Services;
+using FuelPro.Data.Services;
+using FuelPro.UI.Helpers;
 using FuelPro.UI.ViewModels;
 using FuelPro.UI.Printing;
 using FuelPro.Sync;
@@ -23,6 +25,8 @@ public partial class App : Application
     public static IServiceProvider Services { get; private set; } = null!;
     public static string DbPath { get; private set; } = null!;
     public static FuelPro.Core.Services.DataIntegrityReport? StartupIntegrityReport { get; set; }
+    public static UiExceptionDialogGuard ExceptionDialogGuard { get; } = new();
+    private static volatile bool _isStartupWindowPresented;
 
     protected override async void OnStartup(StartupEventArgs e)
     {
@@ -49,10 +53,11 @@ public partial class App : Application
 
         DispatcherUnhandledException += (s, args) =>
         {
-            Log.Error(args.Exception, "Unhandled UI Exception");
-            MessageBox.Show($"An error occurred: {args.Exception.Message}\n\nThe error has been logged.",
-                "FuelPro — Error", MessageBoxButton.OK, MessageBoxImage.Warning);
-            args.Handled = true;
+            var decision = HandleDispatcherUnhandledException(
+                this,
+                args.Exception,
+                _isStartupWindowPresented);
+            args.Handled = decision.ShouldMarkHandled;
         };
 
         // Setup database path
@@ -294,12 +299,14 @@ public partial class App : Application
             Log.Information("License is valid for client {CustomerName}", validationResult.License?.CustomerName);
             var loginView = new Views.LoginView();
             loginView.Show();
+            _isStartupWindowPresented = true;
         }
         else
         {
             Log.Warning("License is invalid or missing: {ErrorMessage}", validationResult.ErrorMessage);
             var activationWindow = new Views.ActivationWindow();
             activationWindow.Show();
+            _isStartupWindowPresented = true;
         }
 
         // Run database integrity check (non-blocking, silent)
@@ -642,6 +649,26 @@ public partial class App : Application
             EnsureColumnExists(connection, "DsmPersonalDebtors", "EntryType", "ALTER TABLE DsmPersonalDebtors ADD COLUMN EntryType TEXT NOT NULL DEFAULT 'Operational';");
         }
 
+        if (!TableExists(connection, "SyncTombstones"))
+        {
+            using var cmdTomb = connection.CreateCommand();
+            cmdTomb.CommandText = @"
+                CREATE TABLE IF NOT EXISTS ""SyncTombstones"" (
+                    ""Id"" INTEGER NOT NULL CONSTRAINT ""PK_SyncTombstones"" PRIMARY KEY AUTOINCREMENT,
+                    ""StationId"" TEXT NOT NULL DEFAULT '',
+                    ""TableName"" TEXT NOT NULL,
+                    ""RecordGuid"" TEXT NOT NULL,
+                    ""LocalRecordId"" INTEGER NOT NULL DEFAULT 0,
+                    ""SourceMachineId"" TEXT NOT NULL DEFAULT '',
+                    ""DeletedAtUtc"" TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS ""IX_SyncTombstones_Station_Table_Guid"" ON ""SyncTombstones"" (""StationId"", ""TableName"", ""RecordGuid"");
+                CREATE INDEX IF NOT EXISTS ""IX_SyncTombstones_Table_Guid"" ON ""SyncTombstones"" (""TableName"", ""RecordGuid"");
+            ";
+            cmdTomb.ExecuteNonQuery();
+            Log.Information("Created SyncTombstones table");
+        }
+
         // Guard: skip column additions for tables that don't exist yet (e.g. fresh install)
         if (!TableExists(connection, "PaymentCollections") || !TableExists(connection, "DsmEntries"))
             return;
@@ -819,7 +846,9 @@ public partial class App : Application
                     ""StationId"" TEXT NULL,
                     ""MachineId"" TEXT NULL,
                     ""SyncGuid"" TEXT NULL,
-                    ""RecordGuid"" TEXT NULL
+                    ""RecordGuid"" TEXT NULL,
+                    ""NeedsReview"" INTEGER NOT NULL DEFAULT 0,
+                    ""ReviewReason"" TEXT NULL
                 );";
             cmd.ExecuteNonQuery();
             Log.Information("Created SyncChangeLogs table with StationId, MachineId, SyncGuid, and RecordGuid columns");
@@ -830,6 +859,16 @@ public partial class App : Application
             EnsureColumnExists(connection, "SyncChangeLogs", "MachineId", "ALTER TABLE SyncChangeLogs ADD COLUMN MachineId TEXT NULL;");
             EnsureColumnExists(connection, "SyncChangeLogs", "SyncGuid", "ALTER TABLE SyncChangeLogs ADD COLUMN SyncGuid TEXT NULL;");
             EnsureColumnExists(connection, "SyncChangeLogs", "RecordGuid", "ALTER TABLE SyncChangeLogs ADD COLUMN RecordGuid TEXT NULL;");
+            EnsureColumnExists(connection, "SyncChangeLogs", "NeedsReview", "ALTER TABLE SyncChangeLogs ADD COLUMN NeedsReview INTEGER NOT NULL DEFAULT 0;");
+            EnsureColumnExists(connection, "SyncChangeLogs", "ReviewReason", "ALTER TABLE SyncChangeLogs ADD COLUMN ReviewReason TEXT NULL;");
+            EnsureColumnExists(connection, "DsmUsers", "LocalPasswordHash", "ALTER TABLE DsmUsers ADD COLUMN LocalPasswordHash TEXT NULL;");
+            EnsureColumnExists(connection, "DsmUsers", "PendingSyncPasswordProtected", "ALTER TABLE DsmUsers ADD COLUMN PendingSyncPasswordProtected TEXT NULL;");
+            EnsureColumnExists(connection, "DsmUsers", "IsCloudAuthSynced", "ALTER TABLE DsmUsers ADD COLUMN IsCloudAuthSynced INTEGER NOT NULL DEFAULT 1;");
+        }
+
+        if (TableExists(connection, "SyncIdMappings"))
+        {
+            EnsureColumnExists(connection, "SyncIdMappings", "StationId", "ALTER TABLE SyncIdMappings ADD COLUMN StationId TEXT NULL;");
         }
 
         // Owner Dashboard Expansion columns and tables
@@ -1589,7 +1628,24 @@ public partial class App : Application
         services.AddSingleton<FuelPro.Sync.Security.IInstallationIdentityProvider>(_ =>
             new FuelPro.Sync.Security.InstallationIdentityProvider(Path.GetDirectoryName(DbPath)!));
         services.AddSingleton<FuelPro.Sync.SupabaseHttpClient>();
-        services.AddSingleton<FuelPro.Sync.SyncConfigService>();
+        services.AddSingleton<FuelPro.Sync.Security.IOperatorSessionService>(sp =>
+            new FuelPro.Sync.Security.CloudOperatorSessionService(
+                sp.GetRequiredService<FuelPro.Sync.Security.IInstallationIdentityProvider>(),
+                sp.GetRequiredService<FuelPro.Sync.SupabaseHttpClient>()));
+        services.AddSingleton<FuelPro.Sync.SyncConfigService>(sp =>
+        {
+            var cfg = new FuelPro.Sync.SyncConfigService(
+                sp,
+                sp.GetRequiredService<FuelPro.Sync.Security.IInstallationIdentityProvider>());
+            cfg.OperatorSessionService = sp.GetRequiredService<FuelPro.Sync.Security.IOperatorSessionService>();
+            var authSvc = sp.GetService<AuthService>();
+            if (authSvc != null)
+            {
+                authSvc.LoggedOut += () => cfg.OperatorSessionService?.ClearSessions();
+            }
+            return cfg;
+        });
+        services.AddSingleton<IComputerCapabilityService, FuelPro.Sync.ComputerCapabilityService>();
         services.AddSingleton<FuelPro.Sync.StationPairingService>();
         services.AddSingleton<FuelPro.Sync.SyncEngine>();
         services.AddSingleton<ISyncSaveCoordinator>(sp => sp.GetRequiredService<FuelPro.Sync.SyncEngine>());
@@ -1646,6 +1702,7 @@ public partial class App : Application
         // Duplicate prevention / resolution services
         services.AddTransient<IDuplicateDataInspectionService, DuplicateDataInspectionService>();
         services.AddTransient<DuplicateResolutionService>();
+        services.AddTransient<IDsmHistoricalIntegrityService, DsmHistoricalIntegrityService>();
 
         // Licensing
         services.AddSingleton(new Rashtra.Licensing.LicenseManager("PSC", "PyroSyncMax"));
@@ -1758,5 +1815,68 @@ public partial class App : Application
             Log.Error(ex, "Failed to get logo path");
             return string.Empty;
         }
+    }
+
+    internal static UiExceptionDecision HandleDispatcherUnhandledException(
+        Application? app,
+        Exception exception,
+        bool isStartupCompleted,
+        Action<string, string, MessageBoxImage>? notifyUser = null,
+        Action? shutdownAction = null,
+        IEnumerable<Window>? windowsOverride = null)
+    {
+        var context = UiExceptionDialogGuard.TryRecoverBrokenVisualState(app, exception, isStartupCompleted, windowsOverride);
+        var decision = ExceptionDialogGuard.Evaluate(exception, DateTime.UtcNow, context);
+
+        if (decision.ShouldLogFullDetails)
+        {
+            Log.Error(exception,
+                "Unhandled UI Exception [{Severity}] (Signature={Signature}, StartupCompleted={StartupCompleted}, HealthyWindow={HealthyWindow}, ViewRecovered={ViewRecovered}):\n{Details}",
+                decision.Severity,
+                decision.Signature,
+                isStartupCompleted,
+                context.HasHealthyOpenWindow,
+                context.WasVisualTreeRecovered,
+                decision.FormattedDetails);
+        }
+        else
+        {
+            Log.Warning(
+                "Suppressed repeat UI exception notification #{Count} [{Severity}] (Signature={Signature}): {Message}",
+                decision.SuppressedDuplicateCount,
+                decision.Severity,
+                decision.Signature,
+                exception.GetBaseException().Message);
+        }
+
+        if (decision.ShouldShowDialog)
+        {
+            try
+            {
+                var icon = decision.Severity == UiExceptionSeverity.Fatal
+                    ? MessageBoxImage.Error
+                    : MessageBoxImage.Warning;
+
+                if (notifyUser != null)
+                    notifyUser(decision.DialogMessage, decision.DialogTitle, icon);
+                else
+                    MessageBox.Show(decision.DialogMessage, decision.DialogTitle, MessageBoxButton.OK, icon);
+            }
+            finally
+            {
+                ExceptionDialogGuard.EndDialog();
+            }
+        }
+
+        if (decision.ShouldRequestShutdown)
+        {
+            Log.CloseAndFlush();
+            if (shutdownAction != null)
+                shutdownAction();
+            else
+                app?.Shutdown(1);
+        }
+
+        return decision;
     }
 }

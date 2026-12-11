@@ -3,12 +3,13 @@ using CommunityToolkit.Mvvm.Input;
 using FuelPro.Core.Models;
 using FuelPro.Core.Services;
 using FuelPro.Core.Repositories;
+using FuelPro.UI.Helpers;
 using Microsoft.Extensions.DependencyInjection;
 using System.Windows.Threading;
 
 namespace FuelPro.UI.ViewModels;
 
-public partial class MainWindowViewModel : ObservableObject, IDisposable
+public partial class MainWindowViewModel : ObservableObject, IDisposable, IRecoverableViewHost
 {
     private readonly AuthService _authService;
     private readonly ISettingsRepository _settingsRepo;
@@ -72,6 +73,8 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _syncStatusToolTip = "Sync Status: Not Connected";
     [ObservableProperty] private bool _isSyncConnected;
     [ObservableProperty] private string _syncVisualState = "Offline";
+    [ObservableProperty] private bool _isOfflineBannerVisible;
+    [ObservableProperty] private string _offlineSyncBanner = string.Empty;
 
     // DSM status
     [ObservableProperty] private int _pendingDsmCount;
@@ -81,11 +84,17 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
     private readonly DispatcherTimer _clockTimer;
     private readonly FuelPro.Sync.SyncEngine _syncEngine;
     private readonly FuelPro.Sync.DsmSubmissionPollingService _pollingService;
+    private readonly IComputerCapabilityService? _capabilityService;
     private readonly Action _featureChangedHandler;
     private readonly Action<FuelPro.Sync.SyncStatusInfo> _syncStatusChangedHandler;
     private readonly Action<int> _pendingCountChangedHandler;
     private readonly Action _pollStateChangedHandler;
+    private Action? _capabilityChangedHandler;
     private bool _disposed;
+
+    [ObservableProperty] private string _workstationRoleDisplay = "Primary";
+    [ObservableProperty] private bool _isTertiaryReadOnly;
+    [ObservableProperty] private string _workstationCapabilityBanner = "";
 
     private static readonly bool _isTestHost = AppDomain.CurrentDomain.GetAssemblies()
         .Any(a => string.Equals(a.GetName().Name, "FuelPro.Tests", StringComparison.OrdinalIgnoreCase));
@@ -154,6 +163,22 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
         _pollingService.PendingCountChanged += _pendingCountChangedHandler;
         _pollingService.PollStateChanged += _pollStateChangedHandler;
         ApplyPollState();
+
+        _capabilityService = App.Services.GetService<IComputerCapabilityService>();
+        if (_capabilityService != null)
+        {
+            void ApplyCapability()
+            {
+                WorkstationRoleDisplay = _capabilityService.IsTertiaryComputer
+                    ? "Tertiary (Read-Only)"
+                    : _capabilityService.CurrentComputerRoleDisplay;
+                IsTertiaryReadOnly = _capabilityService.IsReadOnlyWorkstation;
+                WorkstationCapabilityBanner = _capabilityService.CapabilityBannerMessage;
+            }
+            ApplyCapability();
+            _capabilityChangedHandler = () => DispatchOnUiThread(ApplyCapability);
+            _capabilityService.CapabilityChanged += _capabilityChangedHandler;
+        }
     }
 
 
@@ -400,6 +425,13 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
         }
     }
 
+    public bool TryRecoverBrokenView()
+    {
+        if (CurrentView == null) return false;
+        CurrentView = null;
+        return true;
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -410,6 +442,10 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
         _syncEngine.SyncStatusChanged -= _syncStatusChangedHandler;
         _pollingService.PendingCountChanged -= _pendingCountChangedHandler;
         _pollingService.PollStateChanged -= _pollStateChangedHandler;
+        if (_capabilityService != null && _capabilityChangedHandler != null)
+        {
+            _capabilityService.CapabilityChanged -= _capabilityChangedHandler;
+        }
 
         var disposed = new HashSet<object>(ReferenceEqualityComparer.Instance);
         if (CurrentView is IDisposable currentDisposable && disposed.Add(currentDisposable))
@@ -431,7 +467,8 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
         string VisualState,
         string StatusText,
         string ToolTip,
-        bool IsConnected);
+        bool IsConnected,
+        bool ShowOfflineBanner = false);
 
     public static SyncStatusPresentation MapSyncStatusDisplay(
         DateTime lastSync,
@@ -446,17 +483,31 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
 
         if (!isConnected)
         {
-            string offlineText = (cleanMessage.StartsWith("Sync disabled", StringComparison.OrdinalIgnoreCase)
-                || cleanMessage.StartsWith("Access Revoked", StringComparison.OrdinalIgnoreCase)
-                || cleanMessage.StartsWith("Database Error", StringComparison.OrdinalIgnoreCase))
-                ? cleanMessage
-                : (pendingCount > 0
-                    ? $"Offline — Waiting to reconnect ({pendingCount} pending)"
-                    : "Offline — Waiting to reconnect");
+            if (cleanMessage.StartsWith("Sync disabled", StringComparison.OrdinalIgnoreCase))
+            {
+                string disabledTip = $"Status: {cleanMessage} (local mode — cloud sync is off)\nPending Changes: {pendingCount}\nLast Successful Sync: {lastSyncStr}";
+                return new SyncStatusPresentation("Disabled", cleanMessage, disabledTip, false, ShowOfflineBanner: false);
+            }
 
-            string offlineTip = $"Status: Offline — Waiting to reconnect\nPending Changes: {pendingCount}\nLast Successful Sync: {lastSyncStr}" +
+            if (cleanMessage.StartsWith("Access Revoked", StringComparison.OrdinalIgnoreCase))
+            {
+                string revokedTip = $"Status: {cleanMessage}\nPending Changes: {pendingCount}\nLast Successful Sync: {lastSyncStr}";
+                return new SyncStatusPresentation("Revoked", cleanMessage, revokedTip, false, ShowOfflineBanner: false);
+            }
+
+            if (cleanMessage.StartsWith("Database Error", StringComparison.OrdinalIgnoreCase))
+            {
+                string errTip = $"Status: {cleanMessage}\nPending Changes: {pendingCount}\nLast Successful Sync: {lastSyncStr}";
+                return new SyncStatusPresentation("Error", cleanMessage, errTip, false, ShowOfflineBanner: false);
+            }
+
+            string offlineText = pendingCount > 0
+                ? $"Offline — Waiting to reconnect ({pendingCount} pending)"
+                : "Offline — Waiting to reconnect";
+
+            string offlineTip = $"Status: Offline — changes will sync automatically when reconnected\nPending Changes: {pendingCount}\nLast Successful Sync: {lastSyncStr}" +
                 (string.IsNullOrEmpty(cleanMessage) ? "" : $"\nDetails: {cleanMessage}");
-            return new SyncStatusPresentation("Offline", offlineText, offlineTip, false);
+            return new SyncStatusPresentation("Offline", offlineText, offlineTip, false, ShowOfflineBanner: true);
         }
 
         if (cleanMessage.StartsWith("Syncing", StringComparison.OrdinalIgnoreCase)
@@ -516,5 +567,9 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable
         SyncVisualState = presentation.VisualState;
         SyncStatusText = presentation.StatusText;
         SyncStatusToolTip = presentation.ToolTip;
+        IsOfflineBannerVisible = presentation.ShowOfflineBanner;
+        OfflineSyncBanner = presentation.ShowOfflineBanner
+            ? (pendingCount > 0 ? $"Offline - changes will sync ({pendingCount} pending)" : "Offline - changes will sync")
+            : string.Empty;
     }
 }

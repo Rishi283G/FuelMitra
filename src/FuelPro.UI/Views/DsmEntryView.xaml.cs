@@ -11,19 +11,29 @@ public partial class DsmEntryView : UserControl
     private static readonly Regex DecimalInputRegex = new(@"^-?\d*([.,]\d*)?$");
     private static readonly Regex IntegerInputRegex  = new(@"^\d*$");
 
-    public DsmEntryView() => InitializeComponent();
+    public DsmEntryView()
+    {
+        InitializeComponent();
+        DataContextChanged += (_, e) =>
+        {
+            if (e.OldValue is ViewModels.DsmEntryViewModel oldVm && oldVm.FlushPendingUiEditsAction != null)
+                oldVm.FlushPendingUiEditsAction = null;
+            if (e.NewValue is ViewModels.DsmEntryViewModel newVm)
+                newVm.FlushPendingUiEditsAction = FlushFocusedControlBindings;
+        };
+    }
 
     // ── Decimal TextBox handlers ──────────────────────────────────────────
 
     private void DecimalTextBox_PreviewTextInput(object sender, TextCompositionEventArgs e)
     {
-        if (sender is not TextBox textBox) return;
+        if (sender is not TextBox textBox || textBox.IsReadOnly) return;
         e.Handled = !IsValidDecimalText(GetProposedText(textBox, e.Text));
     }
 
     private void DecimalTextBox_Pasting(object sender, DataObjectPastingEventArgs e)
     {
-        if (sender is not TextBox textBox) return;
+        if (sender is not TextBox textBox || textBox.IsReadOnly) return;
         if (!e.SourceDataObject.GetDataPresent(DataFormats.Text)) { e.CancelCommand(); return; }
         var pastedText = e.SourceDataObject.GetData(DataFormats.Text) as string ?? string.Empty;
         if (!IsValidDecimalText(GetProposedText(textBox, pastedText))) e.CancelCommand();
@@ -31,13 +41,13 @@ public partial class DsmEntryView : UserControl
 
     private void DecimalTextBox_GotKeyboardFocus(object sender, System.Windows.Input.KeyboardFocusChangedEventArgs e)
     {
-        if (sender is not TextBox textBox) return;
+        if (sender is not TextBox textBox || textBox.IsReadOnly) return;
         if (textBox.Text == "0.00" || textBox.Text == "0") textBox.Clear();
     }
 
     private void DecimalTextBox_LostKeyboardFocus(object sender, System.Windows.Input.KeyboardFocusChangedEventArgs e)
     {
-        if (sender is not TextBox textBox) return;
+        if (sender is not TextBox textBox || textBox.IsReadOnly) return;
         if (string.IsNullOrWhiteSpace(textBox.Text)) { textBox.Text = "0.00"; return; }
         if (double.TryParse(textBox.Text, NumberStyles.Any, CultureInfo.CurrentCulture, out var value) ||
             double.TryParse(textBox.Text, NumberStyles.Any, CultureInfo.InvariantCulture, out value))
@@ -329,6 +339,54 @@ public partial class DsmEntryView : UserControl
         if (DataContext is ViewModels.DsmEntryViewModel vm)
         {
             _ = vm.LoadSuggestionsAsync();
+        }
+    }
+
+    private void ConnectPumpComboBoxItem_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is ComboBoxItem item &&
+            item.DataContext is FuelPro.Core.Common.PumpDisplayItem clickedPump &&
+            DataContext is ViewModels.DsmEntryViewModel vm &&
+            vm.SelectedConnectedPump != null &&
+            vm.SelectedConnectedPump.PumpId == clickedPump.PumpId)
+        {
+            vm.ToggleOrClearConnectedPump(clickedPump);
+            ConnectPumpComboBox.IsDropDownOpen = false;
+            e.Handled = true;
+        }
+    }
+
+    private void SaveEntryButton_PreviewMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
+        => FlushFocusedControlBindings();
+
+    public void FlushFocusedControlBindings()
+    {
+        if (Keyboard.FocusedElement is DependencyObject focused)
+        {
+            var dataGrid = FindVisualParent<DataGrid>(focused);
+            if (dataGrid != null)
+            {
+                try
+                {
+                    dataGrid.CommitEdit(DataGridEditingUnit.Cell, true);
+                    dataGrid.CommitEdit(DataGridEditingUnit.Row, true);
+                }
+                catch { }
+            }
+
+            if (focused is TextBox tb)
+            {
+                System.Windows.Data.BindingOperations.GetBindingExpression(tb, TextBox.TextProperty)?.UpdateSource();
+            }
+            else if (focused is ComboBox cb)
+            {
+                System.Windows.Data.BindingOperations.GetBindingExpression(cb, ComboBox.TextProperty)?.UpdateSource();
+                System.Windows.Data.BindingOperations.GetBindingExpression(cb, System.Windows.Controls.Primitives.Selector.SelectedItemProperty)?.UpdateSource();
+            }
+            else if (focused is DatePicker dp)
+            {
+                System.Windows.Data.BindingOperations.GetBindingExpression(dp, DatePicker.SelectedDateProperty)?.UpdateSource();
+            }
         }
     }
 }

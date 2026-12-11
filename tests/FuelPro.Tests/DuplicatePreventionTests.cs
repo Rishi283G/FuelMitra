@@ -826,8 +826,8 @@ public class DuplicatePreventionTests : IDisposable
             var resDeb = await resolver.DeleteDuplicateDebitEntriesAsync(debitIdsToDelete);
             var resExp = await resolver.DeleteDuplicateExpensesAsync(expIdsToDelete);
 
-            Assert.True(resDeb.Success);
-            Assert.True(resExp.Success);
+            Assert.True(resDeb.Success, resDeb.Error);
+            Assert.True(resExp.Success, resExp.Error);
         }
 
         // 3. Verify totals and both calculation views

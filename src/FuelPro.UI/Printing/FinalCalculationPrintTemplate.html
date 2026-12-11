@@ -669,16 +669,10 @@ function renderData(){
   tb.appendChild(tr2);
 
   var tCash = document.getElementById('tCash'); tCash.innerHTML = '';
-  var trCash1 = document.createElement('tr');
-  trCash1.innerHTML = '<td>Bank Deposit</td><td>'+inr((d.cash1||{}).grandTotal||(d.cash1||{}).total)+'</td>';
-  tCash.appendChild(trCash1);
-  var trCash2 = document.createElement('tr');
-  trCash2.innerHTML = '<td>Cash In Hand</td><td>'+inr((d.cash2||{}).grandTotal||(d.cash2||{}).total)+'</td>';
-  tCash.appendChild(trCash2);
-  if (d.cash3 && (((d.cash3||{}).grandTotal || (d.cash3||{}).total || 0) > 0)) {
-    var trCash3 = document.createElement('tr');
-    trCash3.innerHTML = '<td>Cash 3 (Final Cash)</td><td>'+inr((d.cash3||{}).grandTotal||(d.cash3||{}).total)+'</td>';
-    tCash.appendChild(trCash3);
+  buildCash(tCash, 'Bank Deposit', d.cash1||{}, true);
+  buildCash(tCash, 'Cash In Hand', d.cash2||{}, false);
+  if (d.cash3 && (((d.cash3||{}).grandTotal || (d.cash3||{}).total || 0) > 0 || hasNonZeroDenoms(d.cash3, false))) {
+    buildCash(tCash, 'Cash 3 (Final Cash)', d.cash3||{}, false);
   }
 
   var ct=document.getElementById('tCred');ct.innerHTML='';var credTot=d.creditorsTotal||0;
@@ -1097,7 +1091,40 @@ function renderData(){
   document.getElementById('ftrMid').innerHTML='<strong>Shift '+d.shiftLabel+'</strong> \u00B7 '+d.date+' \u00B7 '+parseFloat(ftTotL).toFixed(2)+' L \u00B7 '+inrZ(grossFuel);
 }
 
-function buildCash(id,c,isC1){}
+function hasNonZeroDenoms(c, isC1) {
+  if (!c) return false;
+  if ((c.total500||0)>0 || (c.total200||0)>0 || (c.total100||0)>0) return true;
+  if (!isC1 && ((c.total50||0)>0 || (c.total20||0)>0 || (c.total10||0)>0 || (c.totalCoins||0)>0)) return true;
+  return false;
+}
+
+function buildCash(tbody, label, c, isC1) {
+  var total = (c && (c.grandTotal !== undefined ? c.grandTotal : c.total)) || 0;
+  var tr = document.createElement('tr');
+  tr.className = 'tr-total';
+  tr.innerHTML = '<td>'+label+'</td><td>'+inr(total)+'</td>';
+  tbody.appendChild(tr);
+
+  var specs = [
+    ['\u20B9500', c.total500||0, 500],
+    ['\u20B9200', c.total200||0, 200],
+    ['\u20B9100', c.total100||0, 100]
+  ];
+  if (!isC1) {
+    specs.push(['\u20B950', c.total50||0, 50]);
+    specs.push(['\u20B920', c.total20||0, 20]);
+    specs.push(['\u20B910', c.total10||0, 10]);
+    specs.push(['Coins', c.totalCoins||0, 1]);
+  }
+  specs.forEach(function(sp) {
+    if (sp[1] > 0) {
+      var sub = document.createElement('tr');
+      var detail = sp[0] === 'Coins' ? (sp[0]+' ('+sp[1]+')') : (sp[0]+' \u00D7 '+sp[1]);
+      sub.innerHTML = '<td style="padding-left:14px;color:#475569;font-size:10px">'+detail+'</td><td style="color:#475569;font-size:10px">'+inr(sp[1]*sp[2])+'</td>';
+      tbody.appendChild(sub);
+    }
+  });
+}
 
 renderData();
 document.addEventListener('DOMContentLoaded',renderData);

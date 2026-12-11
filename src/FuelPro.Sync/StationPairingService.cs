@@ -1,39 +1,85 @@
 using System;
 using System.Collections.Generic;
-using System.IO;
 using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using System.Text;
 using System.Threading.Tasks;
-using Newtonsoft.Json;
-using Serilog;
 using FuelPro.Core.Common;
 using FuelPro.Core.Models;
+using FuelPro.Core.Services;
 using FuelPro.Sync.Security;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using Serilog;
 
 namespace FuelPro.Sync;
 
+public sealed record PairingCodeGenerationResult(
+    string FormattedCode,
+    string BootstrapToken,
+    DateTimeOffset ExpiresAtUtc);
+
+public sealed record CloudOperatorMetadata(
+    string DisplayUsername,
+    string UsernameNorm,
+    string Role,
+    bool IsActive,
+    bool HasVerifier,
+    DateTimeOffset? UpdatedAtUtc);
+
+public sealed record OperatorEnrollmentItemResult(
+    string Username,
+    string Status,
+    string? Reason);
+
+public sealed record OperatorEnrollmentReport(
+    int SyncedCount,
+    int EnrolledCount,
+    int UpdatedCount,
+    int SkippedCount,
+    int FailedCount,
+    IReadOnlyList<OperatorEnrollmentItemResult> Items);
+
+/// <summary>
+/// Manages station workstation enrollment, cryptographic key lifecycle, pairing,
+/// role administration, and heartbeat authorization via 'station-device-admin'.
+/// Never issues direct REST writes to StationDevices or StationPairingCodes.
+/// </summary>
 public class StationPairingService
 {
-    private readonly SyncConfigService _configService;
-    private readonly SupabaseHttpClient _httpClient;
-    private readonly ILogger _logger = Log.ForContext<StationPairingService>();
-
-    // Character set for human-friendly, unambiguous pairing codes (no 0/O, 1/I)
+    public const string EdgeFunctionName = "station-device-admin";
     private const string PairingCodeAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 
-    public StationPairingService(SyncConfigService configService, SupabaseHttpClient httpClient)
+    private readonly SyncConfigService _configService;
+    private readonly SupabaseHttpClient _httpClient;
+    private readonly IOperatorSessionService? _operatorSessionService;
+    private readonly ILogger _logger = Log.ForContext<StationPairingService>();
+    public bool LastListUsedOfflineCache { get; private set; }
+    public string? LastListCacheNote { get; private set; }
+
+    public StationPairingService(
+        SyncConfigService configService,
+        SupabaseHttpClient httpClient,
+        IOperatorSessionService? operatorSessionService = null)
     {
         _configService = configService ?? throw new ArgumentNullException(nameof(configService));
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
+        _operatorSessionService = operatorSessionService ?? configService.OperatorSessionService;
     }
 
-    /// <summary>
-    /// Generates a secure, time-limited pairing code (format: PYRO-XXXX-XXXX) on the Primary PC
-    /// and publishes the encrypted station credentials to Supabase table "StationPairingCodes".
-    /// </summary>
+    private IOperatorSessionService? Sessions => _operatorSessionService ?? _configService.OperatorSessionService;
+
     public async Task<Result<string>> GeneratePairingCodeAsync(TimeSpan? validity = null)
+    {
+        var full = await GeneratePairingCodeWithBundleAsync(validity);
+        return full.Success && full.Data != null
+            ? Result<string>.Ok(full.Data.FormattedCode)
+            : Result<string>.Fail(full.Error ?? "Failed to generate pairing code.");
+    }
+
+    public async Task<Result<PairingCodeGenerationResult>> GeneratePairingCodeWithBundleAsync(TimeSpan? validity = null)
     {
         try
         {
@@ -42,207 +88,186 @@ public class StationPairingService
                 string.IsNullOrWhiteSpace(settings.SupabaseUrl) ||
                 string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
             {
-                return Result<string>.Fail("Sync is not configured on this machine. Configure cloud connection before pairing secondary computers.");
+                return Result<PairingCodeGenerationResult>.Fail("Sync is not configured on this machine. Configure cloud connection before pairing secondary computers.");
             }
 
             if (string.IsNullOrWhiteSpace(settings.MachineId))
-            {
-                return Result<string>.Fail("Machine ID is missing on this workstation. Save cloud settings and try again.");
-            }
+                return Result<PairingCodeGenerationResult>.Fail("Machine ID is missing on this workstation.");
+
+            if (!string.Equals(settings.ComputerRole, "Primary", StringComparison.OrdinalIgnoreCase))
+                return Result<PairingCodeGenerationResult>.Fail($"Only the station Primary computer can generate pairing codes (this workstation is '{settings.ComputerRole}').");
 
             if (!IsValidHttpUrl(settings.SupabaseUrl))
-            {
-                return Result<string>.Fail("Supabase Project URL is invalid. Expected a valid http:// or https:// URL.");
-            }
+                return Result<PairingCodeGenerationResult>.Fail("Supabase Project URL is invalid. Expected a valid http:// or https:// URL.");
 
-            // Security guard: Ensure privileged administrative keys (such as service_role) are never packaged into client pairing tokens
-            if (settings.SupabaseApiKey.Contains("service_role", StringComparison.OrdinalIgnoreCase))
+            if (PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(settings.SupabaseApiKey))
             {
                 _logger.Error("Security violation: Station credentials contain a service_role key. Pairing only allows client-safe anon keys.");
-                return Result<string>.Fail("Security violation: Station credentials contain an administrative service_role key. Pairing only permits standard client API keys.");
+                return Result<PairingCodeGenerationResult>.Fail("Security violation: Station credentials contain an administrative service_role key.");
             }
 
-            _httpClient.Configure(settings.SupabaseUrl, settings.SupabaseApiKey);
-
+            var normStation = settings.StationId.Trim().ToUpperInvariant();
+            var cleanMachine = settings.MachineId.Trim();
             var validityDuration = validity ?? TimeSpan.FromMinutes(15);
-            var rawCodeChars = new char[8];
-            var randomBytes = new byte[8];
-            using (var rng = RandomNumberGenerator.Create())
+            if (validityDuration <= TimeSpan.Zero || validityDuration > TimeSpan.FromMinutes(60))
+                validityDuration = TimeSpan.FromMinutes(15);
+
+            var cleanCode = GenerateRandomPairingCode();
+            var formattedCode = $"PYRO-{cleanCode[..4]}-{cleanCode[4..8]}";
+            var expiresAt = DateTimeOffset.UtcNow.Add(validityDuration);
+
+            var bootstrapRes = PairingBootstrapCrypto.CreateBootstrapToken(
+                normStation,
+                settings.SupabaseUrl,
+                settings.SupabaseApiKey,
+                formattedCode,
+                expiresAt);
+            if (!bootstrapRes.Success || string.IsNullOrEmpty(bootstrapRes.Data))
+                return Result<PairingCodeGenerationResult>.Fail(bootstrapRes.Error ?? "Failed to create secure bootstrap bundle.");
+
+            var payload = JsonConvert.SerializeObject(new
             {
-                rng.GetBytes(randomBytes);
+                action = "create_pairing_code",
+                station_id = normStation,
+                machine_id = cleanMachine,
+                pairing_code = cleanCode,
+                formatted_code = formattedCode,
+                expires_at = expiresAt.ToString("O")
+            });
+
+            using var response = await EdgeFunctionTransport.PostSignedAsync(
+                _httpClient,
+                null,
+                _configService.IdentityProvider,
+                Sessions,
+                settings.SupabaseUrl,
+                settings.SupabaseApiKey,
+                EdgeFunctionName,
+                "create_pairing_code",
+                normStation,
+                cleanMachine,
+                payload,
+                preferDeveloperJwt: true,
+                includeDeviceSignature: true);
+
+            var respText = await response.Content.ReadAsStringAsync();
+            var parsed = TryParseJson(respText);
+            if (!response.IsSuccessStatusCode || parsed?["success"]?.Value<bool>() != true)
+            {
+                var err = ExtractError(response.StatusCode, parsed, respText, "publish pairing code");
+                return Result<PairingCodeGenerationResult>.Fail(err);
             }
 
-            for (int i = 0; i < 8; i++)
-            {
-                rawCodeChars[i] = PairingCodeAlphabet[randomBytes[i] % PairingCodeAlphabet.Length];
-            }
-
-            var cleanCode = new string(rawCodeChars);
-            var formattedCode = $"PYRO-{cleanCode.Substring(0, 4)}-{cleanCode.Substring(4, 4)}";
-
-            // Encrypt station connection credentials using an AES key derived from cleanCode
-            var payload = new
-            {
-                station_id = settings.StationId.Trim(),
-                supabase_url = settings.SupabaseUrl.Trim(),
-                supabase_api_key = settings.SupabaseApiKey.Trim()
-            };
-            var payloadJson = JsonConvert.SerializeObject(payload);
-            var encryptedCredentials = EncryptWithPairingKey(payloadJson, cleanCode);
-
-            var pairingRecord = new Dictionary<string, object?>
-            {
-                { "PairingCode", cleanCode },
-                { "FormattedCode", formattedCode },
-                { "station_id", settings.StationId.Trim() },
-                { "EncryptedCredentials", encryptedCredentials },
-                { "CreatedAt", DateTime.UtcNow.ToString("o") },
-                { "ExpiresAt", DateTime.UtcNow.Add(validityDuration).ToString("o") },
-                { "IsUsed", false },
-                { "CreatedByMachineId", settings.MachineId.Trim() }
-            };
-
-            var postJson = JsonConvert.SerializeObject(new[] { pairingRecord });
-            var response = await _httpClient.SendRequestAsync(HttpMethod.Post, "StationPairingCodes", postJson, isUpsert: false);
-
-            if (!response.IsSuccessStatusCode)
-            {
-                var error = await response.Content.ReadAsStringAsync();
-                _logger.Warning("Supabase POST failed for StationPairingCodes (StationId={StationId}, Status={StatusCode}): {Error}",
-                    settings.StationId, (int)response.StatusCode, error);
-                return Result<string>.Fail(FormatCloudSchemaOrRequestError("StationPairingCodes", response.StatusCode, error, "publish pairing code to cloud"));
-            }
-
-            // Ensure the primary PC is registered as Primary in StationDevices; never report active code if registration fails
-            var machineName = string.IsNullOrWhiteSpace(Environment.MachineName) ? settings.MachineId.Trim() : Environment.MachineName.Trim();
-            var (registered, regError) = await RegisterDeviceWithResultAsync(
-                settings.StationId.Trim(),
-                settings.MachineId.Trim(),
-                machineName,
-                "Primary",
-                true);
-
-            if (!registered)
-            {
-                _logger.Warning("Pairing code published for station {StationId}, but Primary PC device registration in StationDevices failed: {Error}",
-                    settings.StationId, regError);
-                return Result<string>.Fail($"Pairing code was created, but failed to register this Primary PC in cloud: {regError}");
-            }
-
-            _logger.Information("Generated station pairing code {Code} for station {StationId} (valid for {Minutes}m)", formattedCode, settings.StationId, validityDuration.TotalMinutes);
-            return Result<string>.Ok(formattedCode);
+            _logger.Information("Generated pairing code for station {StationId} valid until {ExpiresAt:O}", normStation, expiresAt);
+            return Result<PairingCodeGenerationResult>.Ok(new PairingCodeGenerationResult(formattedCode, bootstrapRes.Data, expiresAt));
         }
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to generate station pairing code");
-            return Result<string>.Fail($"Error generating pairing code: {ex.Message}");
+            return Result<PairingCodeGenerationResult>.Fail($"Error generating pairing code: {ex.Message}");
         }
     }
 
-    /// <summary>
-    /// Validates and redeems a pairing code using pre-configured cloud endpoint settings.
-    /// </summary>
+    public async Task<Result<SyncSettings>> RedeemPairingBundleAndCodeAsync(string bundleTokenOrFileContent, string pairingCodeInput, string machineName)
+    {
+        var decrypted = PairingBootstrapCrypto.DecryptAndValidateBootstrapToken(bundleTokenOrFileContent, pairingCodeInput);
+        if (!decrypted.Success || decrypted.Data == null)
+            return Result<SyncSettings>.Fail(decrypted.Error ?? "Failed to verify setup bundle.");
+
+        return await RedeemPairingCodeAsync(
+            pairingCodeInput,
+            machineName,
+            decrypted.Data.SupabaseUrl,
+            decrypted.Data.SupabaseApiKey,
+            decrypted.Data.StationId);
+    }
+
     public async Task<Result<SyncSettings>> RedeemPairingCodeAsync(string pairingCodeInput, string machineName)
     {
         var settings = await _configService.GetSettingsAsync();
         return await RedeemPairingCodeAsync(pairingCodeInput, machineName, settings.SupabaseUrl, settings.SupabaseApiKey);
     }
 
-    /// <summary>
-    /// Validates and redeems a pairing code on a Secondary PC, decrypts credentials,
-    /// marks the code as used in cloud, registers this machine, and saves settings locally.
-    /// </summary>
-    public async Task<Result<SyncSettings>> RedeemPairingCodeAsync(string pairingCodeInput, string machineName, string supabaseUrl, string supabaseApiKey)
+    public async Task<Result<SyncSettings>> RedeemPairingCodeAsync(
+        string pairingCodeInput,
+        string machineName,
+        string supabaseUrl,
+        string supabaseApiKey,
+        string? expectedStationId = null)
     {
         try
         {
             if (string.IsNullOrWhiteSpace(supabaseUrl) || string.IsNullOrWhiteSpace(supabaseApiKey))
-                return Result<SyncSettings>.Fail("Cloud URL and API key must be configured before redeeming a pairing code.");
+                return Result<SyncSettings>.Fail("Cloud URL and API key (or a valid Setup Bundle) are required before redeeming a pairing code.");
 
             if (!IsValidHttpUrl(supabaseUrl))
-                return Result<SyncSettings>.Fail("Supabase Project URL is invalid. Expected a valid http:// or https:// URL.");
+                return Result<SyncSettings>.Fail("Supabase Project URL is invalid.");
 
-            if (supabaseApiKey.Contains("service_role", StringComparison.OrdinalIgnoreCase))
+            if (PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(supabaseApiKey))
             {
-                _logger.Error("Security violation: Attempted pairing redemption using a service_role API key.");
+                _logger.Error("Security violation: Attempted pairing redemption using a service_role key.");
                 return Result<SyncSettings>.Fail("Security violation: Pairing only permits standard client API keys, not administrative service_role keys.");
             }
 
-            if (string.IsNullOrWhiteSpace(pairingCodeInput))
-                return Result<SyncSettings>.Fail("Please enter a valid pairing code.");
-
-            // Normalize code: remove "PYRO-", dashes, and spaces
-            var cleanCode = pairingCodeInput.Trim().ToUpperInvariant()
-                .Replace("PYRO-", "")
-                .Replace("-", "")
-                .Replace(" ", "");
-
+            var cleanCode = PairingBootstrapCrypto.NormalizePairingCode(pairingCodeInput);
             if (cleanCode.Length != 8)
                 return Result<SyncSettings>.Fail("Invalid pairing code format. Expected PYRO-XXXX-XXXX or 8 characters.");
 
-            _httpClient.Configure(supabaseUrl.Trim(), supabaseApiKey.Trim());
             var currentSettings = await _configService.GetSettingsAsync();
             if (string.IsNullOrWhiteSpace(currentSettings.MachineId))
-                return Result<SyncSettings>.Fail("Machine ID is missing on this workstation. Restart or save cloud settings first.");
+                return Result<SyncSettings>.Fail("Machine ID is missing on this workstation. Restart before pairing.");
+
             var effectiveMachineName = string.IsNullOrWhiteSpace(machineName) ? Environment.MachineName : machineName.Trim();
+            var deviceKey = _configService.IdentityProvider.GetOrCreateDeviceKeyInfo();
 
-            // Atomic server RPC redemption (rate-limited, row-locked, secure against credential leakage)
-            try
+            var cleanUrl = supabaseUrl.Trim().TrimEnd('/');
+            var cleanKey = supabaseApiKey.Trim();
+            _httpClient.Configure(cleanUrl, cleanKey);
+
+            var payload = JsonConvert.SerializeObject(new
             {
-                var rpcPayload = JsonConvert.SerializeObject(new
-                {
-                    p_pairing_code = cleanCode,
-                    p_machine_id = currentSettings.MachineId,
-                    p_machine_name = effectiveMachineName
-                });
+                action = "redeem_pairing_code",
+                pairing_code = cleanCode,
+                machine_id = currentSettings.MachineId.Trim(),
+                machine_name = effectiveMachineName,
+                public_key_spki = deviceKey.PublicKeySpkiBase64,
+                key_thumbprint = deviceKey.KeyThumbprint,
+                key_version = deviceKey.KeyVersion
+            });
 
-                var rpcResponse = await _httpClient.SendRequestAsync(HttpMethod.Post, "rpc/redeem_station_pairing_code", rpcPayload);
-                if (rpcResponse.IsSuccessStatusCode)
-                {
-                    var rpcResultJson = await rpcResponse.Content.ReadAsStringAsync();
-                    var rpcResult = JsonConvert.DeserializeObject<Dictionary<string, object?>>(rpcResultJson);
-                    var success = Convert.ToBoolean(rpcResult?.GetValueOrDefault("success") ?? false);
-                    if (!success)
-                    {
-                        var errMsg = rpcResult?.GetValueOrDefault("error")?.ToString() ?? "Pairing code redemption failed.";
-                        return Result<SyncSettings>.Fail(errMsg);
-                    }
+            using var resp = await _httpClient.SendFunctionRequestAsync(EdgeFunctionName, HttpMethod.Post, payload);
+            var respBody = await resp.Content.ReadAsStringAsync();
+            var parsed = TryParseJson(respBody);
 
-                    var encryptedCredsRpc = rpcResult?.GetValueOrDefault("encrypted_credentials")?.ToString();
-                    if (string.IsNullOrEmpty(encryptedCredsRpc))
-                    {
-                        return Result<SyncSettings>.Fail("Pairing code redemption returned empty credentials.");
-                    }
-
-                    return await ApplyDecryptedCredentialsAsync(encryptedCredsRpc, cleanCode, currentSettings, effectiveMachineName);
-                }
-                else
-                {
-                    var rpcError = await rpcResponse.Content.ReadAsStringAsync();
-                    _logger.Warning("RPC redeem_station_pairing_code returned non-success ({StatusCode}): {Error}", rpcResponse.StatusCode, rpcError);
-                    
-                    if (rpcResponse.StatusCode == HttpStatusCode.NotFound ||
-                        IsMissingCloudSchemaError(rpcResponse.StatusCode, rpcError))
-                    {
-                        return Result<SyncSettings>.Fail("Pairing failed: The secure server RPC 'redeem_station_pairing_code' is not installed in the cloud database. Direct table access is disabled for security. Please ensure migration supabase/migrations/20261121_multi_computer_tables.sql has been deployed.");
-                    }
-
-                    if (rpcError.Contains("rate limit", StringComparison.OrdinalIgnoreCase) ||
-                        rpcError.Contains("already used", StringComparison.OrdinalIgnoreCase) ||
-                        rpcError.Contains("expired", StringComparison.OrdinalIgnoreCase) ||
-                        rpcError.Contains("invalid", StringComparison.OrdinalIgnoreCase))
-                    {
-                        return Result<SyncSettings>.Fail($"Pairing error: {rpcError}");
-                    }
-
-                    return Result<SyncSettings>.Fail($"Pairing error ({rpcResponse.StatusCode}): {rpcError}");
-                }
-            }
-            catch (Exception ex)
+            if (!resp.IsSuccessStatusCode || parsed?["success"]?.Value<bool>() != true)
             {
-                _logger.Error(ex, "Exception during secure RPC pairing code redemption");
-                return Result<SyncSettings>.Fail($"Pairing communication error: {ex.Message}");
+                var err = ExtractError(resp.StatusCode, parsed, respBody, "redeem pairing code");
+                return Result<SyncSettings>.Fail(err);
             }
+
+            var pairedStation = (parsed["station_id"]?.ToString() ?? string.Empty).Trim().ToUpperInvariant();
+            if (string.IsNullOrWhiteSpace(pairedStation))
+                return Result<SyncSettings>.Fail("Server pairing response did not specify a station_id.");
+
+            if (!string.IsNullOrWhiteSpace(expectedStationId) &&
+                !string.Equals(pairedStation, expectedStationId.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                return Result<SyncSettings>.Fail("Security violation: Setup bundle station_id does not match the server pairing record.");
+            }
+
+            currentSettings.StationId = pairedStation;
+            currentSettings.SupabaseUrl = cleanUrl;
+            currentSettings.SupabaseApiKey = cleanKey;
+            currentSettings.ComputerRole = "Secondary";
+            currentSettings.SyncEnabled = true;
+            currentSettings.IsDeviceRevoked = false;
+            currentSettings.DeviceRevocationReason = null;
+            currentSettings.RequiresReRegistration = false;
+            currentSettings.IdentityDiagnostic = null;
+
+            await _configService.SaveSettingsAsync(currentSettings);
+            _logger.Information("Machine {MachineId} paired to station {StationId} as Secondary PC.", currentSettings.MachineId, pairedStation);
+            return Result<SyncSettings>.Ok(currentSettings);
         }
         catch (Exception ex)
         {
@@ -251,312 +276,673 @@ public class StationPairingService
         }
     }
 
-    private async Task<Result<SyncSettings>> ApplyDecryptedCredentialsAsync(string encryptedCreds, string cleanCode, SyncSettings currentSettings, string effectiveMachineName)
-    {
-        string payloadJson;
-        try
-        {
-            payloadJson = DecryptWithPairingKey(encryptedCreds, cleanCode);
-        }
-        catch (Exception ex)
-        {
-            _logger.Error(ex, "Failed to decrypt pairing credentials payload");
-            return Result<SyncSettings>.Fail("Failed to decrypt credentials. Pairing code may be incorrect.");
-        }
-
-        var payload = JsonConvert.DeserializeAnonymousType(payloadJson, new
-        {
-            station_id = "",
-            supabase_url = "",
-            supabase_api_key = ""
-        });
-
-        if (payload == null || string.IsNullOrWhiteSpace(payload.station_id) ||
-            string.IsNullOrWhiteSpace(payload.supabase_url) || string.IsNullOrWhiteSpace(payload.supabase_api_key))
-        {
-            return Result<SyncSettings>.Fail("Decrypted pairing data is invalid or incomplete.");
-        }
-
-        if (payload.supabase_api_key.Contains("service_role", StringComparison.OrdinalIgnoreCase))
-        {
-            _logger.Error("Security violation: Decrypted pairing payload contained a service_role key.");
-            return Result<SyncSettings>.Fail("Pairing payload rejected: administrative service_role keys are not permitted.");
-        }
-
-        _httpClient.Configure(payload.supabase_url.Trim(), payload.supabase_api_key.Trim());
-
-        // Register this machine as an authorized Secondary PC in cloud
-        var (registered, regError) = await RegisterDeviceWithResultAsync(payload.station_id.Trim(), currentSettings.MachineId.Trim(), effectiveMachineName, "Secondary", true);
-        if (!registered)
-        {
-            _logger.Warning("Secondary workstation registration in StationDevices failed during pairing redemption for station {StationId}: {Error}",
-                payload.station_id, regError);
-            return Result<SyncSettings>.Fail($"Pairing code verified, but failed to register this computer in cloud 'StationDevices': {regError}");
-        }
-
-        // Update local settings and persist via DPAPI
-        currentSettings.StationId = payload.station_id.Trim();
-        currentSettings.SupabaseUrl = payload.supabase_url.Trim();
-        currentSettings.SupabaseApiKey = payload.supabase_api_key.Trim();
-        currentSettings.SyncEnabled = true;
-        currentSettings.RequiresReRegistration = false;
-        currentSettings.IdentityDiagnostic = null;
-
-        await _configService.SaveSettingsAsync(currentSettings);
-        _logger.Information("Machine {MachineId} successfully paired to station {StationId} as Secondary PC", currentSettings.MachineId, payload.station_id);
-
-        return Result<SyncSettings>.Ok(currentSettings);
-    }
-
-    /// <summary>
-    /// Verifies whether the local machine is currently authorized to access and synchronize data for the station.
-    /// If the device has been revoked by an administrator, returns false with the revocation reason.
-    /// Persists revocation state locally so disconnecting from the network cannot bypass revocation.
-    /// </summary>
     public async Task<(bool IsAuthorized, string? Reason)> CheckDeviceAuthorizationAsync(string stationId, string machineId)
     {
         try
         {
-            // 1. Check local settings first: if locally marked as revoked, deny immediately (even if offline)
             var localSettings = await _configService.GetSettingsAsync();
             if (localSettings.IsDeviceRevoked)
             {
-                _logger.Warning("Device {MachineId} is marked as revoked in local settings: {Reason}", machineId, localSettings.DeviceRevocationReason);
                 return (false, localSettings.DeviceRevocationReason ?? "Device access revoked by station administrator.");
             }
 
-            if (!string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) && !string.IsNullOrWhiteSpace(localSettings.SupabaseApiKey))
+            if (string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) ||
+                string.IsNullOrWhiteSpace(localSettings.SupabaseApiKey) ||
+                string.IsNullOrWhiteSpace(stationId) ||
+                string.IsNullOrWhiteSpace(machineId))
             {
-                _httpClient.Configure(localSettings.SupabaseUrl, localSettings.SupabaseApiKey);
-            }
-
-            var encodedStationId = Uri.EscapeDataString(stationId.Trim());
-            var encodedMachineId = Uri.EscapeDataString(machineId.Trim());
-            var response = await _httpClient.SendRequestAsync(HttpMethod.Get,
-                $"StationDevices?station_id=eq.{encodedStationId}&MachineId=eq.{encodedMachineId}");
-
-            if (!response.IsSuccessStatusCode)
-            {
-                // If offline or network issue, fail open conservatively only if not previously marked revoked
                 return (true, null);
             }
 
-            var json = await response.Content.ReadAsStringAsync();
-            var devices = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(json);
-            if (devices == null || devices.Count == 0)
+            var normStation = stationId.Trim().ToUpperInvariant();
+            var cleanMachine = machineId.Trim();
+            var payload = JsonConvert.SerializeObject(new
             {
-                // Device not registered yet; allow if primary or single-PC mode
-                return (true, null);
-            }
-
-            var device = devices[0];
-            var isAuth = Convert.ToBoolean(device.GetValueOrDefault("IsAuthorized") ?? true);
-            var reason = device.GetValueOrDefault("RevocationReason")?.ToString();
-
-            if (!isAuth)
-            {
-                _logger.Warning("Device {MachineId} authorization was revoked for station {StationId}: {Reason}", machineId, stationId, reason);
-                // Persist the revocation state locally so disconnecting from the network cannot bypass revocation
-                await _configService.SetDeviceRevocationAsync(true, reason ?? "Device access revoked by station administrator.");
-                return (false, reason ?? "Device access revoked by station administrator.");
-            }
-            else
-            {
-                // If device was revoked before but now re-authorized in cloud, clear the local revocation flag
-                if (localSettings.IsDeviceRevoked)
-                {
-                    await _configService.SetDeviceRevocationAsync(false, null);
-                }
-            }
-
-            // Update LastSeen timestamp in background
-            _ = Task.Run(async () =>
-            {
-                try
-                {
-                    var updatePayload = JsonConvert.SerializeObject(new[]
-                    {
-                        new { station_id = stationId, MachineId = machineId, LastSeen = DateTime.UtcNow.ToString("o") }
-                    });
-                    await _httpClient.SendRequestAsync(HttpMethod.Post, "StationDevices", updatePayload, isUpsert: true, onConflict: "station_id,MachineId");
-                }
-                catch { }
+                action = "check_and_heartbeat",
+                station_id = normStation,
+                machine_id = cleanMachine
             });
 
-            return (true, null);
-        }
-        catch (Exception ex)
-        {
-            _logger.Error(ex, "Failed to verify device authorization with cloud");
-            // Check if device is locally marked revoked
-            try
+            using var resp = await EdgeFunctionTransport.PostSignedAsync(
+                _httpClient,
+                null,
+                _configService.IdentityProvider,
+                Sessions,
+                localSettings.SupabaseUrl,
+                localSettings.SupabaseApiKey,
+                EdgeFunctionName,
+                "check_and_heartbeat",
+                normStation,
+                cleanMachine,
+                payload,
+                preferDeveloperJwt: false,
+                includeDeviceSignature: true);
+
+            var respBody = await resp.Content.ReadAsStringAsync();
+            var parsed = TryParseJson(respBody);
+            var code = parsed?["code"]?.ToString();
+
+            if (resp.StatusCode == HttpStatusCode.Unauthorized || resp.StatusCode == HttpStatusCode.Forbidden ||
+                string.Equals(code, "DEVICE_REVOKED", StringComparison.OrdinalIgnoreCase) ||
+                parsed?["is_authorized"]?.Value<bool?>() == false)
             {
-                var localSettings = await _configService.GetSettingsAsync();
-                if (localSettings.IsDeviceRevoked)
+                var remoteRole = parsed?["role"]?.ToString();
+                var reason = parsed?["revocation_reason"]?.ToString()
+                             ?? parsed?["error"]?.ToString()
+                             ?? "Device access revoked or signature rejected.";
+
+                if (string.Equals(code, "DEVICE_REVOKED", StringComparison.OrdinalIgnoreCase) ||
+                    parsed?["registered"]?.Value<bool?>() == true && parsed?["is_authorized"]?.Value<bool?>() == false)
                 {
-                    return (false, localSettings.DeviceRevocationReason ?? "Device access revoked by station administrator.");
+                    await _configService.SetDeviceAuthorizationAndRoleAsync(false, reason, remoteRole);
                 }
+
+                return (false, reason);
             }
-            catch { }
-            return (true, null); // Offline tolerance
+
+            if (!resp.IsSuccessStatusCode)
+            {
+                return (true, null);
+            }
+
+            var resolvedRole = parsed?["role"]?.ToString();
+            if (!string.IsNullOrWhiteSpace(resolvedRole) &&
+                !string.Equals(localSettings.ComputerRole, resolvedRole, StringComparison.OrdinalIgnoreCase))
+            {
+                await _configService.SetDeviceAuthorizationAndRoleAsync(true, null, resolvedRole);
+            }
+
+            return (true, null);
         }
-    }
-
-    /// <summary>
-    /// Registers or updates a device record in Supabase table "StationDevices".
-    /// </summary>
-    public async Task<bool> RegisterDeviceAsync(string stationId, string machineId, string machineName, string role, bool isAuthorized)
-    {
-        var (success, _) = await RegisterDeviceWithResultAsync(stationId, machineId, machineName, role, isAuthorized);
-        return success;
-    }
-
-    private async Task<(bool Success, string? Error)> RegisterDeviceWithResultAsync(string stationId, string machineId, string machineName, string role, bool isAuthorized)
-    {
-        try
+        catch (HttpRequestException ex)
         {
-            if (string.IsNullOrWhiteSpace(stationId) || string.IsNullOrWhiteSpace(machineId))
-            {
-                return (false, "Station ID and Machine ID are required to register workstation.");
-            }
-
+            _logger.Warning(ex, "Network unreachable while verifying device authorization; checking local state.");
             var localSettings = await _configService.GetSettingsAsync();
-            if (!string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) && !string.IsNullOrWhiteSpace(localSettings.SupabaseApiKey))
-            {
-                _httpClient.Configure(localSettings.SupabaseUrl, localSettings.SupabaseApiKey);
-            }
-
-            var deviceDict = new Dictionary<string, object?>
-            {
-                { "station_id", stationId },
-                { "MachineId", machineId },
-                { "MachineName", machineName },
-                { "Role", role },
-                { "IsAuthorized", isAuthorized },
-                { "PairedAt", DateTime.UtcNow.ToString("o") },
-                { "LastSeen", DateTime.UtcNow.ToString("o") }
-            };
-
-            var json = JsonConvert.SerializeObject(new[] { deviceDict });
-            var response = await _httpClient.SendRequestAsync(HttpMethod.Post, "StationDevices", json, isUpsert: true, onConflict: "station_id,MachineId");
-            if (!response.IsSuccessStatusCode)
-            {
-                var error = await response.Content.ReadAsStringAsync();
-                _logger.Warning("Supabase POST failed for StationDevices (StationId={StationId}, MachineId={MachineId}, Status={StatusCode}): {Error}",
-                    stationId, machineId, (int)response.StatusCode, error);
-                return (false, FormatCloudSchemaOrRequestError("StationDevices", response.StatusCode, error, "register workstation"));
-            }
+            if (localSettings.IsDeviceRevoked)
+                return (false, localSettings.DeviceRevocationReason ?? "Device access revoked by station administrator.");
             return (true, null);
         }
         catch (Exception ex)
         {
-            _logger.Error(ex, "Failed to register station device in cloud");
-            return (false, ex.Message);
+            _logger.Error(ex, "Failed to verify device authorization");
+            var localSettings = await _configService.GetSettingsAsync();
+            if (localSettings.IsDeviceRevoked)
+                return (false, localSettings.DeviceRevocationReason ?? "Device access revoked by station administrator.");
+            return (false, $"Device authorization check failed: {ex.Message}");
         }
     }
 
-    /// <summary>
-    /// Lists all registered desktop computers for the station from Supabase.
-    /// </summary>
     public async Task<List<StationDevice>> ListStationDevicesAsync(string stationId)
     {
         var list = new List<StationDevice>();
+        LastListUsedOfflineCache = false;
+        LastListCacheNote = null;
         if (string.IsNullOrWhiteSpace(stationId)) return list;
 
+        var normStation = stationId.Trim().ToUpperInvariant();
         try
         {
             var localSettings = await _configService.GetSettingsAsync();
-            if (!string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) && !string.IsNullOrWhiteSpace(localSettings.SupabaseApiKey))
+            if (string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) ||
+                string.IsNullOrWhiteSpace(localSettings.SupabaseApiKey) ||
+                string.IsNullOrWhiteSpace(localSettings.MachineId))
             {
-                _httpClient.Configure(localSettings.SupabaseUrl, localSettings.SupabaseApiKey);
+                return await LoadCachedDevicesAsync(normStation, list);
             }
 
-            var encodedStationId = Uri.EscapeDataString(stationId.Trim());
-            var response = await _httpClient.SendRequestAsync(HttpMethod.Get,
-                $"StationDevices?station_id=eq.{encodedStationId}&order=PairedAt.asc");
-
-            if (response.IsSuccessStatusCode)
+            var cleanMachine = localSettings.MachineId.Trim();
+            var payload = JsonConvert.SerializeObject(new
             {
-                var json = await response.Content.ReadAsStringAsync();
-                var rawList = JsonConvert.DeserializeObject<List<Dictionary<string, object?>>>(json);
-                if (rawList != null)
-                {
-                    foreach (var dict in rawList)
-                    {
-                        var dev = new StationDevice
-                        {
-                            StationId = dict.GetValueOrDefault("station_id")?.ToString() ?? "",
-                            MachineId = dict.GetValueOrDefault("MachineId")?.ToString() ?? "",
-                            MachineName = dict.GetValueOrDefault("MachineName")?.ToString() ?? "",
-                            Role = dict.GetValueOrDefault("Role")?.ToString() ?? "Secondary",
-                            IsAuthorized = Convert.ToBoolean(dict.GetValueOrDefault("IsAuthorized") ?? true),
-                            RevocationReason = dict.GetValueOrDefault("RevocationReason")?.ToString()
-                        };
-                        if (DateTime.TryParse(dict.GetValueOrDefault("PairedAt")?.ToString(), out var pAt)) dev.PairedAt = pAt;
-                        if (DateTime.TryParse(dict.GetValueOrDefault("LastSeen")?.ToString(), out var lAt)) dev.LastSeen = lAt;
-                        list.Add(dev);
-                    }
-                }
-            }
-            else
-            {
-                var error = await response.Content.ReadAsStringAsync();
-                _logger.Warning("Supabase GET failed for StationDevices (StationId={StationId}, Status={StatusCode}): {Error}",
-                    stationId, (int)response.StatusCode, error);
-            }
-        }
-        catch (Exception ex)
-        {
-            _logger.Error(ex, "Failed to list station devices from cloud");
-        }
-        return list;
-    }
-
-    /// <summary>
-    /// Revokes authorization for a secondary computer.
-    /// </summary>
-    public async Task<bool> RevokeDeviceAsync(string stationId, string machineId, string reason)
-    {
-        if (string.IsNullOrWhiteSpace(stationId) || string.IsNullOrWhiteSpace(machineId))
-            return false;
-
-        try
-        {
-            var localSettings = await _configService.GetSettingsAsync();
-            if (!string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) && !string.IsNullOrWhiteSpace(localSettings.SupabaseApiKey))
-            {
-                _httpClient.Configure(localSettings.SupabaseUrl, localSettings.SupabaseApiKey);
-            }
-
-            var updatePayload = JsonConvert.SerializeObject(new[]
-            {
-                new
-                {
-                    station_id = stationId.Trim(),
-                    MachineId = machineId.Trim(),
-                    IsAuthorized = false,
-                    RevocationReason = reason,
-                    RevokedAt = DateTime.UtcNow.ToString("o")
-                }
+                action = "list_devices",
+                station_id = normStation,
+                machine_id = cleanMachine
             });
 
-            var response = await _httpClient.SendRequestAsync(HttpMethod.Post, "StationDevices", updatePayload, isUpsert: true, onConflict: "station_id,MachineId");
-            if (!response.IsSuccessStatusCode)
+            using var resp = await EdgeFunctionTransport.PostSignedAsync(
+                _httpClient,
+                null,
+                _configService.IdentityProvider,
+                Sessions,
+                localSettings.SupabaseUrl,
+                localSettings.SupabaseApiKey,
+                EdgeFunctionName,
+                "list_devices",
+                normStation,
+                cleanMachine,
+                payload,
+                preferDeveloperJwt: true,
+                includeDeviceSignature: true);
+
+            if (!resp.IsSuccessStatusCode)
             {
-                var error = await response.Content.ReadAsStringAsync();
-                _logger.Warning("Failed to revoke device {MachineId} for station {StationId} (Status={StatusCode}): {Error}",
-                    machineId, stationId, (int)response.StatusCode, error);
-                return false;
+                _logger.Warning("Failed to list station devices via Edge Function ({StatusCode}); falling back to local cache.", (int)resp.StatusCode);
+                return await LoadCachedDevicesAsync(normStation, list);
             }
 
-            _logger.Information("Device {MachineId} revoked for station {StationId}: {Reason}", machineId, stationId, reason);
-            return true;
+            var json = await resp.Content.ReadAsStringAsync();
+            var obj = TryParseJson(json);
+            if (obj?["devices"] is not JArray arr)
+            {
+                return await LoadCachedDevicesAsync(normStation, list);
+            }
+
+            foreach (var item in arr.OfType<JObject>())
+            {
+                var dev = new StationDevice
+                {
+                    StationId = item["station_id"]?.ToString() ?? string.Empty,
+                    MachineId = item["MachineId"]?.ToString() ?? string.Empty,
+                    MachineName = item["MachineName"]?.ToString() ?? string.Empty,
+                    Role = item["Role"]?.ToString() ?? "Secondary",
+                    IsAuthorized = item["IsAuthorized"]?.Value<bool>() ?? true,
+                    RevocationReason = item["RevocationReason"]?.ToString()
+                };
+                if (DateTime.TryParse(item["PairedAt"]?.ToString(), out var pAt)) dev.PairedAt = pAt;
+                if (DateTime.TryParse(item["LastSeen"]?.ToString(), out var lAt)) dev.LastSeen = lAt;
+                if (DateTime.TryParse(item["RevokedAt"]?.ToString(), out var rAt)) dev.RevokedAt = rAt;
+                list.Add(dev);
+            }
+
+            await _configService.SaveStationDevicesCacheAsync(normStation, JsonConvert.SerializeObject(list));
+            return list;
         }
         catch (Exception ex)
         {
-            _logger.Error(ex, "Failed to revoke device {MachineId}", machineId);
-            return false;
+            _logger.Warning(ex, "Failed to list station devices from cloud; returning local cache if available.");
+            return await LoadCachedDevicesAsync(normStation, list);
         }
+    }
+
+    private async Task<List<StationDevice>> LoadCachedDevicesAsync(string normStation, List<StationDevice> target)
+    {
+        var cachedJson = await _configService.GetStationDevicesCacheAsync(normStation);
+        if (!string.IsNullOrWhiteSpace(cachedJson))
+        {
+            try
+            {
+                var cached = JsonConvert.DeserializeObject<List<StationDevice>>(cachedJson);
+                if (cached != null && cached.Count > 0)
+                {
+                    target.AddRange(cached);
+                    LastListUsedOfflineCache = true;
+                    LastListCacheNote = $"Offline — showing {cached.Count} cached workstation(s).";
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Debug(ex, "Invalid cached StationDevices JSON for {Station}", normStation);
+            }
+        }
+        return target;
+    }
+
+    public async Task<Result<string>> EnsureDeviceRegisteredAsync(string? requestedRole = null)
+    {
+        try
+        {
+            var settings = await _configService.GetSettingsAsync();
+            if (string.IsNullOrWhiteSpace(settings.StationId) ||
+                string.IsNullOrWhiteSpace(settings.MachineId) ||
+                string.IsNullOrWhiteSpace(settings.SupabaseUrl) ||
+                string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
+            {
+                return Result<string>.Fail("Cloud connection and station identity must be configured before registering this computer.");
+            }
+
+            if (Sessions?.CurrentDeveloperSession == null)
+            {
+                return Result<string>.Fail("Developer Cloud Auth sign-in is required before registering a workstation or binding its cryptographic key.");
+            }
+
+            var normStation = settings.StationId.Trim().ToUpperInvariant();
+            var cleanMachine = settings.MachineId.Trim();
+            var machineName = string.IsNullOrWhiteSpace(Environment.MachineName) ? cleanMachine : Environment.MachineName.Trim();
+            var desiredRole = ComputerRoleExtensions.Parse(requestedRole ?? settings.ComputerRole, ComputerRole.Secondary).ToRoleString();
+            var keyInfo = _configService.IdentityProvider.GetOrCreateDeviceKeyInfo();
+
+            var payload = JsonConvert.SerializeObject(new
+            {
+                action = "register_device",
+                station_id = normStation,
+                machine_id = cleanMachine,
+                machine_name = machineName,
+                requested_role = desiredRole,
+                public_key_spki = keyInfo.PublicKeySpkiBase64,
+                key_thumbprint = keyInfo.KeyThumbprint,
+                key_version = keyInfo.KeyVersion
+            });
+
+            using var resp = await EdgeFunctionTransport.PostSignedAsync(
+                _httpClient,
+                null,
+                _configService.IdentityProvider,
+                Sessions,
+                settings.SupabaseUrl,
+                settings.SupabaseApiKey,
+                EdgeFunctionName,
+                "register_device",
+                normStation,
+                cleanMachine,
+                payload,
+                preferDeveloperJwt: true,
+                includeDeviceSignature: false);
+
+            var respJson = await resp.Content.ReadAsStringAsync();
+            var dict = TryParseJson(respJson);
+
+            if (resp.IsSuccessStatusCode && dict?["success"]?.Value<bool>() == true)
+            {
+                var assignedRole = ComputerRoleExtensions.Parse(dict["role"]?.ToString(), ComputerRole.Secondary).ToRoleString();
+                var isAuth = dict["is_authorized"]?.Value<bool>() ?? true;
+                var revReason = dict["revocation_reason"]?.ToString();
+                await _configService.SetDeviceAuthorizationAndRoleAsync(isAuth, revReason, assignedRole);
+                return isAuth ? Result<string>.Ok(assignedRole) : Result<string>.Fail(revReason ?? "Workstation is revoked.");
+            }
+
+            return Result<string>.Fail(ExtractError(resp.StatusCode, dict, respJson, "register workstation"));
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to register workstation via station-device-admin");
+            return Result<string>.Fail(ex.Message);
+        }
+    }
+
+    public async Task<Result> RotateDeviceKeyAsync()
+    {
+        try
+        {
+            var settings = await _configService.GetSettingsAsync();
+            if (string.IsNullOrWhiteSpace(settings.StationId) ||
+                string.IsNullOrWhiteSpace(settings.MachineId) ||
+                string.IsNullOrWhiteSpace(settings.SupabaseUrl) ||
+                string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
+            {
+                return Result.Fail("Cloud connection and station identity must be configured before rotating device keys.");
+            }
+
+            var currentKey = _configService.IdentityProvider.GetOrCreateDeviceKeyInfo();
+            var nextVersion = currentKey.KeyVersion + 1;
+            var (candidatePub, candidatePriv) = _configService.IdentityProvider.GenerateCandidateKeyPair(nextVersion);
+
+            var normStation = settings.StationId.Trim().ToUpperInvariant();
+            var cleanMachine = settings.MachineId.Trim();
+            var payload = JsonConvert.SerializeObject(new
+            {
+                action = "rotate_device_key",
+                station_id = normStation,
+                machine_id = cleanMachine,
+                new_public_key_spki = candidatePub.PublicKeySpkiBase64,
+                new_key_thumbprint = candidatePub.KeyThumbprint
+            });
+
+            // Signed with current (old) keypair; committed locally only after server confirms rotation
+            using var resp = await EdgeFunctionTransport.PostSignedAsync(
+                _httpClient,
+                null,
+                _configService.IdentityProvider,
+                Sessions,
+                settings.SupabaseUrl,
+                settings.SupabaseApiKey,
+                EdgeFunctionName,
+                "rotate_device_key",
+                normStation,
+                cleanMachine,
+                payload,
+                preferDeveloperJwt: false,
+                includeDeviceSignature: true);
+
+            var respJson = await resp.Content.ReadAsStringAsync();
+            var parsed = TryParseJson(respJson);
+            if (!resp.IsSuccessStatusCode || parsed?["success"]?.Value<bool>() != true)
+            {
+                return Result.Fail(ExtractError(resp.StatusCode, parsed, respJson, "rotate device key"));
+            }
+
+            var serverVersion = parsed["key_version"]?.Value<int?>() ?? nextVersion;
+            _configService.IdentityProvider.CommitRotatedDeviceKeyPair(candidatePub, candidatePriv, serverVersion);
+            _logger.Information("Rotated ECDSA device keypair to KeyVersion={Version} for {MachineId}", serverVersion, cleanMachine);
+            return Result.Ok();
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to rotate device ECDSA keypair");
+            return Result.Fail($"Key rotation failed: {ex.Message}");
+        }
+    }
+
+    public async Task<Result> UpdateDeviceRoleAsync(string stationId, string targetMachineId, string newRole)
+    {
+        if (string.IsNullOrWhiteSpace(stationId) || string.IsNullOrWhiteSpace(targetMachineId))
+            return Result.Fail("Station ID and target Machine ID are required.");
+
+        if (!ComputerRoleExtensions.TryParse(newRole, out var parsedRole))
+            return Result.Fail("Computer role must be Primary, Secondary, or Tertiary.");
+
+        var canonicalRole = parsedRole.ToRoleString();
+
+        try
+        {
+            var localSettings = await _configService.GetSettingsAsync();
+            if (string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) || string.IsNullOrWhiteSpace(localSettings.SupabaseApiKey))
+                return Result.Fail("Cloud connection is not configured.");
+
+            var normStation = stationId.Trim().ToUpperInvariant();
+            var cleanMachine = localSettings.MachineId.Trim();
+            var cleanTarget = targetMachineId.Trim();
+
+            var payload = JsonConvert.SerializeObject(new
+            {
+                action = "update_role",
+                station_id = normStation,
+                machine_id = cleanMachine,
+                target_machine_id = cleanTarget,
+                new_role = canonicalRole
+            });
+
+            using var resp = await EdgeFunctionTransport.PostSignedAsync(
+                _httpClient,
+                null,
+                _configService.IdentityProvider,
+                Sessions,
+                localSettings.SupabaseUrl,
+                localSettings.SupabaseApiKey,
+                EdgeFunctionName,
+                "update_role",
+                normStation,
+                cleanMachine,
+                payload,
+                preferDeveloperJwt: true,
+                includeDeviceSignature: true);
+
+            var respJson = await resp.Content.ReadAsStringAsync();
+            var parsed = TryParseJson(respJson);
+
+            if (resp.IsSuccessStatusCode && parsed?["success"]?.Value<bool>() == true)
+            {
+                if (string.Equals(cleanTarget, cleanMachine, StringComparison.OrdinalIgnoreCase))
+                {
+                    await _configService.SetDeviceAuthorizationAndRoleAsync(true, null, canonicalRole);
+                }
+                else if (parsedRole == ComputerRole.Primary &&
+                         string.Equals(localSettings.ComputerRole, "Primary", StringComparison.OrdinalIgnoreCase))
+                {
+                    await _configService.SetDeviceAuthorizationAndRoleAsync(true, null, "Secondary");
+                }
+                return Result.Ok();
+            }
+
+            return Result.Fail(ExtractError(resp.StatusCode, parsed, respJson, "update device role"));
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to update device role for {MachineId}", targetMachineId);
+            return Result.Fail($"Error updating device role: {ex.Message}");
+        }
+    }
+
+    public async Task<bool> RevokeDeviceAsync(string stationId, string machineId, string? reason = null)
+    {
+        var result = await SetDeviceAuthorizationAsync(stationId, machineId, false, reason);
+        return result.Success;
+    }
+
+    public async Task<Result> SetDeviceAuthorizationAsync(string stationId, string machineId, bool isAuthorized, string? reason = null)
+    {
+        if (string.IsNullOrWhiteSpace(stationId) || string.IsNullOrWhiteSpace(machineId))
+            return Result.Fail("Station ID and Machine ID are required.");
+
+        try
+        {
+            var localSettings = await _configService.GetSettingsAsync();
+            if (string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) || string.IsNullOrWhiteSpace(localSettings.SupabaseApiKey))
+                return Result.Fail("Cloud connection is not configured.");
+
+            var normStation = stationId.Trim().ToUpperInvariant();
+            var cleanActor = localSettings.MachineId.Trim();
+            var cleanTarget = machineId.Trim();
+
+            var payload = JsonConvert.SerializeObject(new
+            {
+                action = "set_authorization",
+                station_id = normStation,
+                machine_id = cleanActor,
+                target_machine_id = cleanTarget,
+                is_authorized = isAuthorized,
+                reason = reason
+            });
+
+            using var resp = await EdgeFunctionTransport.PostSignedAsync(
+                _httpClient,
+                null,
+                _configService.IdentityProvider,
+                Sessions,
+                localSettings.SupabaseUrl,
+                localSettings.SupabaseApiKey,
+                EdgeFunctionName,
+                "set_authorization",
+                normStation,
+                cleanActor,
+                payload,
+                preferDeveloperJwt: true,
+                includeDeviceSignature: true);
+
+            var respJson = await resp.Content.ReadAsStringAsync();
+            var parsed = TryParseJson(respJson);
+
+            if (resp.IsSuccessStatusCode && parsed?["success"]?.Value<bool>() == true)
+                return Result.Ok();
+
+            return Result.Fail(ExtractError(resp.StatusCode, parsed, respJson, "update device authorization"));
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to update device authorization {MachineId}", machineId);
+            return Result.Fail($"Error updating device authorization: {ex.Message}");
+        }
+    }
+
+    public async Task<Result<List<CloudOperatorMetadata>>> ListStationOperatorsAsync()
+    {
+        try
+        {
+            var settings = await _configService.GetSettingsAsync();
+            if (string.IsNullOrWhiteSpace(settings.StationId) ||
+                string.IsNullOrWhiteSpace(settings.MachineId) ||
+                string.IsNullOrWhiteSpace(settings.SupabaseUrl) ||
+                string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
+            {
+                return Result<List<CloudOperatorMetadata>>.Fail("Cloud connection must be configured before listing station operators.");
+            }
+
+            if (Sessions?.CurrentDeveloperSession == null)
+            {
+                return Result<List<CloudOperatorMetadata>>.Fail("Developer Cloud Auth session is required to query station operators.");
+            }
+
+            var normStation = settings.StationId.Trim().ToUpperInvariant();
+            var cleanMachine = settings.MachineId.Trim();
+            var payload = JsonConvert.SerializeObject(new
+            {
+                action = "list_operators",
+                station_id = normStation,
+                machine_id = cleanMachine
+            });
+
+            using var resp = await EdgeFunctionTransport.PostSignedAsync(
+                _httpClient,
+                null,
+                _configService.IdentityProvider,
+                Sessions,
+                settings.SupabaseUrl,
+                settings.SupabaseApiKey,
+                EdgeFunctionName,
+                "list_operators",
+                normStation,
+                cleanMachine,
+                payload,
+                preferDeveloperJwt: true,
+                includeDeviceSignature: true);
+
+            var respJson = await resp.Content.ReadAsStringAsync();
+            var parsed = TryParseJson(respJson);
+            if (!resp.IsSuccessStatusCode || parsed?["success"]?.Value<bool>() != true)
+            {
+                return Result<List<CloudOperatorMetadata>>.Fail(ExtractError(resp.StatusCode, parsed, respJson, "list station operators"));
+            }
+
+            var list = new List<CloudOperatorMetadata>();
+            if (parsed["operators"] is JArray arr)
+            {
+                foreach (var token in arr)
+                {
+                    var updated = DateTimeOffset.TryParse(token["updated_at"]?.ToString(), out var dt) ? dt : (DateTimeOffset?)null;
+                    list.Add(new CloudOperatorMetadata(
+                        token["display_username"]?.ToString() ?? string.Empty,
+                        token["username_norm"]?.ToString() ?? string.Empty,
+                        token["role"]?.ToString() ?? string.Empty,
+                        token["is_active"]?.Value<bool>() ?? false,
+                        token["has_verifier"]?.Value<bool>() ?? false,
+                        updated));
+                }
+            }
+            return Result<List<CloudOperatorMetadata>>.Ok(list);
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to list cloud station operators");
+            return Result<List<CloudOperatorMetadata>>.Fail($"Failed to list station operators: {ex.Message}");
+        }
+    }
+
+    public async Task<Result<int>> SyncStationOperatorsAsync(IEnumerable<(string Username, string Role, bool IsActive, string? Pin)> operators)
+    {
+        var detailed = await SyncStationOperatorsDetailedAsync(operators);
+        return detailed.Success && detailed.Data != null
+            ? Result<int>.Ok(detailed.Data.SyncedCount)
+            : Result<int>.Fail(detailed.Error ?? "Failed to sync station operators.");
+    }
+
+    public async Task<Result<OperatorEnrollmentReport>> SyncStationOperatorsDetailedAsync(
+        IEnumerable<(string Username, string Role, bool IsActive, string? Pin)> operators)
+    {
+        try
+        {
+            var settings = await _configService.GetSettingsAsync();
+            if (string.IsNullOrWhiteSpace(settings.StationId) ||
+                string.IsNullOrWhiteSpace(settings.MachineId) ||
+                string.IsNullOrWhiteSpace(settings.SupabaseUrl) ||
+                string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
+            {
+                return Result<OperatorEnrollmentReport>.Fail("Cloud connection must be configured before syncing station operators.");
+            }
+
+            if (Sessions?.CurrentDeveloperSession == null)
+            {
+                return Result<OperatorEnrollmentReport>.Fail("Developer Cloud Auth session is required to enroll station operator credentials.");
+            }
+
+            var normStation = settings.StationId.Trim().ToUpperInvariant();
+            var cleanMachine = settings.MachineId.Trim();
+
+            var opDtos = new List<object>();
+            var preSkipped = new List<OperatorEnrollmentItemResult>();
+            foreach (var op in operators)
+            {
+                if (string.IsNullOrWhiteSpace(op.Username)) continue;
+                var mappedRole = string.Equals(op.Role, "Owner", StringComparison.OrdinalIgnoreCase)
+                    ? "Owner"
+                    : (string.Equals(op.Role, "Manager", StringComparison.OrdinalIgnoreCase) || string.Equals(op.Role, "Admin", StringComparison.OrdinalIgnoreCase))
+                        ? "Manager"
+                        : null;
+                if (mappedRole == null)
+                {
+                    preSkipped.Add(new OperatorEnrollmentItemResult(op.Username.Trim(), "skipped", $"Role '{op.Role}' is excluded from StationOperators."));
+                    continue;
+                }
+
+                opDtos.Add(new
+                {
+                    username = op.Username.Trim(),
+                    role = mappedRole,
+                    is_active = op.IsActive,
+                    pin = op.Pin
+                });
+            }
+
+            if (opDtos.Count == 0)
+            {
+                return Result<OperatorEnrollmentReport>.Ok(new OperatorEnrollmentReport(
+                    0, 0, 0, preSkipped.Count, 0, preSkipped));
+            }
+
+            var payload = JsonConvert.SerializeObject(new
+            {
+                action = "upsert_operators",
+                station_id = normStation,
+                machine_id = cleanMachine,
+                operators = opDtos
+            });
+
+            using var resp = await EdgeFunctionTransport.PostSignedAsync(
+                _httpClient,
+                null,
+                _configService.IdentityProvider,
+                Sessions,
+                settings.SupabaseUrl,
+                settings.SupabaseApiKey,
+                EdgeFunctionName,
+                "upsert_operators",
+                normStation,
+                cleanMachine,
+                payload,
+                preferDeveloperJwt: true,
+                includeDeviceSignature: true);
+
+            var respJson = await resp.Content.ReadAsStringAsync();
+            var parsed = TryParseJson(respJson);
+            if (!resp.IsSuccessStatusCode || parsed?["success"]?.Value<bool>() != true)
+            {
+                return Result<OperatorEnrollmentReport>.Fail(ExtractError(resp.StatusCode, parsed, respJson, "enroll station operators"));
+            }
+
+            var items = new List<OperatorEnrollmentItemResult>(preSkipped);
+            if (parsed["results"] is JArray resArr)
+            {
+                foreach (var entry in resArr)
+                {
+                    items.Add(new OperatorEnrollmentItemResult(
+                        entry["username"]?.ToString() ?? string.Empty,
+                        entry["status"]?.ToString() ?? "unknown",
+                        entry["reason"]?.ToString()));
+                }
+            }
+
+            int syncedCount = parsed["synced_count"]?.Value<int?>() ?? opDtos.Count;
+            int enrolledCount = items.Count(i => string.Equals(i.Status, "enrolled", StringComparison.OrdinalIgnoreCase));
+            int updatedCount = items.Count(i => string.Equals(i.Status, "updated", StringComparison.OrdinalIgnoreCase) || string.Equals(i.Status, "deactivated", StringComparison.OrdinalIgnoreCase));
+            int skippedCount = items.Count(i => string.Equals(i.Status, "skipped", StringComparison.OrdinalIgnoreCase));
+            int failedCount = items.Count(i => string.Equals(i.Status, "failed", StringComparison.OrdinalIgnoreCase));
+
+            return Result<OperatorEnrollmentReport>.Ok(new OperatorEnrollmentReport(
+                syncedCount, enrolledCount, updatedCount, skippedCount, failedCount, items));
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to sync station operators");
+            return Result<OperatorEnrollmentReport>.Fail($"Failed to sync station operators: {ex.Message}");
+        }
+    }
+
+    private static string GenerateRandomPairingCode()
+    {
+        var rawCodeChars = new char[8];
+        var randomBytes = RandomNumberGenerator.GetBytes(8);
+        for (int i = 0; i < 8; i++)
+        {
+            rawCodeChars[i] = PairingCodeAlphabet[randomBytes[i] % PairingCodeAlphabet.Length];
+        }
+        return new string(rawCodeChars);
     }
 
     private static bool IsValidHttpUrl(string? url)
@@ -566,84 +952,32 @@ public class StationPairingService
                (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
     }
 
-    private static bool IsMissingCloudSchemaError(HttpStatusCode statusCode, string? responseBody)
+    private static JObject? TryParseJson(string? raw)
+    {
+        if (string.IsNullOrWhiteSpace(raw)) return null;
+        try { return JObject.Parse(raw); } catch { return null; }
+    }
+
+    private static string ExtractError(HttpStatusCode statusCode, JObject? parsed, string? rawBody, string operation)
     {
         if (statusCode == HttpStatusCode.NotFound)
         {
-            return true;
+            return $"Failed to {operation}: Cloud endpoint '{EdgeFunctionName}' is not deployed on Supabase yet.";
         }
 
-        if (string.IsNullOrWhiteSpace(responseBody))
+        var msg = parsed?["error"]?.ToString() ?? parsed?["message"]?.ToString();
+        if (!string.IsNullOrWhiteSpace(msg))
         {
-            return false;
+            return msg;
         }
 
-        return responseBody.Contains("PGRST205", StringComparison.OrdinalIgnoreCase) ||
-               responseBody.Contains("PGRST202", StringComparison.OrdinalIgnoreCase) ||
-               responseBody.Contains("Could not find the table", StringComparison.OrdinalIgnoreCase) ||
-               responseBody.Contains("Could not find the function", StringComparison.OrdinalIgnoreCase) ||
-               responseBody.Contains("42P01", StringComparison.OrdinalIgnoreCase) ||
-               responseBody.Contains("does not exist", StringComparison.OrdinalIgnoreCase);
-    }
-
-    private static string FormatCloudSchemaOrRequestError(string objectName, HttpStatusCode statusCode, string? rawError, string operationDescription)
-    {
-        if (IsMissingCloudSchemaError(statusCode, rawError))
+        if (statusCode == HttpStatusCode.Unauthorized || statusCode == HttpStatusCode.Forbidden)
         {
-            return $"Failed to {operationDescription}: Supabase table '{objectName}' was not found in the schema cache (PGRST205). " +
-                   $"Multi-computer pairing requires applying 'supabase/migrations/20261121_multi_computer_tables.sql' in the Supabase SQL Editor and reloading the API schema cache.";
+            return $"Failed to {operation}: Authorization denied (HTTP {(int)statusCode}).";
         }
 
-        if (statusCode == HttpStatusCode.Unauthorized || statusCode == HttpStatusCode.Forbidden ||
-            (!string.IsNullOrWhiteSpace(rawError) && rawError.Contains("42501", StringComparison.OrdinalIgnoreCase)))
-        {
-            return $"Failed to {operationDescription}: Supabase rejected authorization or RLS permissions (HTTP {(int)statusCode}). Verify your Supabase API key and table policies.";
-        }
-
-        var summary = string.IsNullOrWhiteSpace(rawError) ? statusCode.ToString() : rawError.Trim();
-        if (summary.Length > 240)
-        {
-            summary = summary.Substring(0, 240) + "...";
-        }
-        return $"Failed to {operationDescription} (HTTP {(int)statusCode}): {summary}";
-    }
-
-    private static string EncryptWithPairingKey(string plaintext, string key)
-    {
-        var keyBytes = SHA256.HashData(Encoding.UTF8.GetBytes(key));
-        using var aes = Aes.Create();
-        aes.Key = keyBytes;
-        aes.GenerateIV();
-
-        using var encryptor = aes.CreateEncryptor(aes.Key, aes.IV);
-        using var ms = new MemoryStream();
-        ms.Write(aes.IV, 0, aes.IV.Length); // Prepend IV
-        using (var cs = new CryptoStream(ms, encryptor, CryptoStreamMode.Write))
-        using (var sw = new StreamWriter(cs))
-        {
-            sw.Write(plaintext);
-        }
-
-        return Convert.ToBase64String(ms.ToArray());
-    }
-
-    private static string DecryptWithPairingKey(string ciphertextBase64, string key)
-    {
-        var cipherBytes = Convert.FromBase64String(ciphertextBase64);
-        var keyBytes = SHA256.HashData(Encoding.UTF8.GetBytes(key));
-
-        using var aes = Aes.Create();
-        aes.Key = keyBytes;
-
-        var iv = new byte[aes.BlockSize / 8];
-        Buffer.BlockCopy(cipherBytes, 0, iv, 0, iv.Length);
-        aes.IV = iv;
-
-        using var decryptor = aes.CreateDecryptor(aes.Key, aes.IV);
-        using var ms = new MemoryStream(cipherBytes, iv.Length, cipherBytes.Length - iv.Length);
-        using var cs = new CryptoStream(ms, decryptor, CryptoStreamMode.Read);
-        using var sr = new StreamReader(cs);
-
-        return sr.ReadToEnd();
+        var summary = string.IsNullOrWhiteSpace(rawBody) ? statusCode.ToString() : rawBody.Trim();
+        if (summary.Length > 240) summary = summary[..240] + "...";
+        return $"Failed to {operation} (HTTP {(int)statusCode}): {summary}";
     }
 }

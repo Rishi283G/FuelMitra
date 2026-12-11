@@ -11,7 +11,17 @@ public partial class DeveloperMainWindow : Window
     public DeveloperMainWindow()
     {
         InitializeComponent();
-        DataContext = App.Services.GetRequiredService<DeveloperMainWindowViewModel>();
+        var vm = App.Services.GetRequiredService<DeveloperMainWindowViewModel>();
+        DataContext = vm;
+        vm.PropertyChanged += (_, args) =>
+        {
+            if (args.PropertyName == nameof(DeveloperMainWindowViewModel.OperatorEnrollmentPin) &&
+                string.IsNullOrEmpty(vm.OperatorEnrollmentPin) &&
+                OperatorEnrollmentPinBox != null)
+            {
+                OperatorEnrollmentPinBox.Clear();
+            }
+        };
     }
 
     private void ScrollViewer_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
@@ -20,6 +30,22 @@ public partial class DeveloperMainWindow : Window
         {
             sv.ScrollToVerticalOffset(sv.VerticalOffset - (e.Delta / 2.0));
             e.Handled = true;
+        }
+    }
+
+    private void DeveloperCloudPasswordBox_PasswordChanged(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is DeveloperMainWindowViewModel vm && sender is PasswordBox pb)
+        {
+            vm.DeveloperCloudPassword = pb.Password;
+        }
+    }
+
+    private void OperatorEnrollmentPinBox_PasswordChanged(object sender, RoutedEventArgs e)
+    {
+        if (DataContext is DeveloperMainWindowViewModel vm && sender is PasswordBox pb)
+        {
+            vm.OperatorEnrollmentPin = pb.Password;
         }
     }
 }

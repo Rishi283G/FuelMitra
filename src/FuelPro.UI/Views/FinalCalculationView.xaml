@@ -338,19 +338,43 @@
                                 <!-- B1: Cash 1 -->
                                 <StackPanel Grid.Column="0">
                                     <TextBlock Text="Cash 1" FontWeight="SemiBold" Margin="0,0,0,8"/>
-                                    <TextBlock Text="{Binding Cash1Total, Converter={StaticResource CurrencyConverter}, StringFormat='Total: {0}'}" FontSize="18" FontWeight="Bold" />
+                                    <TextBlock Text="{Binding Cash1Total, Converter={StaticResource CurrencyConverter}, StringFormat='Total: {0}'}" FontSize="18" FontWeight="Bold" Margin="0,0,0,8" />
+                                    <DataGrid ItemsSource="{Binding Cash1Rows}" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
+                                              CanUserSortColumns="False" HorizontalScrollBarVisibility="Disabled" FontSize="12">
+                                        <DataGrid.Columns>
+                                            <DataGridTextColumn Header="Denom" Binding="{Binding Denomination}" Width="*" />
+                                            <DataGridTextColumn Header="Qty" Binding="{Binding TotalCount}" Width="Auto" />
+                                            <DataGridTextColumn Header="Amount" Binding="{Binding TotalAmount, Converter={StaticResource CurrencyConverter}}" Width="*" />
+                                        </DataGrid.Columns>
+                                    </DataGrid>
                                 </StackPanel>
 
                                 <!-- B2: Cash 2 -->
                                 <StackPanel Grid.Column="2">
                                     <TextBlock Text="Cash 2" FontWeight="SemiBold" Margin="0,0,0,8"/>
-                                    <TextBlock Text="{Binding Cash2Total, Converter={StaticResource CurrencyConverter}, StringFormat='Total: {0}'}" FontSize="18" FontWeight="Bold" />
+                                    <TextBlock Text="{Binding Cash2Total, Converter={StaticResource CurrencyConverter}, StringFormat='Total: {0}'}" FontSize="18" FontWeight="Bold" Margin="0,0,0,8" />
+                                    <DataGrid ItemsSource="{Binding Cash2Rows}" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
+                                              CanUserSortColumns="False" HorizontalScrollBarVisibility="Disabled" FontSize="12">
+                                        <DataGrid.Columns>
+                                            <DataGridTextColumn Header="Denom" Binding="{Binding Denomination}" Width="*" />
+                                            <DataGridTextColumn Header="Qty" Binding="{Binding TotalCount}" Width="Auto" />
+                                            <DataGridTextColumn Header="Amount" Binding="{Binding TotalAmount, Converter={StaticResource CurrencyConverter}}" Width="*" />
+                                        </DataGrid.Columns>
+                                    </DataGrid>
                                 </StackPanel>
 
                                 <!-- B3: Cash 3 -->
                                 <StackPanel Grid.Column="4">
                                     <TextBlock Text="Cash 3" FontWeight="SemiBold" Margin="0,0,0,8"/>
-                                    <TextBlock Text="{Binding Cash3Total, Converter={StaticResource CurrencyConverter}, StringFormat='Total: {0}'}" FontSize="18" FontWeight="Bold" />
+                                    <TextBlock Text="{Binding Cash3Total, Converter={StaticResource CurrencyConverter}, StringFormat='Total: {0}'}" FontSize="18" FontWeight="Bold" Margin="0,0,0,8" />
+                                    <DataGrid ItemsSource="{Binding Cash3Rows}" AutoGenerateColumns="False" IsReadOnly="True" HeadersVisibility="Column"
+                                              CanUserSortColumns="False" HorizontalScrollBarVisibility="Disabled" FontSize="12">
+                                        <DataGrid.Columns>
+                                            <DataGridTextColumn Header="Denom" Binding="{Binding Denomination}" Width="*" />
+                                            <DataGridTextColumn Header="Qty" Binding="{Binding TotalCount}" Width="Auto" />
+                                            <DataGridTextColumn Header="Amount" Binding="{Binding TotalAmount, Converter={StaticResource CurrencyConverter}}" Width="*" />
+                                        </DataGrid.Columns>
+                                    </DataGrid>
                                 </StackPanel>
                             </Grid>
                         </StackPanel>

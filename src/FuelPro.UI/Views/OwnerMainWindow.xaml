@@ -11,7 +11,7 @@
         Background="{DynamicResource MaterialDesign.Brush.Background}"
         TextElement.Foreground="{DynamicResource MaterialDesign.Brush.Foreground}"
         FontFamily="{materialDesign:MaterialDesignFont}"
-        Icon="pack://application:,,,/Resources/fuel-pump-icon.ico">
+        Icon="pack://application:,,,/FuelPro.UI;component/Resources/fuel-pump-icon.ico">
 
     <Window.Resources>
         <DataTemplate DataType="{x:Type vm:OwnerDashboardViewModel}">
@@ -389,25 +389,50 @@
 
                         <!-- Right: Sync status indicator -->
                         <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
-                            <Ellipse Width="10" Height="10" Margin="0,0,8,0" VerticalAlignment="Center">
+                            <Ellipse Width="10" Height="10" Margin="0,0,8,0" VerticalAlignment="Center" ToolTip="{Binding SyncStatusToolTip}">
                                 <Ellipse.Style>
                                     <Style TargetType="Ellipse">
                                         <Setter Property="Fill" Value="#F44336"/>
-                                        <Setter Property="ToolTip" Value="Offline"/>
                                         <Style.Triggers>
-                                            <DataTrigger Binding="{Binding SyncStatusText}" Value="Synced">
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Synced">
                                                 <Setter Property="Fill" Value="#4CAF50"/>
-                                                <Setter Property="ToolTip" Value="Synced"/>
                                             </DataTrigger>
-                                            <DataTrigger Binding="{Binding SyncStatusText}" Value="Syncing">
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Online">
+                                                <Setter Property="Fill" Value="#4CAF50"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Syncing">
                                                 <Setter Property="Fill" Value="#FFEB3B"/>
-                                                <Setter Property="ToolTip" Value="Syncing"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Conflict">
+                                                <Setter Property="Fill" Value="#FF9800"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Error">
+                                                <Setter Property="Fill" Value="#FF9800"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Disabled">
+                                                <Setter Property="Fill" Value="#9E9E9E"/>
+                                            </DataTrigger>
+                                            <DataTrigger Binding="{Binding SyncVisualState}" Value="Revoked">
+                                                <Setter Property="Fill" Value="#D32F2F"/>
                                             </DataTrigger>
                                         </Style.Triggers>
                                     </Style>
                                 </Ellipse.Style>
                             </Ellipse>
-                            <TextBlock Text="{Binding SyncStatusText}" FontSize="12" FontWeight="Medium" VerticalAlignment="Center" Margin="0,0,16,0" Opacity="0.8"/>
+                            <Border Background="#FFF3E0" BorderBrush="#FFB74D" BorderThickness="1" CornerRadius="10" Padding="8,2" Margin="0,0,10,0" VerticalAlignment="Center">
+                                <Border.Style>
+                                    <Style TargetType="Border">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                        <Style.Triggers>
+                                            <DataTrigger Binding="{Binding IsOfflineBannerVisible}" Value="True">
+                                                <Setter Property="Visibility" Value="Visible"/>
+                                            </DataTrigger>
+                                        </Style.Triggers>
+                                    </Style>
+                                </Border.Style>
+                                <TextBlock Text="{Binding OfflineSyncBanner}" FontSize="11" FontWeight="SemiBold" Foreground="#E65100"/>
+                            </Border>
+                            <TextBlock Text="{Binding SyncStatusText}" ToolTip="{Binding SyncStatusToolTip}" FontSize="12" FontWeight="Medium" VerticalAlignment="Center" Margin="0,0,16,0" Opacity="0.8"/>
 
                             <Button Command="{Binding LogoutCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Height="32" Padding="10,0" BorderBrush="#E57373" Foreground="#D32F2F" ToolTip="Logout / Switch User">
                                 <StackPanel Orientation="Horizontal">

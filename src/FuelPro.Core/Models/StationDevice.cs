@@ -1,4 +1,5 @@
 using System;
+using FuelPro.Core.Services;
 
 namespace FuelPro.Core.Models;
 
@@ -13,7 +14,9 @@ public class StationDevice
     public string StationId { get; set; } = string.Empty;
 
     /// <summary>
-    /// Role: "Primary" (configuration owner/station admin PC) or "Secondary" (additional admin/manager PC).
+    /// Role: "Primary" (configuration & station admin PC),
+    /// "Secondary" (full operational & DSM admin PC),
+    /// or "Tertiary" (view-only / reporting terminal).
     /// </summary>
     public string Role { get; set; } = "Secondary";
 
@@ -21,6 +24,21 @@ public class StationDevice
     public DateTime PairedAt { get; set; } = DateTime.UtcNow;
     public DateTime LastSeen { get; set; } = DateTime.UtcNow;
     public string? RevocationReason { get; set; }
+    public DateTime? RevokedAt { get; set; }
+
+    public ComputerRole ParsedRole => ComputerRoleExtensions.Parse(Role);
+
+    public string ShortMachineId
+    {
+        get
+        {
+            var id = (MachineId ?? string.Empty).Trim();
+            if (id.Length <= 14) return id;
+            return $"{id[..6]}...{id[^4..]}";
+        }
+    }
+
+    public string AuthorizationStatusText => IsAuthorized ? "Authorized" : "Revoked";
 }
 
 /// <summary>

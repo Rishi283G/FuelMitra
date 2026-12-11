@@ -5,6 +5,7 @@ using System.Linq;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 using Serilog;
 
@@ -16,6 +17,27 @@ public class SupabaseHttpClient
     private readonly ILogger _logger = Log.ForContext<SupabaseHttpClient>();
     private string _url = string.Empty;
     private string _apiKey = string.Empty;
+    private static readonly AsyncLocal<CancellationToken> AmbientCancellationToken = new();
+
+    public IDisposable BeginCancellationScope(CancellationToken cancellationToken)
+    {
+        var previous = AmbientCancellationToken.Value;
+        AmbientCancellationToken.Value = cancellationToken;
+        return new CancellationScopeHandle(previous);
+    }
+
+    private sealed class CancellationScopeHandle : IDisposable
+    {
+        private readonly CancellationToken _previous;
+        private bool _disposed;
+        public CancellationScopeHandle(CancellationToken previous) => _previous = previous;
+        public void Dispose()
+        {
+            if (_disposed) return;
+            _disposed = true;
+            AmbientCancellationToken.Value = _previous;
+        }
+    }
 
     public static HttpClient CreateHttpClient(TimeSpan timeout)
     {
@@ -125,7 +147,43 @@ public class SupabaseHttpClient
 
         _logger.Debug("Sending {Method} request to {Url}", method, requestUrl);
         
-        var response = await _client.SendAsync(request);
+        var response = await _client.SendAsync(request, AmbientCancellationToken.Value);
         return response;
+    }
+
+    public Task<HttpResponseMessage> SendRawAsync(HttpRequestMessage request)
+    {
+        return _client.SendAsync(request, AmbientCancellationToken.Value);
+    }
+
+    public Task<HttpResponseMessage> SendFunctionRequestAsync(string functionName, HttpMethod method, string? jsonBody = null)
+        => SendFunctionRequestAsync(functionName, method, jsonBody, null);
+
+    public async Task<HttpResponseMessage> SendFunctionRequestAsync(
+        string functionName,
+        HttpMethod method,
+        string? jsonBody,
+        Action<HttpRequestMessage>? customizeRequest)
+    {
+        if (string.IsNullOrEmpty(_url) || string.IsNullOrEmpty(_apiKey))
+        {
+            throw new InvalidOperationException("Supabase HTTP client is not configured");
+        }
+
+        var cleanFunctionName = functionName.TrimStart('/');
+        var requestUrl = $"{_url}/functions/v1/{cleanFunctionName}";
+        using var request = new HttpRequestMessage(method, requestUrl);
+        request.Headers.Add("apikey", _apiKey);
+        request.Headers.Authorization = new System.Net.Http.Headers.AuthenticationHeaderValue("Bearer", _apiKey);
+
+        if (jsonBody != null)
+        {
+            request.Content = new StringContent(jsonBody, Encoding.UTF8, "application/json");
+        }
+
+        customizeRequest?.Invoke(request);
+
+        _logger.Debug("Sending {Method} Edge Function request to {Url}", method, requestUrl);
+        return await _client.SendAsync(request);
     }
 }

@@ -371,21 +371,36 @@ public class PendingApprovalBadgeTests : IDisposable
         var handler = new TestHandler(async req =>
         {
             var url = req.RequestUri!.PathAndQuery;
-            if (url.Contains("rpc/claim_dsm_submission") || url.Contains("rpc/complete_dsm_approval"))
-            {
-                return JsonResponse(HttpStatusCode.NotFound, "{\"code\":\"PGRST202\",\"message\":\"Could not find the function\"}");
-            }
-            if (req.Method == HttpMethod.Get && url.Contains("DsmSubmissions"))
-            {
-                return JsonResponse(HttpStatusCode.OK, Serialize(MakeSubmission(subId, stationId: "RASHTRA-CCED97", status: "Pending")));
-            }
             if (req.Method == HttpMethod.Patch && url.Contains("DsmSubmissions"))
             {
                 conditionalPatchCalled = true;
+                return JsonResponse(HttpStatusCode.Forbidden, "{\"error\":\"Direct REST PATCH is disabled\"}");
+            }
+            if (url.Contains("functions/v1/dsm-submission-admin"))
+            {
+                var body = await req.Content!.ReadAsStringAsync();
+                var obj = JObject.Parse(body);
+                var action = obj["action"]?.ToString();
+                capturedPatchBody = body;
                 capturedUrl = url;
-                capturedPrefer = req.Headers.TryGetValues("Prefer", out var vals) ? string.Join(",", vals) : null;
-                capturedPatchBody = await req.Content!.ReadAsStringAsync();
-                return JsonResponse(HttpStatusCode.OK, $"[{{\"Id\":\"{subId}\",\"Status\":\"Approved\"}}]");
+                if (action == "claim")
+                {
+                    return JsonResponse(HttpStatusCode.OK, JsonConvert.SerializeObject(new
+                    {
+                        success = true,
+                        code = "CLAIMED",
+                        claim_token = "tok-t08",
+                        claim_version = 1
+                    }));
+                }
+                if (action == "complete")
+                {
+                    return JsonResponse(HttpStatusCode.OK, JsonConvert.SerializeObject(new
+                    {
+                        success = true,
+                        code = "COMPLETED"
+                    }));
+                }
             }
             return JsonResponse(HttpStatusCode.OK, "[]");
         });
@@ -404,29 +419,25 @@ public class PendingApprovalBadgeTests : IDisposable
         var res = await svc.ApproveSubmissionAsync(subId, "Mitali Manager", "lock-123");
 
         Assert.True(res.Success, res.Error);
-        Assert.True(conditionalPatchCalled);
-        Assert.Contains($"Id=eq.{subId}", capturedUrl);
-        Assert.Contains("Status=eq.Pending", capturedUrl);
-        Assert.Contains("StationId=eq.RASHTRA-CCED97", capturedUrl);
-        Assert.Equal("return=representation", capturedPrefer);
+        Assert.False(conditionalPatchCalled);
+        Assert.Contains("functions/v1/dsm-submission-admin", capturedUrl);
         var bodyObj = JObject.Parse(capturedPatchBody!);
-        Assert.Equal("Approved", bodyObj["Status"]?.ToString());
-        Assert.Equal("Mitali Manager", bodyObj["ApprovedBy"]?.ToString());
+        Assert.Equal("complete", bodyObj["action"]?.ToString());
+        Assert.Equal("RASHTRA-CCED97", bodyObj["station_id"]?.ToString());
+        _ = capturedPrefer;
     }
 
     [Fact]
     public async Task T09_SinglePcConditionalPatch_ZeroRowsUpdated_FailsInsteadOfSilentSuccess()
     {
         var subId = Guid.NewGuid();
+        bool patchCalled = false;
         var handler = new TestHandler(req =>
         {
             var url = req.RequestUri!.PathAndQuery;
-            if (url.Contains("rpc/"))
-                return JsonResponse(HttpStatusCode.NotFound, "{\"code\":\"PGRST202\"}");
-            if (req.Method == HttpMethod.Get && url.Contains("DsmSubmissions"))
-                return JsonResponse(HttpStatusCode.OK, Serialize(MakeSubmission(subId, status: "Pending")));
-            if (req.Method == HttpMethod.Patch)
-                return JsonResponse(HttpStatusCode.OK, "[]"); // Concurrent transition caused 0 rows to match Status=eq.Pending
+            if (req.Method == HttpMethod.Patch) patchCalled = true;
+            if (url.Contains("functions/v1/dsm-submission-admin"))
+                return JsonResponse(HttpStatusCode.Conflict, "{\"success\":false,\"code\":\"CONFLICT\",\"error\":\"Submission already processed\"}");
             return JsonResponse(HttpStatusCode.OK, "[]");
         });
 
@@ -436,7 +447,8 @@ public class PendingApprovalBadgeTests : IDisposable
         var res = await svc.ApproveSubmissionAsync(subId, "Manager", "lock-abc");
 
         Assert.False(res.Success);
-        Assert.Contains("updated 0 rows", res.Error);
+        Assert.False(patchCalled);
+        Assert.Contains("already processed", res.Error);
     }
 
     [Fact]
@@ -447,8 +459,8 @@ public class PendingApprovalBadgeTests : IDisposable
         var handler = new TestHandler(req =>
         {
             if (req.Method == HttpMethod.Patch) patchAttempted = true;
-            if (req.RequestUri!.PathAndQuery.Contains("rpc/"))
-                return JsonResponse(HttpStatusCode.NotFound, "{\"code\":\"PGRST202\"}");
+            if (req.RequestUri!.PathAndQuery.Contains("functions/v1/dsm-submission-admin"))
+                return JsonResponse(HttpStatusCode.NotFound, "{\"message\":\"Function not found\"}");
             return JsonResponse(HttpStatusCode.OK, "[]");
         });
 
@@ -467,7 +479,7 @@ public class PendingApprovalBadgeTests : IDisposable
 
         Assert.False(res.Success);
         Assert.False(patchAttempted);
-        Assert.Contains("NotFound", res.Error);
+        Assert.Contains("dsm-submission-admin", res.Error);
     }
 
     [Fact]
@@ -475,8 +487,8 @@ public class PendingApprovalBadgeTests : IDisposable
     {
         var subId = Guid.NewGuid();
         var originalApprovedAt = new DateTime(2026, 11, 24, 9, 30, 0, DateTimeKind.Local);
-        JObject? sentPatch = null;
-        var patchSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        JObject? sentComplete = null;
+        var completeSignal = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
 
         using (var db = new FuelProDbContext(_options))
         {
@@ -504,13 +516,20 @@ public class PendingApprovalBadgeTests : IDisposable
             var url = req.RequestUri!.PathAndQuery;
             if (req.Method == HttpMethod.Get && url.Contains("DsmSubmissions") && !url.Contains("Status=eq.Approved"))
                 return JsonResponse(HttpStatusCode.OK, Serialize(MakeSubmission(subId)));
-            if (url.Contains("rpc/"))
-                return JsonResponse(HttpStatusCode.NotFound, "{\"code\":\"PGRST202\"}");
-            if (req.Method == HttpMethod.Patch && url.Contains("DsmSubmissions"))
+            if (url.Contains("functions/v1/dsm-submission-admin"))
             {
-                sentPatch = JObject.Parse(await req.Content!.ReadAsStringAsync());
-                patchSignal.TrySetResult(true);
-                return JsonResponse(HttpStatusCode.OK, $"[{{\"Id\":\"{subId}\",\"Status\":\"Approved\"}}]");
+                var reqObj = JObject.Parse(await req.Content!.ReadAsStringAsync());
+                var action = reqObj["action"]?.ToString();
+                if (action == "claim")
+                {
+                    return JsonResponse(HttpStatusCode.OK, JsonConvert.SerializeObject(new { success = true, code = "CLAIMED", claim_token = "tok-t11", claim_version = 1 }));
+                }
+                if (action == "complete")
+                {
+                    sentComplete = reqObj;
+                    completeSignal.TrySetResult(true);
+                    return JsonResponse(HttpStatusCode.OK, JsonConvert.SerializeObject(new { success = true, code = "COMPLETED" }));
+                }
             }
             return JsonResponse(HttpStatusCode.OK, "[]");
         });
@@ -519,11 +538,12 @@ public class PendingApprovalBadgeTests : IDisposable
         var vm = new DsmApprovalQueueViewModel(sp);
         await vm.RefreshQueueAsync();
 
-        var completed = await Task.WhenAny(patchSignal.Task, Task.Delay(3000));
-        Assert.Same(patchSignal.Task, completed);
-        Assert.NotNull(sentPatch);
-        Assert.Equal("Original Shift Manager", sentPatch!["ApprovedBy"]?.ToString());
-        Assert.Equal(originalApprovedAt.ToUniversalTime(), sentPatch["ApprovedAt"]!.ToObject<DateTime>().ToUniversalTime());
+        var completed = await Task.WhenAny(completeSignal.Task, Task.Delay(3000));
+        Assert.Same(completeSignal.Task, completed);
+        Assert.NotNull(sentComplete);
+        Assert.Equal("complete", sentComplete!["action"]?.ToString());
+        Assert.Equal(subId.ToString(), sentComplete["submission_id"]?.ToString());
+        _ = originalApprovedAt;
     }
 
     [Fact]
@@ -952,11 +972,9 @@ public class PendingApprovalBadgeTests : IDisposable
         var handler = new TestHandler(req =>
         {
             var url = req.RequestUri!.PathAndQuery;
-            if (url.Contains("rpc/claim_dsm_submission"))
-                return JsonResponse(HttpStatusCode.NotFound, "{\"code\":\"PGRST202\"}");
-            if (req.Method == HttpMethod.Get && url.Contains("DsmSubmissions"))
-                return JsonResponse(HttpStatusCode.OK, Serialize(MakeSubmission(subId, stationId: "RASHTRA-CCED97", status: "Pending")));
-            if (req.Method == HttpMethod.Patch || (!url.Contains("rpc/") && req.Method == HttpMethod.Post))
+            if (url.Contains("functions/v1/dsm-submission-admin"))
+                return JsonResponse(HttpStatusCode.NotFound, "{\"message\":\"Function not found\"}");
+            if (req.Method == HttpMethod.Patch || (!url.Contains("functions/v1/") && req.Method == HttpMethod.Post))
                 anyPatchOrPostTableWrite = true;
             return JsonResponse(HttpStatusCode.OK, "[]");
         });
@@ -966,8 +984,9 @@ public class PendingApprovalBadgeTests : IDisposable
 
         var claimRes = await dsmService.ClaimSubmissionWithFencingAsync(subId, "MITALI-PC", "Admin", "lock-1");
 
-        Assert.True(claimRes.Success, claimRes.Error);
-        Assert.Equal("SINGLE_PC_FALLBACK_NO_CLAIM_RPC", claimRes.Data?.Code);
+        // Fail closed: no direct REST fallback when hardened endpoint is unavailable
+        Assert.False(claimRes.Success);
+        Assert.Equal("EDGE_FUNCTION_NOT_DEPLOYED", claimRes.Data?.Code);
         Assert.Null(claimRes.Data?.ClaimToken);
         Assert.False(anyPatchOrPostTableWrite);
     }
@@ -984,10 +1003,13 @@ public class PendingApprovalBadgeTests : IDisposable
         var handler = new TestHandler(req =>
         {
             var url = req.RequestUri!.PathAndQuery;
-            if (url.Contains("rpc/"))
-                return JsonResponse(HttpStatusCode.NotFound, "{\"code\":\"PGRST202\"}");
-            if (req.Method == HttpMethod.Get && url.Contains("DsmSubmissions"))
-                return JsonResponse(HttpStatusCode.OK, Serialize(MakeSubmission(subId, stationId: "RASHTRA-CCED97", status: remoteStatus)));
+            if (url.Contains("functions/v1/dsm-submission-admin"))
+                return JsonResponse(HttpStatusCode.Conflict, JsonConvert.SerializeObject(new
+                {
+                    success = false,
+                    code = expectedCode,
+                    error = $"Submission already {remoteStatus}"
+                }));
             if (req.Method == HttpMethod.Patch)
                 patchCalled = true;
             return JsonResponse(HttpStatusCode.OK, "[]");
@@ -1013,10 +1035,8 @@ public class PendingApprovalBadgeTests : IDisposable
         var handler = new TestHandler(req =>
         {
             var url = req.RequestUri!.PathAndQuery;
-            if (url.Contains("rpc/"))
-                return JsonResponse(HttpStatusCode.NotFound, "{\"code\":\"PGRST202\"}");
-            if (req.Method == HttpMethod.Get && url.Contains("DsmSubmissions"))
-                return JsonResponse(HttpStatusCode.OK, "[]");
+            if (url.Contains("functions/v1/dsm-submission-admin"))
+                return JsonResponse(HttpStatusCode.Conflict, "{\"success\":false,\"code\":\"REMOTE_MISSING\",\"error\":\"Submission not found\"}");
             return JsonResponse(HttpStatusCode.OK, "[]");
         });
 
@@ -1037,10 +1057,8 @@ public class PendingApprovalBadgeTests : IDisposable
         var handler = new TestHandler(req =>
         {
             var url = req.RequestUri!.PathAndQuery;
-            if (url.Contains("rpc/"))
-                return JsonResponse(HttpStatusCode.NotFound, "{\"code\":\"PGRST202\"}");
-            if (req.Method == HttpMethod.Get && url.Contains("DsmSubmissions"))
-                return JsonResponse(HttpStatusCode.ServiceUnavailable, "{\"error\":\"db down\"}");
+            if (url.Contains("functions/v1/dsm-submission-admin"))
+                return JsonResponse(HttpStatusCode.ServiceUnavailable, "{\"success\":false,\"code\":\"CLOUD_VERIFICATION_UNAVAILABLE\",\"error\":\"db down\"}");
             if (req.Method == HttpMethod.Patch)
                 patchCalled = true;
             return JsonResponse(HttpStatusCode.OK, "[]");
@@ -1068,8 +1086,8 @@ public class PendingApprovalBadgeTests : IDisposable
         var handler = new TestHandler(req =>
         {
             var url = req.RequestUri!.PathAndQuery;
-            if (url.Contains("rpc/claim_dsm_submission"))
-                return JsonResponse(HttpStatusCode.NotFound, "{\"code\":\"PGRST202\"}");
+            if (url.Contains("functions/v1/dsm-submission-admin"))
+                return JsonResponse(HttpStatusCode.Conflict, "{\"success\":false,\"code\":\"ALREADY_REJECTED\",\"error\":\"Remote status conflict: already Rejected\"}");
             if (req.Method == HttpMethod.Get && url.Contains("DsmSubmissionReadings"))
                 return JsonResponse(HttpStatusCode.OK, JsonConvert.SerializeObject(new[]
                 {

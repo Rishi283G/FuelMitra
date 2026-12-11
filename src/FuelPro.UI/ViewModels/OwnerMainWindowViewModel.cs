@@ -2,12 +2,13 @@ using CommunityToolkit.Mvvm.ComponentModel;
 using CommunityToolkit.Mvvm.Input;
 using FuelPro.Core.Services;
 using FuelPro.Core.Repositories;
+using FuelPro.UI.Helpers;
 using Microsoft.Extensions.DependencyInjection;
 using System.Windows.Threading;
 
 namespace FuelPro.UI.ViewModels;
 
-public partial class OwnerMainWindowViewModel : ObservableObject, IDisposable
+public partial class OwnerMainWindowViewModel : ObservableObject, IDisposable, IRecoverableViewHost
 {
     private readonly AuthService _authService;
     private readonly ISettingsRepository _settingsRepo;
@@ -64,7 +65,11 @@ public partial class OwnerMainWindowViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _lastSyncTime = "—";
     [ObservableProperty] private int _pendingSyncCount;
     [ObservableProperty] private string _syncStatusText = "Not Connected";
+    [ObservableProperty] private string _syncStatusToolTip = "Sync Status: Not Connected";
     [ObservableProperty] private bool _isSyncConnected;
+    [ObservableProperty] private string _syncVisualState = "Offline";
+    [ObservableProperty] private bool _isOfflineBannerVisible;
+    [ObservableProperty] private string _offlineSyncBanner = string.Empty;
 
     private readonly DispatcherTimer _clockTimer;
     private readonly FuelPro.Sync.SyncEngine _syncEngine;
@@ -282,6 +287,13 @@ public partial class OwnerMainWindowViewModel : ObservableObject, IDisposable
         }
     }
 
+    public bool TryRecoverBrokenView()
+    {
+        if (CurrentView == null) return false;
+        CurrentView = null;
+        return true;
+    }
+
     public void Dispose()
     {
         if (_disposed) return;
@@ -309,18 +321,18 @@ public partial class OwnerMainWindowViewModel : ObservableObject, IDisposable
     public void UpdateSyncStatus(DateTime lastSync, int pendingCount, bool isConnected, string statusMessage)
     {
         PendingSyncCount = pendingCount;
-        IsSyncConnected = isConnected;
-        
-        if (!isConnected)
-        {
-            var lastSyncStr = lastSync == DateTime.MinValue ? "Never" : lastSync.ToString("dd MMM yyyy hh:mm tt");
-            SyncStatusText = $"Offline\nPending Changes: {pendingCount}\nLast Successful Sync:\n{lastSyncStr}\nRetrying Automatically...";
-            LastSyncTime = lastSync == DateTime.MinValue ? "Never" : lastSync.ToString("dd MMM yyyy hh:mm tt");
-        }
-        else
-        {
-            SyncStatusText = statusMessage;
-            LastSyncTime = lastSync == DateTime.MinValue ? "Never" : lastSync.ToString("dd MMM yyyy hh:mm tt");
-        }
+        LastSyncTime = lastSync == DateTime.MinValue
+            ? "Never"
+            : (lastSync.Kind == DateTimeKind.Utc ? lastSync.ToLocalTime() : lastSync).ToString("dd MMM yyyy hh:mm tt");
+
+        var presentation = MainWindowViewModel.MapSyncStatusDisplay(lastSync, pendingCount, isConnected, statusMessage);
+        IsSyncConnected = presentation.IsConnected;
+        SyncVisualState = presentation.VisualState;
+        SyncStatusText = presentation.StatusText;
+        SyncStatusToolTip = presentation.ToolTip;
+        IsOfflineBannerVisible = presentation.ShowOfflineBanner;
+        OfflineSyncBanner = presentation.ShowOfflineBanner
+            ? (pendingCount > 0 ? $"Offline - changes will sync ({pendingCount} pending)" : "Offline - changes will sync")
+            : string.Empty;
     }
 }

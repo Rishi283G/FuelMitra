@@ -188,6 +188,8 @@ public static class SeedData
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE SyncChangeLogs ADD COLUMN MachineId TEXT NULL;"); } catch { }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE SyncChangeLogs ADD COLUMN SyncGuid TEXT NULL;"); } catch { }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE SyncChangeLogs ADD COLUMN RecordGuid TEXT NULL;"); } catch { }
+        try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE SyncChangeLogs ADD COLUMN NeedsReview INTEGER NOT NULL DEFAULT 0;"); } catch { }
+        try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE SyncChangeLogs ADD COLUMN ReviewReason TEXT NULL;"); } catch { }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE Settings ADD COLUMN CngRate REAL NOT NULL DEFAULT 85.0;"); } catch { }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE Settings ADD COLUMN FuelRatesJson TEXT NULL;"); } catch { }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE Settings ADD COLUMN Shift1Manager TEXT NULL;"); } catch { }
@@ -618,6 +620,58 @@ public static class SeedData
         }
         catch (Exception ex) { Log.Error(ex, "Failed to create TankDefinitions table"); }
 
+        // Local-only anti-resurrection tombstone log
+        try
+        {
+            await context.Database.ExecuteSqlRawAsync(@"
+                CREATE TABLE IF NOT EXISTS SyncTombstones (
+                    Id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    StationId TEXT NOT NULL DEFAULT '',
+                    TableName TEXT NOT NULL,
+                    RecordGuid TEXT NOT NULL,
+                    LocalRecordId INTEGER NOT NULL DEFAULT 0,
+                    SourceMachineId TEXT NOT NULL DEFAULT '',
+                    DeletedAtUtc TEXT NOT NULL
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS IX_SyncTombstones_Station_Table_Guid ON SyncTombstones (StationId, TableName, RecordGuid);
+                CREATE INDEX IF NOT EXISTS IX_SyncTombstones_Table_Guid ON SyncTombstones (TableName, RecordGuid);
+            ");
+        }
+        catch (Exception ex) { Log.Error(ex, "Failed to create SyncTombstones table"); }
+
+        // Local-only offline DSM credential columns (never synced to cloud)
+        try
+        {
+            var conn = context.Database.GetDbConnection();
+            var shouldClose = conn.State != System.Data.ConnectionState.Open;
+            if (shouldClose) await conn.OpenAsync();
+            try
+            {
+                var existingDsmCols = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                using (var pragmaCmd = conn.CreateCommand())
+                {
+                    pragmaCmd.CommandText = "PRAGMA table_info('DsmUsers');";
+                    using var reader = await pragmaCmd.ExecuteReaderAsync();
+                    while (await reader.ReadAsync())
+                        existingDsmCols.Add(reader["name"]?.ToString() ?? string.Empty);
+                }
+                if (existingDsmCols.Count > 0)
+                {
+                    if (!existingDsmCols.Contains("LocalPasswordHash"))
+                        await context.Database.ExecuteSqlRawAsync("ALTER TABLE DsmUsers ADD COLUMN LocalPasswordHash TEXT NULL;");
+                    if (!existingDsmCols.Contains("PendingSyncPasswordProtected"))
+                        await context.Database.ExecuteSqlRawAsync("ALTER TABLE DsmUsers ADD COLUMN PendingSyncPasswordProtected TEXT NULL;");
+                    if (!existingDsmCols.Contains("IsCloudAuthSynced"))
+                        await context.Database.ExecuteSqlRawAsync("ALTER TABLE DsmUsers ADD COLUMN IsCloudAuthSynced INTEGER NOT NULL DEFAULT 1;");
+                }
+            }
+            finally
+            {
+                if (shouldClose) await conn.CloseAsync();
+            }
+        }
+        catch (Exception ex) { Log.Error(ex, "Failed to ensure DsmUsers offline provisioning columns"); }
+
         // Seed default products
         if (!await context.ProductMasters.AnyAsync())
         {
@@ -998,7 +1052,8 @@ public static class SeedData
             }
         }
 
-        // Seed default Supabase Sync configuration if not configured yet
+        // Seed optional initial Supabase sync defaults ONLY from explicit deployment environment configuration
+        // Never embed project URLs or JWT keys directly in desktop source code.
         async Task SetMetaDefaultAsync(string key, string val)
         {
             var existing = await context.AppMeta.FirstOrDefaultAsync(m => m.Key == key);
@@ -1007,9 +1062,21 @@ public static class SeedData
                 context.AppMeta.Add(new AppMeta { Key = key, Value = val });
             }
         }
-        await SetMetaDefaultAsync("Sync.SupabaseUrl", "https://rvcibryprvjbzrtwqktk.supabase.co");
-        await SetMetaDefaultAsync("Sync.SupabaseApiKey", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ2Y2licnlwcnZqYnpydHdxa3RrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODEzMTIxMTcsImV4cCI6MjA5Njg4ODExN30.vMTA97993upfnOCs5ja-kxIhDSHbcx1gEQ6itNm5BBk");
-        await SetMetaDefaultAsync("Sync.IsEnabled", "true");
+
+        var configuredUrl = (Environment.GetEnvironmentVariable("PYROSYNC_SUPABASE_URL") ?? string.Empty).Trim();
+        var configuredAnonKey = (Environment.GetEnvironmentVariable("PYROSYNC_SUPABASE_ANON_KEY") ?? string.Empty).Trim();
+        if (!string.IsNullOrEmpty(configuredUrl))
+        {
+            await SetMetaDefaultAsync("Sync.SupabaseUrl", configuredUrl);
+        }
+        if (!string.IsNullOrEmpty(configuredAnonKey) &&
+            !configuredAnonKey.Contains("service_role", StringComparison.OrdinalIgnoreCase))
+        {
+            await SetMetaDefaultAsync("Sync.SupabaseApiKey", configuredAnonKey);
+        }
+        await SetMetaDefaultAsync(
+            "Sync.IsEnabled",
+            !string.IsNullOrEmpty(configuredUrl) && !string.IsNullOrEmpty(configuredAnonKey) ? "true" : "false");
 
         // Seed PumpMappings if empty
         if (!await context.PumpMappings.AnyAsync())

@@ -30,9 +30,13 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
     private readonly Rashtra.Licensing.LicenseManager _licenseManager;
     private readonly IDuplicateDataInspectionService _inspectionService;
     private readonly DuplicateResolutionService _resolutionService;
+    private readonly IDsmHistoricalIntegrityService? _historicalIntegrityService;
     private readonly IFeatureToggleService _featureToggleService;
     private readonly ICollectionTypeService _collectionTypeService;
     private readonly IStationConfigurationService _stationConfigService;
+    private readonly StationPairingService? _pairingService;
+    private readonly IComputerCapabilityService? _capabilityService;
+    private readonly FuelPro.Sync.Security.IOperatorSessionService? _operatorSessionService;
     private bool _isSavingLayout;
 
     [ObservableProperty] private object? _currentView;
@@ -105,16 +109,43 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
     [ObservableProperty] private string _userStatusMessage = "";
     public UserRole[] RoleOptions { get; } = { UserRole.Manager, UserRole.Owner, UserRole.Developer };
 
-    // Tab 2: Cloud Config
+    [ObservableProperty] private string _operatorEnrollmentUsername = "";
+    [ObservableProperty] private string _operatorEnrollmentPin = "";
+    [ObservableProperty] private string _operatorEnrollmentStatusMessage = "";
+    public ObservableCollection<OperatorEnrollmentItemResult> OperatorEnrollmentResults { get; } = new();
+
+    // Tab 2: Cloud Config & Computer Management
     [ObservableProperty] private string _supabaseUrl = "";
     [ObservableProperty] private string _supabaseApiKey = "";
-    [ObservableProperty] private string _supabaseServiceRoleKey = "";
+    [ObservableProperty] private string _maskedSupabaseUrl = "";
+    [ObservableProperty] private string _maskedSupabaseApiKey = "";
     [ObservableProperty] private string _stationId = "";
     [ObservableProperty] private string _machineId = "";
+    [ObservableProperty] private string _shortMachineId = "";
+    [ObservableProperty] private string _shortInstallationId = "";
+    [ObservableProperty] private string _currentComputerRoleDisplay = "Primary";
+    [ObservableProperty] private int _registeredDeviceCount;
+    [ObservableProperty] private string _deviceManagementStatusMessage = "";
+    [ObservableProperty] private string _developerCloudEmail = "";
+    [ObservableProperty] private string _developerCloudPassword = "";
+    [ObservableProperty] private bool _isDeveloperCloudAuthenticated;
+    [ObservableProperty] private string _developerCloudStatusMessage = "Not signed in to Developer Cloud Auth";
+    [ObservableProperty] private StationDevice? _selectedStationDevice;
+    [ObservableProperty] private string _selectedDeviceRoleOption = "Secondary";
+    public ObservableCollection<StationDevice> StationDevices { get; } = new();
+    public string[] ComputerRoleOptions { get; } = { "Primary", "Secondary", "Tertiary" };
     [ObservableProperty] private bool _syncEnabled;
     [ObservableProperty] private bool _isConfigLocked = true;
     [ObservableProperty] private string _configStatusMessage = "";
     [ObservableProperty] private bool _isCloudConnected;
+
+    partial void OnSelectedStationDeviceChanged(StationDevice? value)
+    {
+        if (value != null && !string.IsNullOrWhiteSpace(value.Role))
+        {
+            SelectedDeviceRoleOption = value.Role;
+        }
+    }
 
     // Application Branding
     [ObservableProperty] private string _applicationLogoPath = "";
@@ -129,6 +160,9 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
     [ObservableProperty] private string _connectionStatus = "Disconnected";
     [ObservableProperty] private string _lastSyncTime = "—";
     [ObservableProperty] private int _pendingRecords;
+    [ObservableProperty] private int _needsReviewSyncCount;
+    [ObservableProperty] private string _syncReviewSummaryText = "Run Dry-Run scan to classify pending SyncChangeLogs without modifying any data.";
+    public ObservableCollection<SyncReviewItemVm> NeedsReviewSyncLogs { get; } = new();
 
     // Tab 4: License Management
     [ObservableProperty] private string _licenseStatus = "Unknown";
@@ -152,11 +186,100 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
     [ObservableProperty] private int _integrityRepaymentDuplicates;
     [ObservableProperty] private int _integrityOrphans;
     [ObservableProperty] private int _integrityBrokenFks;
+    [ObservableProperty] private int _integritySlavePrimaryMismatches;
+    [ObservableProperty] private int _integrityShiftDsmDuplicateGroups;
+    [ObservableProperty] private int _integrityChildDuplicateRowsCount;
+    [ObservableProperty] private int _integrityChildDuplicateDebtorSummariesCount;
     public ObservableCollection<DsmEntryDuplicateGroupVm> DuplicateDsmGroups { get; } = new();
     public ObservableCollection<DebitEntryDuplicateGroupVm> DuplicateDebitGroups { get; } = new();
     public ObservableCollection<ExpenseDuplicateGroupVm> DuplicateExpenseGroups { get; } = new();
     public ObservableCollection<RepaymentDuplicateGroupVm> DuplicateRepaymentGroups { get; } = new();
     public ObservableCollection<OrphanRecord> OrphanRecords { get; } = new();
+    public ObservableCollection<SlavePrimaryMismatchReportItem> MismatchedSlavePrimaries { get; } = new();
+    public ObservableCollection<DuplicateShiftDsmGroupReportItem> DuplicateShiftDsmGroups { get; } = new();
+    public ObservableCollection<DebtorDuplicateSummaryItem> ChildDuplicateDebtorSummaries { get; } = new();
+    public ObservableCollection<ChildDuplicateRowVm> ChildDuplicateRows { get; } = new();
+
+    // DSM Historical Integrity Scanner & Repair Utility (Admin-Only, Dry-Run Default)
+    [ObservableProperty] private DateTime? _historicalScanFromDate;
+    [ObservableProperty] private DateTime? _historicalScanToDate;
+    [ObservableProperty] private bool _isRunningHistoricalScan;
+    [ObservableProperty] private string _historicalScanStatusMessage = "Click 'Scan All (Dry-Run)' or set a date range to run a read-only audit.";
+    [ObservableProperty] private int _historicalTotalScanned;
+    [ObservableProperty] private int _historicalTotalFindings;
+    [ObservableProperty] private int _historicalSafeRepairCount;
+    [ObservableProperty] private int _historicalManualReviewCount;
+    [ObservableProperty] private int _historicalPendingReviewCount;
+    [ObservableProperty] private int _historicalManuallyApprovedCount;
+    [ObservableProperty] private int _historicalAppliedCount;
+    [ObservableProperty] private int _historicalUnresolvedCount;
+    [ObservableProperty] private int _selectedHistoricalRepairsCount;
+    [ObservableProperty] private int _selectedAutoRepairsCount;
+    [ObservableProperty] private int _selectedManualRepairsCount;
+    [ObservableProperty] private string _selectedHistoricalFilter = "All Findings";
+    [ObservableProperty] private HistoricalIntegrityFindingVm? _selectedHistoricalFinding;
+    [ObservableProperty] private bool _hasSelectedHistoricalFinding;
+    [ObservableProperty] private string _lastHistoricalRepairAuditPath = "";
+    [ObservableProperty] private string _lastHistoricalRepairBackupPath = "";
+
+    // Manual Review Inspection & Approval Workspace
+    [ObservableProperty] private string _manualReviewerName = Environment.UserName;
+    [ObservableProperty] private string _manualReviewReason = "";
+    [ObservableProperty] private string _manualEvidenceReference = "";
+    [ObservableProperty] private HistoricalRepairAction? _selectedManualRepairAction;
+    [ObservableProperty] private HistoricalCandidateParentOption? _selectedCandidateParent;
+    [ObservableProperty] private bool _manualClearConnectedPump;
+    [ObservableProperty] private bool _manualSecondaryFinancialConfirmed;
+    [ObservableProperty] private string _manualProposedPreviewText = "";
+
+    private HistoricalIntegrityScanResult? _lastHistoricalScanResult;
+    private HistoricalIntegrityRepairResult? _lastHistoricalRepairResult;
+    private readonly List<HistoricalIntegrityFindingVm> _allHistoricalFindings = new();
+    public ObservableCollection<HistoricalIntegrityFindingVm> HistoricalIntegrityFindings { get; } = new();
+    public ObservableCollection<string> HistoricalFilterOptions { get; } = new()
+    {
+        "All Findings",
+        "Safe Automatic Repairs",
+        "Manual Review Findings",
+        "Applied Repairs"
+    };
+    public ObservableCollection<HistoricalRepairAction> AvailableManualActionsForSelected { get; } = new();
+    public ObservableCollection<HistoricalCandidateParentOption> CandidateParentOptionsForSelected { get; } = new();
+    public ObservableCollection<ManualNozzleReviewRowVm> EditableNozzleRowsForSelected { get; } = new();
+
+    public string HistoricalApplyButtonText => SelectedHistoricalRepairsCount > 0
+        ? $"Apply Selected (Auto: {SelectedAutoRepairsCount}, Manual: {SelectedManualRepairsCount})"
+        : "Apply Selected Repairs (0)";
+
+    partial void OnSelectedHistoricalFilterChanged(string value) => ApplyHistoricalFilter();
+
+    partial void OnSelectedHistoricalFindingChanged(HistoricalIntegrityFindingVm? value)
+    {
+        HasSelectedHistoricalFinding = value != null;
+        LoadManualReviewWorkspaceForSelected(value);
+    }
+
+    partial void OnSelectedManualRepairActionChanged(HistoricalRepairAction? value)
+    {
+        if (SelectedHistoricalFinding != null && value.HasValue)
+            SelectedHistoricalFinding.SelectedDirectAction = value.Value;
+        UpdateManualProposedPreview();
+    }
+
+    partial void OnSelectedCandidateParentChanged(HistoricalCandidateParentOption? value)
+    {
+        if (SelectedHistoricalFinding != null)
+            SelectedHistoricalFinding.SelectedDirectParent = value;
+        UpdateManualProposedPreview();
+    }
+
+    partial void OnManualClearConnectedPumpChanged(bool value)
+    {
+        if (SelectedHistoricalFinding != null)
+            SelectedHistoricalFinding.ClearConnectedPumpWithRepair = value;
+        UpdateManualProposedPreview();
+    }
+    partial void OnManualSecondaryFinancialConfirmedChanged(bool value) => UpdateManualProposedPreview();
 
     // Data Integrity Selection States
     [ObservableProperty] private bool _isAllDsmSelected;
@@ -317,10 +440,15 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
         _licenseManager = _serviceProvider.GetRequiredService<Rashtra.Licensing.LicenseManager>();
         _inspectionService = _serviceProvider.GetRequiredService<IDuplicateDataInspectionService>();
         _resolutionService = _serviceProvider.GetRequiredService<DuplicateResolutionService>();
+        _historicalIntegrityService = _serviceProvider.GetService<IDsmHistoricalIntegrityService>();
 
         _featureToggleService = _serviceProvider.GetRequiredService<IFeatureToggleService>();
         _collectionTypeService = _serviceProvider.GetRequiredService<ICollectionTypeService>();
         _stationConfigService = _serviceProvider.GetRequiredService<IStationConfigurationService>();
+        _pairingService = _serviceProvider.GetService<StationPairingService>();
+        _capabilityService = _serviceProvider.GetService<IComputerCapabilityService>();
+        _operatorSessionService = _serviceProvider.GetService<FuelPro.Sync.Security.IOperatorSessionService>() ?? _syncConfigService.OperatorSessionService;
+        RefreshDeveloperCloudSessionState();
 
         _stationConfigService.StationConfigurationChanged += () =>
         {
@@ -382,7 +510,11 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
         if (int.TryParse(indexStr, out var idx))
         {
             SelectedNavIndex = idx;
-            if (idx == 2) // Diagnostics
+            if (idx == 1) // Cloud Config & Computers
+            {
+                _ = LoadCloudConfigAsync();
+            }
+            else if (idx == 2) // Diagnostics
             {
                 _ = LoadDiagnosticsAsync();
             }
@@ -427,8 +559,25 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
         var result = await _authService.CreateUserAsync(NewUsername, NewPin, NewRole.ToString());
         if (result.Success)
         {
+            var createdUsername = NewUsername.Trim();
+            var createdPin = NewPin;
+            var createdRole = NewRole.ToString();
             NewUsername = ""; NewPin = "";
-            UserStatusMessage = "✅ User created successfully!";
+
+            var cloudNotice = string.Empty;
+            if (_pairingService != null && _operatorSessionService?.CurrentDeveloperSession != null &&
+                (NewRole == UserRole.Manager || NewRole == UserRole.Owner))
+            {
+                var syncRes = await _pairingService.SyncStationOperatorsAsync(new[]
+                {
+                    (createdUsername, createdRole, true, (string?)createdPin)
+                });
+                cloudNotice = syncRes.Success
+                    ? " Cloud operator credential enrolled."
+                    : $" (Local created; cloud enrollment pending: {syncRes.Error})";
+            }
+
+            UserStatusMessage = $"✅ User created successfully!{cloudNotice}";
             await RefreshUsersAsync();
         }
         else
@@ -450,6 +599,14 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
         }
         else
         {
+            if (_pairingService != null && _operatorSessionService?.CurrentDeveloperSession != null &&
+                (user.IsManager || user.IsOwner))
+            {
+                await _pairingService.SyncStationOperatorsAsync(new[]
+                {
+                    (user.Username, user.Role, user.IsActive, (string?)null)
+                });
+            }
             await RefreshUsersAsync();
         }
     }
@@ -476,7 +633,20 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
         var result = await _userRepo.UpdateUserAsync(user);
         if (result.Success)
         {
-            System.Windows.MessageBox.Show($"PIN for {user.Username} has been reset to: {randomPin}\n\nThey will be prompted to change it at next login.", 
+            var cloudSyncText = string.Empty;
+            if (_pairingService != null && _operatorSessionService?.CurrentDeveloperSession != null &&
+                (user.IsManager || user.IsOwner))
+            {
+                var syncRes = await _pairingService.SyncStationOperatorsAsync(new[]
+                {
+                    (user.Username, user.Role, user.IsActive, (string?)randomPin)
+                });
+                cloudSyncText = syncRes.Success
+                    ? "\n\nCloud operator verifier was also synchronized."
+                    : $"\n\nNote: Cloud operator sync pending ({syncRes.Error}).";
+            }
+
+            System.Windows.MessageBox.Show($"PIN for {user.Username} has been reset to: {randomPin}\n\nThey will be prompted to change it at next login.{cloudSyncText}",
                 "PIN Reset Successful", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
             await RefreshUsersAsync();
         }
@@ -492,11 +662,16 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
         var settings = await _syncConfigService.GetSettingsAsync();
         SupabaseUrl = settings.SupabaseUrl;
         SupabaseApiKey = settings.SupabaseApiKey;
-        SupabaseServiceRoleKey = settings.SupabaseServiceRoleKey;
+        MaskedSupabaseUrl = settings.MaskedSupabaseUrl;
+        MaskedSupabaseApiKey = settings.MaskedSupabaseApiKey;
         StationId = settings.StationId;
         MachineId = settings.MachineId;
+        ShortMachineId = settings.ShortMachineId;
+        ShortInstallationId = settings.ShortInstallationId;
+        CurrentComputerRoleDisplay = settings.ComputerRole;
         SyncEnabled = settings.SyncEnabled;
         IsCloudConnected = _syncEngine.CurrentStatus.IsConnected;
+        await LoadStationDevicesAsync();
 
         // Load Application Logo Path from AppMeta
         using (var db = _serviceProvider.GetRequiredService<FuelProDbContext>())
@@ -556,7 +731,12 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
     {
         if (string.IsNullOrWhiteSpace(SupabaseUrl) || string.IsNullOrWhiteSpace(SupabaseApiKey))
         {
-            ConfigStatusMessage = "❌ Supabase URL and API Key are required to test connection.";
+            ConfigStatusMessage = "❌ Supabase URL and Anon API Key are required to test connection.";
+            return;
+        }
+        if (FuelPro.Sync.Security.PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(SupabaseApiKey))
+        {
+            ConfigStatusMessage = "❌ Administrative service_role keys are not permitted on desktop clients. Use the public anon key.";
             return;
         }
 
@@ -619,25 +799,58 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
                 }
             }
 
+            if (!string.IsNullOrWhiteSpace(SupabaseApiKey) && FuelPro.Sync.Security.PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(SupabaseApiKey))
+            {
+                ConfigStatusMessage = "❌ Administrative service_role keys cannot be stored on desktop clients. Enter the standard anon key.";
+                return;
+            }
+
             SyncConfigService.ApplyDeveloperCloudSettings(
                 currentSettings,
                 SupabaseUrl,
                 SupabaseApiKey,
-                SupabaseServiceRoleKey,
+                string.Empty,
                 normalizedStationId,
                 MachineId,
                 SyncEnabled,
                 _syncEngine.CurrentStatus.LastSyncTime);
 
             await _syncConfigService.SaveSettingsAsync(currentSettings);
+            MaskedSupabaseUrl = currentSettings.MaskedSupabaseUrl;
+            MaskedSupabaseApiKey = currentSettings.MaskedSupabaseApiKey;
+            ShortMachineId = currentSettings.ShortMachineId;
+            ShortInstallationId = currentSettings.ShortInstallationId;
+            CurrentComputerRoleDisplay = currentSettings.ComputerRole;
+
+            // Register / refresh this workstation cleanly in StationDevices if sync & Developer Cloud Auth are active
+            string registrationNote = string.Empty;
+            if (_pairingService != null && SyncEnabled && !string.IsNullOrWhiteSpace(SupabaseUrl) && !string.IsNullOrWhiteSpace(SupabaseApiKey))
+            {
+                if (_operatorSessionService?.CurrentDeveloperSession != null)
+                {
+                    var regRes = await _pairingService.EnsureDeviceRegisteredAsync(currentSettings.ComputerRole);
+                    registrationNote = regRes.Success
+                        ? $" Device enrolled as '{regRes.Data}'."
+                        : $" (Workstation registration pending: {regRes.Error})";
+                }
+                else
+                {
+                    registrationNote = " Sign in to Developer Cloud Auth below and click 'Register This PC' to enroll device key.";
+                }
+            }
+            if (_capabilityService != null)
+            {
+                await _capabilityService.RefreshAsync();
+            }
 
             // Dynamically queue all historical data under the new Station ID so they sync immediately
             await _syncEngine.QueueAllHistoricalRecordsForStationAsync(normalizedStationId);
 
             IsConfigLocked = true;
-            ConfigStatusMessage = "✅ Cloud settings saved and locked!";
-            
+            ConfigStatusMessage = $"✅ Cloud settings saved (DPAPI protected) and locked!{registrationNote}";
+
             await _syncEngine.ForceSyncAsync();
+            await LoadStationDevicesAsync();
         }
         catch (Exception ex)
         {
@@ -754,9 +967,11 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
             TableCounts.Add(new TableCountDto { TableName = "AgsNozzleReadings", Count = await context.AgsNozzleReadings.CountAsync() });
             TableCounts.Add(new TableCountDto { TableName = "AgsTankStocks", Count = await context.AgsTankStocks.CountAsync() });
             TableCounts.Add(new TableCountDto { TableName = "AgsDailySummaries", Count = await context.AgsDailySummaries.CountAsync() });
-            TableCounts.Add(new TableCountDto { TableName = "SyncChangeLogs (Pending)", Count = await context.SyncChangeLogs.CountAsync(l => !l.IsSynced) });
+            TableCounts.Add(new TableCountDto { TableName = "SyncChangeLogs (Pending)", Count = await context.SyncChangeLogs.CountAsync(l => !l.IsSynced && !l.NeedsReview) });
+            TableCounts.Add(new TableCountDto { TableName = "SyncChangeLogs (NeedsReview)", Count = await context.SyncChangeLogs.CountAsync(l => !l.IsSynced && l.NeedsReview) });
             TableCounts.Add(new TableCountDto { TableName = "SyncChangeLogs (Total)", Count = await context.SyncChangeLogs.CountAsync() });
 
+            await LoadNeedsReviewSyncLogsAsync();
             DiagnosticsMessage = "✅ Database counts updated successfully.";
             LoadSyncLogs();
         }
@@ -764,6 +979,87 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
         {
             DiagnosticsMessage = $"❌ Diagnostics query failed: {ex.Message}";
         }
+    }
+
+    [RelayCommand]
+    public async Task LoadNeedsReviewSyncLogsAsync()
+    {
+        try
+        {
+            var reviewLogs = await _syncEngine.GetNeedsReviewLogsAsync();
+            NeedsReviewSyncLogs.Clear();
+            foreach (var l in reviewLogs)
+            {
+                NeedsReviewSyncLogs.Add(new SyncReviewItemVm
+                {
+                    Id = l.Id,
+                    TableName = l.TableName,
+                    RecordId = l.RecordId,
+                    Operation = l.Operation,
+                    SyncGuid = l.RecordGuid ?? l.SyncGuid ?? "",
+                    CreatedAt = l.CreatedAt,
+                    ReviewReason = l.ReviewReason ?? "Differs from remote"
+                });
+            }
+            NeedsReviewSyncCount = NeedsReviewSyncLogs.Count;
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsMessage = $"❌ Failed to load sync review items: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
+    private async Task DryRunStalePendingLogsAsync()
+    {
+        DiagnosticsMessage = "⏳ Running read-only dry-run comparison of pending SyncChangeLogs vs Supabase...";
+        try
+        {
+            var report = await _syncEngine.ReconcileStalePendingLogsAsync(dryRun: true);
+            SyncReviewSummaryText =
+                $"DRY-RUN RESULT ({report.TotalPendingExamined} pending examined, 0 modified): " +
+                $"Cleared(Identical)={report.ClearedCount}, MissingBoth={report.MissingBothSidesCount}, " +
+                $"RemoteTombstone={report.RemoteTombstoneCount}, KeepDelete={report.KeptDeletePushCount}, " +
+                $"NeedsReview(Differs)={report.NeedsReviewCount}, StillPendingNew={report.StillPendingPushCount}.";
+            DiagnosticsMessage = "✅ Dry-run stale pending log scan complete.";
+            await LoadNeedsReviewSyncLogsAsync();
+        }
+        catch (Exception ex)
+        {
+            DiagnosticsMessage = $"❌ Dry-run scan failed: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
+    private async Task ResolveSyncReviewKeepRemoteAsync(SyncReviewItemVm? item)
+    {
+        if (item == null) return;
+        var confirm = MessageBox.Show(
+            $"Replace local {item.TableName} #{item.RecordId} with remote Supabase values and clear pending log #{item.Id}?\n\nReason: {item.ReviewReason}",
+            "Confirm Keep Remote",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Question);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        var (ok, msg) = await _syncEngine.ResolveReviewLogKeepRemoteAsync(item.Id);
+        DiagnosticsMessage = ok ? $"✅ {msg}" : $"❌ {msg}";
+        await LoadDiagnosticsAsync();
+    }
+
+    [RelayCommand]
+    private async Task ResolveSyncReviewKeepLocalAsync(SyncReviewItemVm? item)
+    {
+        if (item == null) return;
+        var confirm = MessageBox.Show(
+            $"Push local {item.TableName} #{item.RecordId} values to overwrite remote Supabase row for log #{item.Id}?\n\nReason: {item.ReviewReason}",
+            "Confirm Keep Local",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (confirm != MessageBoxResult.Yes) return;
+
+        var (ok, msg) = await _syncEngine.ResolveReviewLogKeepLocalAsync(item.Id);
+        DiagnosticsMessage = ok ? $"✅ {msg}" : $"❌ {msg}";
+        await LoadDiagnosticsAsync();
     }
 
     [RelayCommand]
@@ -991,6 +1287,8 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
         DuplicateExpenseGroups.Clear();
         DuplicateRepaymentGroups.Clear();
         OrphanRecords.Clear();
+        MismatchedSlavePrimaries.Clear();
+        DuplicateShiftDsmGroups.Clear();
 
         try
         {
@@ -1003,7 +1301,9 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
             IntegrityRepaymentDuplicates = report.DuplicateRepayments;
             IntegrityOrphans = report.OrphanRecords;
             IntegrityBrokenFks = report.BrokenForeignKeys;
-            IntegrityHasIssues = report.HasIssues;
+            IntegritySlavePrimaryMismatches = report.MismatchedSlavePrimaries.Count;
+            IntegrityShiftDsmDuplicateGroups = report.DuplicateShiftDsmGroups.Count;
+            IntegrityHasIssues = report.HasIssues || IntegritySlavePrimaryMismatches > 0 || IntegrityShiftDsmDuplicateGroups > 0;
             IntegrityScanTimestamp = $"Last scanned: {report.ScannedAt:dd MMM yyyy  hh:mm tt}";
 
             foreach (var g in report.DsmEntryGroups)
@@ -1041,9 +1341,16 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
             foreach (var o in report.Orphans)
                 OrphanRecords.Add(o);
 
-            IntegrityScanMessage = report.HasIssues
+            foreach (var m in report.MismatchedSlavePrimaries)
+                MismatchedSlavePrimaries.Add(m);
+
+            foreach (var g in report.DuplicateShiftDsmGroups)
+                DuplicateShiftDsmGroups.Add(g);
+
+            IntegrityScanMessage = (report.HasIssues || IntegritySlavePrimaryMismatches > 0 || IntegrityShiftDsmDuplicateGroups > 0)
                 ? $"⚠️  Issues found — {report.DuplicateDsmEntries} duplicate DSM entries, " +
-                  $"{report.DuplicateDebitEntries} duplicate debits, {report.DuplicateExpenses} duplicate expenses, {report.OrphanRecords} orphans."
+                  $"{report.DuplicateDebitEntries} duplicate debits, {report.DuplicateExpenses} duplicate expenses, {report.OrphanRecords} orphans, " +
+                  $"{IntegritySlavePrimaryMismatches} slave/primary mismatches, {IntegrityShiftDsmDuplicateGroups} duplicate (Shift,DSM,Pump) groups."
                 : "✅ No integrity issues found. Database is clean.";
         }
         catch (Exception ex)
@@ -1055,6 +1362,697 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
         {
             IsRunningIntegrityScan = false;
         }
+    }
+
+    [RelayCommand]
+    public async Task FindDuplicateChildRowsAsync()
+    {
+        IsRunningIntegrityScan = true;
+        IntegrityScanMessage = "⏳ Scanning all debtors & child tables for duplicate child rows...";
+        ChildDuplicateDebtorSummaries.Clear();
+        ChildDuplicateRows.Clear();
+
+        try
+        {
+            var scan = await _inspectionService.FindDuplicateChildRowsAsync();
+            foreach (var s in scan.DebtorSummaries)
+                ChildDuplicateDebtorSummaries.Add(s);
+
+            void AddRows(IEnumerable<ChildDuplicateRowDetail> details)
+            {
+                foreach (var d in details)
+                    ChildDuplicateRows.Add(ChildDuplicateRowVm.FromModel(d));
+            }
+
+            AddRows(scan.DebitGroups.SelectMany(g => g.DuplicateDetails));
+            AddRows(scan.CashDenomGroups.SelectMany(g => g.DuplicateDetails));
+            AddRows(scan.PaymentCollectionGroups.SelectMany(g => g.DuplicateDetails));
+            AddRows(scan.ExpenseGroups.SelectMany(g => g.DuplicateDetails));
+            AddRows(scan.PersonalDebtorGroups.SelectMany(g => g.DuplicateDetails));
+
+            IntegrityChildDuplicateDebtorSummariesCount = ChildDuplicateDebtorSummaries.Count;
+            IntegrityChildDuplicateRowsCount = ChildDuplicateRows.Count;
+            IntegrityScanTimestamp = $"Last child scan: {scan.ScannedAt:dd MMM yyyy  hh:mm tt}";
+
+            IntegrityScanMessage = ChildDuplicateRows.Count > 0
+                ? $"⚠️ Found {ChildDuplicateRows.Count} duplicate child row(s) across {ChildDuplicateDebtorSummaries.Count} debtor(s) and child tables. Select rows explicitly to delete."
+                : "✅ No duplicate child rows found across debtors, cash, payments, expenses, or personal debtors.";
+        }
+        catch (Exception ex)
+        {
+            Log.ForContext<DeveloperMainWindowViewModel>().Error(ex, "FindDuplicateChildRowsAsync failed");
+            IntegrityScanMessage = $"❌ Child scan failed: {ex.Message}";
+        }
+        finally
+        {
+            IsRunningIntegrityScan = false;
+        }
+    }
+
+    [RelayCommand]
+    private async Task DeleteSelectedChildDuplicateRowsAsync()
+    {
+        var selected = ChildDuplicateRows.Where(r => r.IsSelected).ToList();
+        if (selected.Count == 0)
+        {
+            MessageBox.Show("Select at least one specific child duplicate row first.", "Nothing Selected", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var rowLines = string.Join("\n", selected.Take(15).Select(r =>
+            $"• [{r.TableName}] #{r.EntityId} | {r.PrimaryLabel} | ₹{r.Amount:N2} | GUID={r.SyncGuid} | {r.Notes}"));
+        if (selected.Count > 15)
+            rowLines += $"\n... and {selected.Count - 15} more row(s).";
+
+        var confirm = MessageBox.Show(
+            $"CONFIRM DELETE OF {selected.Count} SELECTED CHILD ROW(S):\n\n" +
+            $"{rowLines}\n\n" +
+            $"Total Extra Amount: ₹{selected.Sum(r => r.Amount):N2}\n\n" +
+            "Deletions run through EF Core and emit sync tombstones so other workstations will not resurrect these rows.\n" +
+            "Proceed?",
+            "Confirm Delete Selected Child Duplicate Rows",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+
+        if (confirm != MessageBoxResult.Yes) return;
+
+        var results = new List<string>();
+        var errors = new List<string>();
+
+        async Task DeleteGroupAsync(string tableName, Func<List<int>, Task<FuelPro.Core.Common.Result<string>>> executor)
+        {
+            var ids = selected.Where(r => r.TableName == tableName).Select(r => r.EntityId).Distinct().ToList();
+            if (ids.Count == 0) return;
+            var res = await executor(ids);
+            if (res.Success && res.Data != null) results.Add(res.Data);
+            else if (!res.Success) errors.Add($"{tableName}: {res.Error}");
+        }
+
+        await DeleteGroupAsync("DebitEntries", _resolutionService.DeleteDuplicateDebitEntriesAsync);
+        await DeleteGroupAsync("CashDenominations", _resolutionService.DeleteDuplicateCashDenominationsAsync);
+        await DeleteGroupAsync("PaymentCollections", _resolutionService.DeleteDuplicatePaymentCollectionsAsync);
+        await DeleteGroupAsync("Expenses", _resolutionService.DeleteDuplicateExpensesAsync);
+        await DeleteGroupAsync("DsmPersonalDebtors", _resolutionService.DeleteDuplicatePersonalDebtorsAsync);
+
+        await FindDuplicateChildRowsAsync();
+        if (errors.Count > 0)
+            MessageBox.Show(string.Join("\n", errors), "Partial Delete Errors", MessageBoxButton.OK, MessageBoxImage.Error);
+        if (results.Count > 0)
+            IntegrityScanMessage = "✅ " + string.Join(" | ", results);
+    }
+
+    // ── DSM Historical Integrity Scanner & Repair Utility Commands ───────────
+
+    [RelayCommand]
+    public async Task ScanHistoricalIntegrityAllAsync()
+    {
+        await RunHistoricalIntegrityScanAsync(useDateFilter: false);
+    }
+
+    [RelayCommand]
+    public async Task ScanHistoricalIntegrityFilteredAsync()
+    {
+        await RunHistoricalIntegrityScanAsync(useDateFilter: true);
+    }
+
+    private async Task RunHistoricalIntegrityScanAsync(bool useDateFilter)
+    {
+        if (_historicalIntegrityService == null)
+        {
+            HistoricalScanStatusMessage = "❌ Historical integrity service is unavailable.";
+            return;
+        }
+
+        IsRunningHistoricalScan = true;
+        HistoricalScanStatusMessage = "⏳ Running read-only dry-run integrity scan across historical DSM entries...";
+        HistoricalIntegrityFindings.Clear();
+        SelectedHistoricalFinding = null;
+        SelectedHistoricalRepairsCount = 0;
+
+        try
+        {
+            DateTime? from = useDateFilter ? HistoricalScanFromDate : null;
+            DateTime? to = useDateFilter ? HistoricalScanToDate : null;
+            var res = await _historicalIntegrityService.ScanHistoricalEntriesAsync(from, to);
+            if (!res.Success || res.Data == null)
+            {
+                HistoricalScanStatusMessage = $"❌ Historical scan failed: {res.Error}";
+                return;
+            }
+
+            _lastHistoricalScanResult = res.Data;
+            _allHistoricalFindings.Clear();
+            foreach (var f in res.Data.Findings)
+            {
+                _allHistoricalFindings.Add(new HistoricalIntegrityFindingVm(f, RefreshSelectedHistoricalRepairCount));
+            }
+
+            RefreshHistoricalSummaryCounters();
+            ApplyHistoricalFilter();
+
+            if (HistoricalIntegrityFindings.Count > 0)
+            {
+                SelectedHistoricalFinding = HistoricalIntegrityFindings[0];
+            }
+
+            HistoricalScanStatusMessage = res.Data.TotalFindings > 0
+                ? $"[DRY-RUN] Scanned {res.Data.TotalEntriesScanned} entries across {res.Data.TotalShiftsScanned} shifts: found {res.Data.TotalFindings} issue(s) (Auto Safe: {HistoricalSafeRepairCount}, Manual Selectable: {HistoricalManualReviewCount}). Check any rows to repair and click Apply."
+                : $"[DRY-RUN] ✅ Scanned {res.Data.TotalEntriesScanned} entries across {res.Data.TotalShiftsScanned} shifts — no historical integrity issues found.";
+        }
+        catch (Exception ex)
+        {
+            Log.ForContext<DeveloperMainWindowViewModel>().Error(ex, "Historical integrity scan failed");
+            HistoricalScanStatusMessage = $"❌ Historical scan error: {ex.Message}";
+        }
+        finally
+        {
+            IsRunningHistoricalScan = false;
+        }
+    }
+
+    private void ApplyHistoricalFilter()
+    {
+        HistoricalIntegrityFindings.Clear();
+        IEnumerable<HistoricalIntegrityFindingVm> query = _allHistoricalFindings;
+        query = SelectedHistoricalFilter switch
+        {
+            "Safe Automatic Repairs" => query.Where(f => f.IsSafeForAutoRepair && f.Model.ReviewStatus != ManualReviewStatus.RepairApplied),
+            "Manual Review Findings" => query.Where(f => !f.IsSafeForAutoRepair && f.Model.ReviewStatus != ManualReviewStatus.RepairApplied),
+            "Applied Repairs" => query.Where(f => f.Model.ReviewStatus == ManualReviewStatus.RepairApplied),
+            _ => query
+        };
+        foreach (var item in query)
+            HistoricalIntegrityFindings.Add(item);
+
+        if (SelectedHistoricalFinding == null || !HistoricalIntegrityFindings.Contains(SelectedHistoricalFinding))
+        {
+            SelectedHistoricalFinding = HistoricalIntegrityFindings.FirstOrDefault();
+        }
+    }
+
+    private void RefreshHistoricalSummaryCounters()
+    {
+        HistoricalTotalScanned = _lastHistoricalScanResult?.TotalEntriesScanned ?? 0;
+        HistoricalTotalFindings = _allHistoricalFindings.Count;
+        HistoricalSafeRepairCount = _allHistoricalFindings.Count(f => f.IsSafeForAutoRepair && f.Model.ReviewStatus != ManualReviewStatus.RepairApplied);
+        HistoricalManualReviewCount = _allHistoricalFindings.Count(f => f.Model.IsManualReviewOnly);
+        HistoricalPendingReviewCount = _allHistoricalFindings.Count(f => f.Model.IsManualReviewOnly && f.Model.ReviewStatus == ManualReviewStatus.PendingReview);
+        HistoricalManuallyApprovedCount = _allHistoricalFindings.Count(f => f.IsManuallyApproved);
+        HistoricalAppliedCount = _allHistoricalFindings.Count(f => f.Model.ReviewStatus == ManualReviewStatus.RepairApplied);
+        HistoricalUnresolvedCount = _allHistoricalFindings.Count(f => f.Model.ReviewStatus != ManualReviewStatus.RepairApplied && f.Model.ReviewStatus != ManualReviewStatus.ReviewedNoChange);
+    }
+
+    private void LoadManualReviewWorkspaceForSelected(HistoricalIntegrityFindingVm? vm)
+    {
+        AvailableManualActionsForSelected.Clear();
+        CandidateParentOptionsForSelected.Clear();
+        EditableNozzleRowsForSelected.Clear();
+        ManualSecondaryFinancialConfirmed = false;
+        ManualClearConnectedPump = false;
+
+        if (vm == null)
+        {
+            ManualReviewReason = "";
+            ManualEvidenceReference = "";
+            ManualProposedPreviewText = "";
+            SelectedManualRepairAction = null;
+            SelectedCandidateParent = null;
+            return;
+        }
+
+        var m = vm.Model;
+        foreach (var act in vm.AvailableDirectActions)
+            AvailableManualActionsForSelected.Add(act);
+        foreach (var cp in m.CandidateParentEntries)
+            CandidateParentOptionsForSelected.Add(cp);
+
+        foreach (var row in vm.EditableNozzleRows)
+            EditableNozzleRowsForSelected.Add(row);
+
+        SelectedManualRepairAction = vm.SelectedDirectAction;
+        SelectedCandidateParent = vm.SelectedDirectParent;
+        ManualClearConnectedPump = vm.ClearConnectedPumpWithRepair;
+
+        if (m.ManualApproval != null && !string.IsNullOrWhiteSpace(m.ManualApproval.ReviewedBy))
+            ManualReviewerName = m.ManualApproval.ReviewedBy;
+
+        UpdateManualProposedPreview();
+    }
+
+    private ManualRepairOverrideSpec BuildOverrideSpecFromWorkspace(HistoricalIntegrityFindingVm vm)
+    {
+        var act = SelectedManualRepairAction ?? HistoricalRepairAction.NoneManualReview;
+        var spec = new ManualRepairOverrideSpec
+        {
+            ApprovedAction = act,
+            VerifiedParentEntryId = SelectedCandidateParent?.DsmEntryId,
+            VerifiedParentRemoteGuid = SelectedCandidateParent?.RemoteGuid,
+            VerifiedNozzleReadingIdsToDelete = EditableNozzleRowsForSelected
+                .Where(r => r.IsMarkedForDeletion)
+                .Select(r => r.NozzleReadingId)
+                .ToList(),
+            UpdateConnectedPumpMetadata = ManualClearConnectedPump || act == HistoricalRepairAction.DeleteForeignNozzleReadingsAndClearStaleConnectedPump || act == HistoricalRepairAction.ClearStaleConnectedPumpMetadata,
+            VerifiedConnectedPumpId = (ManualClearConnectedPump || act == HistoricalRepairAction.DeleteForeignNozzleReadingsAndClearStaleConnectedPump || act == HistoricalRepairAction.ClearStaleConnectedPumpMetadata)
+                ? null
+                : vm.Model.StoredConnectedPumpId,
+            VerifiedConnectedPumpIdsJson = (ManualClearConnectedPump || act == HistoricalRepairAction.DeleteForeignNozzleReadingsAndClearStaleConnectedPump || act == HistoricalRepairAction.ClearStaleConnectedPumpMetadata)
+                ? null
+                : vm.Model.StoredConnectedPumpIdsJson,
+            SecondaryFinancialConfirmation = ManualSecondaryFinancialConfirmed
+        };
+
+        if (act == HistoricalRepairAction.ReplaceOrEditVerifiedNozzleReadings)
+        {
+            spec.VerifiedNozzleReplacements = EditableNozzleRowsForSelected
+                .Where(r => r.HasModifiedMeterValues && !r.IsMarkedForDeletion)
+                .Select(r => new VerifiedNozzleReplacementSpec
+                {
+                    NozzleReadingId = r.NozzleReadingId,
+                    NozzleNumber = r.NozzleNumber,
+                    OpeningReading = r.EditOpeningReading,
+                    ClosingReading = r.EditClosingReading,
+                    Rate = r.EditRate
+                })
+                .ToList();
+        }
+
+        return spec;
+    }
+
+    private void UpdateManualProposedPreview()
+    {
+        if (SelectedHistoricalFinding == null)
+        {
+            ManualProposedPreviewText = "";
+            return;
+        }
+
+        var m = SelectedHistoricalFinding.Model;
+        var act = SelectedManualRepairAction ?? HistoricalRepairAction.NoneManualReview;
+        var sb = new System.Text.StringBuilder();
+        sb.AppendLine($"Entry #{m.DsmEntryId} (GUID: {m.RemoteGuid ?? "local"}) | {m.ShiftLabel} | {m.DsmName} | Pump {m.PrimaryPumpId}");
+        sb.AppendLine($"Selected Verified Action: {act}");
+
+        switch (act)
+        {
+            case HistoricalRepairAction.RelinkSlaveToVerifiedPrimary:
+            case HistoricalRepairAction.RelinkSelfReferencingSlave:
+                sb.AppendLine($"Before: ReconciledToPumpId = {m.ReconciledToPumpId?.ToString() ?? "NULL"} (GUID: {m.ReconciledToPumpGuid ?? "none"})");
+                sb.AppendLine(SelectedCandidateParent != null
+                    ? $"After:  ReconciledToPumpId = #{SelectedCandidateParent.DsmEntryId} (Pump {SelectedCandidateParent.PumpId}, {SelectedCandidateParent.DsmName}, GUID: {SelectedCandidateParent.RemoteGuid ?? "pending-sync-guid"})"
+                    : "After:  <Select a verified candidate primary parent above>");
+                break;
+
+            case HistoricalRepairAction.UnlinkSlaveToStandalone:
+                sb.AppendLine($"Before: ReconciledToPumpId = {m.ReconciledToPumpId?.ToString() ?? "NULL"} (GUID: {m.ReconciledToPumpGuid ?? "none"})");
+                sb.AppendLine("After:  ReconciledToPumpId = NULL, ReconciledToPumpGuid = NULL (genuine nozzle readings preserved)");
+                break;
+
+            case HistoricalRepairAction.DeleteVerifiedSlaveEntry:
+                sb.AppendLine($"Before: Slave DsmEntry #{m.DsmEntryId} with {m.ActualNozzles.Count} NozzleReading(s)");
+                sb.AppendLine($"After:  Sync-safe tombstone + DELETE of DsmEntry #{m.DsmEntryId} and child NozzleReadings [{string.Join(", ", m.ActualNozzles.Select(n => n.NozzleReadingId))}]");
+                break;
+
+            case HistoricalRepairAction.RecalculateStoredFinancialHeader:
+                sb.AppendLine($"Before: GrossSales = ₹{m.StoredHeaderGrossSales:N2} | TotalCollection = ₹{m.StoredHeaderTotalCollection:N2} | Mismatch = ₹{m.StoredHeaderMismatch:N2}");
+                sb.AppendLine($"After:  GrossSales = ₹{(m.ExpectedSummaryGrossSales ?? 0m):N2} | TotalCollection = ₹{m.StoredHeaderTotalCollection:N2} (PRESERVED) | Mismatch = ₹{(m.ExpectedSummaryMismatch ?? 0m):N2}");
+                break;
+
+            default:
+                var delIds = EditableNozzleRowsForSelected.Where(r => r.IsMarkedForDeletion).Select(r => $"{r.NozzleReadingId}(N{r.NozzleNumber})").ToList();
+                var modRows = EditableNozzleRowsForSelected.Where(r => r.HasModifiedMeterValues && !r.IsMarkedForDeletion).ToList();
+                sb.AppendLine($"Nozzles to Delete (Tombstone): {(delIds.Count > 0 ? string.Join(", ", delIds) : "None")}");
+                sb.AppendLine($"Nozzles Modified: {(modRows.Count > 0 ? string.Join("; ", modRows.Select(r => $"#{r.NozzleReadingId} N{r.NozzleNumber}: {r.EditOpeningReading:N2}->{r.EditClosingReading:N2} @ {r.EditRate:N2} = ₹{r.PreviewAmount:N2}")) : "None")}");
+                sb.AppendLine($"TotalCollection preserved unchanged: ₹{m.StoredHeaderTotalCollection:N2}");
+                break;
+        }
+
+        if (m.ManualApproval?.StaleInvalidationNote is string stale && !string.IsNullOrWhiteSpace(stale))
+            sb.AppendLine($"⚠ {stale}");
+
+        ManualProposedPreviewText = sb.ToString().TrimEnd();
+    }
+
+    [RelayCommand]
+    public void InspectHistoricalFinding(HistoricalIntegrityFindingVm? item)
+    {
+        if (item == null) return;
+        SelectedHistoricalFinding = item;
+        HistoricalScanStatusMessage = $"🔎 Inspecting Entry #{item.DsmEntryId} ({item.CategoryLabel} | {item.ManualReviewStatusLabel}). Review evidence below and click 'Approve Verified Repair' before selecting it for execution.";
+    }
+
+    [RelayCommand]
+    public async Task ReviewFindingAsync()
+    {
+        if (_historicalIntegrityService == null || SelectedHistoricalFinding == null) return;
+        var res = await _historicalIntegrityService.SaveManualReviewDecisionAsync(
+            SelectedHistoricalFinding.Model,
+            ManualReviewStatus.PendingReview,
+            ManualReviewerName,
+            ManualReviewReason,
+            ManualEvidenceReference,
+            overrideSpec: null,
+            markReviewedOnly: true);
+
+        if (!res.Success)
+        {
+            MessageBox.Show($"Could not record review inspection:\n{res.Error}", "Review Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        SelectedHistoricalFinding.NotifyReviewStateChanged();
+        RefreshHistoricalSummaryCounters();
+        HistoricalScanStatusMessage = $"👁 Marked Entry #{SelectedHistoricalFinding.DsmEntryId} as Reviewed (no repair approved yet — remains unselectable).";
+    }
+
+    [RelayCommand]
+    public async Task ApproveVerifiedRepairAsync()
+    {
+        if (_historicalIntegrityService == null || SelectedHistoricalFinding == null) return;
+        var vm = SelectedHistoricalFinding;
+        var spec = BuildOverrideSpecFromWorkspace(vm);
+
+        if (spec.ApprovedAction == HistoricalRepairAction.NoneManualReview)
+        {
+            MessageBox.Show("Select a specific repair action first.", "Action Required", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        bool financiallySignificant =
+            spec.ApprovedAction == HistoricalRepairAction.RecalculateStoredFinancialHeader ||
+            spec.ApprovedAction == HistoricalRepairAction.DeleteVerifiedSlaveEntry ||
+            spec.ApprovedAction == HistoricalRepairAction.ReplaceOrEditVerifiedNozzleReadings;
+
+        var firstConfirm = MessageBox.Show(
+            $"CONFIRM VERIFYING MANUAL REPAIR FOR ENTRY #{vm.DsmEntryId}:\n\n" +
+            $"{ManualProposedPreviewText}\n\n" +
+            $"Reviewer: {ManualReviewerName}\n" +
+            $"Reason: {ManualReviewReason}\n" +
+            $"Evidence: {ManualEvidenceReference}\n\n" +
+            "This records local approval only; nothing will mutate until you apply selected repairs.",
+            "Confirm Manual Repair Verification",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+        if (firstConfirm != MessageBoxResult.Yes) return;
+
+        if (financiallySignificant)
+        {
+            var secondConfirm = MessageBox.Show(
+                $"SECONDARY FINANCIAL CONFIRMATION REQUIRED\n\n" +
+                $"Action '{spec.ApprovedAction}' affects financial headers or meter readings on Entry #{vm.DsmEntryId}.\n" +
+                $"TotalCollection (₹{vm.Model.StoredHeaderTotalCollection:N2}), CashDenominations, PaymentCollections, and ApprovalAudits will NOT be altered.\n\n" +
+                "Proceed with second financial confirmation?",
+                "Secondary Financial Confirmation",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Exclamation);
+            if (secondConfirm != MessageBoxResult.Yes) return;
+            spec.SecondaryFinancialConfirmation = true;
+            ManualSecondaryFinancialConfirmed = true;
+        }
+
+        var res = await _historicalIntegrityService.SaveManualReviewDecisionAsync(
+            vm.Model,
+            ManualReviewStatus.ReviewedRepairApproved,
+            ManualReviewerName,
+            ManualReviewReason,
+            ManualEvidenceReference,
+            overrideSpec: spec,
+            markReviewedOnly: false);
+
+        if (!res.Success)
+        {
+            MessageBox.Show($"Verified repair approval rejected:\n{res.Error}", "Approval Rejected", MessageBoxButton.OK, MessageBoxImage.Error);
+            return;
+        }
+
+        vm.NotifyReviewStateChanged();
+        RefreshHistoricalSummaryCounters();
+        ApplyHistoricalFilter();
+        HistoricalScanStatusMessage = $"✅ Manually approved '{spec.ApprovedAction}' for Entry #{vm.DsmEntryId}. You can now select it for repair execution.";
+    }
+
+    [RelayCommand]
+    public async Task MarkNoChangeRequiredAsync()
+    {
+        if (_historicalIntegrityService == null || SelectedHistoricalFinding == null) return;
+        var res = await _historicalIntegrityService.SaveManualReviewDecisionAsync(
+            SelectedHistoricalFinding.Model,
+            ManualReviewStatus.ReviewedNoChange,
+            ManualReviewerName,
+            string.IsNullOrWhiteSpace(ManualReviewReason) ? "Reviewed: no change required." : ManualReviewReason,
+            ManualEvidenceReference);
+
+        if (!res.Success)
+        {
+            MessageBox.Show($"Could not update status:\n{res.Error}", "Review Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        SelectedHistoricalFinding.IsSelected = false;
+        SelectedHistoricalFinding.NotifyReviewStateChanged();
+        RefreshHistoricalSummaryCounters();
+        RefreshSelectedHistoricalRepairCount();
+        ApplyHistoricalFilter();
+        HistoricalScanStatusMessage = $"Marked Entry #{SelectedHistoricalFinding.DsmEntryId} as ReviewedNoChange (unselectable).";
+    }
+
+    [RelayCommand]
+    public async Task RequestMoreEvidenceAsync()
+    {
+        if (_historicalIntegrityService == null || SelectedHistoricalFinding == null) return;
+        var res = await _historicalIntegrityService.SaveManualReviewDecisionAsync(
+            SelectedHistoricalFinding.Model,
+            ManualReviewStatus.NeedsMoreEvidence,
+            ManualReviewerName,
+            string.IsNullOrWhiteSpace(ManualReviewReason) ? "Pending physical slip or external verification." : ManualReviewReason,
+            ManualEvidenceReference);
+
+        if (!res.Success)
+        {
+            MessageBox.Show($"Could not update status:\n{res.Error}", "Review Failed", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        SelectedHistoricalFinding.IsSelected = false;
+        SelectedHistoricalFinding.NotifyReviewStateChanged();
+        RefreshHistoricalSummaryCounters();
+        RefreshSelectedHistoricalRepairCount();
+        ApplyHistoricalFilter();
+        HistoricalScanStatusMessage = $"Marked Entry #{SelectedHistoricalFinding.DsmEntryId} as NeedsMoreEvidence (unselectable).";
+    }
+
+    [RelayCommand]
+    public void SelectAllSafeHistoricalRepairs()
+    {
+        foreach (var item in _allHistoricalFindings)
+        {
+            if (item.IsSafeForAutoRepair && item.CanSelectForRepair)
+                item.IsSelected = true;
+        }
+        RefreshSelectedHistoricalRepairCount();
+    }
+
+    [RelayCommand]
+    public void SelectAllManuallyApprovedRepairs()
+    {
+        foreach (var item in _allHistoricalFindings)
+        {
+            if (item.IsManuallyApproved && item.CanSelectForRepair)
+                item.IsSelected = true;
+        }
+        RefreshSelectedHistoricalRepairCount();
+    }
+
+    [RelayCommand]
+    public void SelectAllHistoricalFindings()
+    {
+        foreach (var item in _allHistoricalFindings)
+        {
+            if (item.CanSelectForRepair)
+                item.IsSelected = true;
+        }
+        RefreshSelectedHistoricalRepairCount();
+    }
+
+    [RelayCommand]
+    public void ClearHistoricalRepairSelection()
+    {
+        foreach (var item in _allHistoricalFindings)
+            item.IsSelected = false;
+        RefreshSelectedHistoricalRepairCount();
+    }
+
+    private void RefreshSelectedHistoricalRepairCount()
+    {
+        SelectedAutoRepairsCount = _allHistoricalFindings.Count(f => f.IsSelected && f.IsSafeForAutoRepair && f.CanSelectForRepair);
+        SelectedManualRepairsCount = _allHistoricalFindings.Count(f => f.IsSelected && !f.IsSafeForAutoRepair && f.CanSelectForRepair);
+        SelectedHistoricalRepairsCount = SelectedAutoRepairsCount + SelectedManualRepairsCount;
+        OnPropertyChanged(nameof(HistoricalApplyButtonText));
+    }
+
+    [RelayCommand]
+    public async Task ApplySelectedHistoricalRepairsAsync()
+    {
+        if (_historicalIntegrityService == null) return;
+
+        var selectedVms = _allHistoricalFindings
+            .Where(f => f.IsSelected && f.CanSelectForRepair)
+            .ToList();
+
+        if (selectedVms.Count == 0)
+        {
+            MessageBox.Show("Check at least one row to repair first.", "Nothing Selected", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        // Attach each manually selected row's chosen action/override directly
+        foreach (var vm in selectedVms)
+        {
+            vm.Model.DirectUserOverride = !vm.IsSafeForAutoRepair ? vm.BuildDirectUserOverride() : null;
+        }
+        var selected = selectedVms.Select(f => f.Model).ToList();
+
+        int autoCount = selectedVms.Count(f => f.IsSafeForAutoRepair);
+        int manualCount = selectedVms.Count(f => !f.IsSafeForAutoRepair);
+
+        var previewLines = string.Join("\n", selectedVms.Take(15).Select(vm =>
+        {
+            var f = vm.Model;
+            var tag = vm.IsSafeForAutoRepair ? "[AUTO]" : "[MANUAL]";
+            var summary = vm.IsSafeForAutoRepair ? f.ProposedChanges : vm.DirectActionSummary;
+            return $"• {tag} Entry #{f.DsmEntryId} | {f.ShiftLabel} | {f.DsmName} | {summary}";
+        }));
+        if (selected.Count > 15)
+            previewLines += $"\n... and {selected.Count - 15} more finding(s).";
+
+        var confirm = MessageBox.Show(
+            $"CONFIRM APPLYING {selected.Count} HISTORICAL REPAIR(S)\n" +
+            $"({autoCount} Automatic Safe, {manualCount} Manually Verified & Approved):\n\n" +
+            $"{previewLines}\n\n" +
+            "Safety Guarantees:\n" +
+            "• Automatic SQLite backup created BEFORE changes.\n" +
+            "• Live state fingerprints revalidated inside atomic transaction (stale approvals rejected).\n" +
+            "• TotalCollection, CashDenominations, and ApprovalAudits preserved.\n" +
+            "• Sync tombstones and ChangeLogs propagate repairs across computers.\n" +
+            "• Immutable JSON audit log will be saved.\n\n" +
+            "Proceed with repair?",
+            "Confirm Historical DSM Repairs",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+
+        if (confirm != MessageBoxResult.Yes) return;
+
+        IsRunningHistoricalScan = true;
+        try
+        {
+            var repairRes = await _historicalIntegrityService.ApplyRepairsAsync(selected, dryRun: false);
+            if (!repairRes.Success || repairRes.Data == null)
+            {
+                MessageBox.Show($"Repair failed (transaction rolled back cleanly):\n{repairRes.Error}", "Repair Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            _lastHistoricalRepairResult = repairRes.Data;
+            LastHistoricalRepairBackupPath = repairRes.Data.BackupFilePath ?? "";
+            LastHistoricalRepairAuditPath = repairRes.Data.AuditLogFilePath ?? "";
+
+            MessageBox.Show(
+                $"Applied {repairRes.Data.AppliedCount} repair(s) " +
+                $"(Auto: {repairRes.Data.AutomaticAppliedCount}, Manual: {repairRes.Data.ManuallyApprovedAppliedCount}).\n" +
+                $"Skipped/Already Repaired: {repairRes.Data.SkippedOrAlreadyRepairedCount}\n" +
+                $"Blocked Unapproved: {repairRes.Data.BlockedAmbiguousCount}\n" +
+                $"Rejected Stale Approvals: {repairRes.Data.RejectedStaleApprovalCount}\n\n" +
+                $"Backup: {repairRes.Data.BackupFilePath}\n" +
+                $"Audit Log: {repairRes.Data.AuditLogFilePath}",
+                "Historical Repair Complete",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+
+            FuelPro.Core.Services.DsmEntryService.RaiseDsmEntryChanged();
+            await RunHistoricalIntegrityScanAsync(useDateFilter: HistoricalScanFromDate.HasValue || HistoricalScanToDate.HasValue);
+        }
+        catch (Exception ex)
+        {
+            Log.ForContext<DeveloperMainWindowViewModel>().Error(ex, "ApplySelectedHistoricalRepairsAsync failed");
+            MessageBox.Show($"Unexpected error applying repairs: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            IsRunningHistoricalScan = false;
+        }
+    }
+
+    [RelayCommand]
+    public void ExportHistoricalScanJson()
+    {
+        if (_lastHistoricalScanResult == null)
+        {
+            MessageBox.Show("Run a historical integrity scan first before exporting.", "No Scan Result", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Filter = "JSON Report (*.json)|*.json",
+            FileName = $"PyroSync_Historical_Integrity_{DateTime.Now:yyyyMMdd_HHmmss}.json"
+        };
+        if (dlg.ShowDialog() != true) return;
+
+        var payload = new
+        {
+            Scan = _lastHistoricalScanResult,
+            LastRepairExecution = _lastHistoricalRepairResult
+        };
+        var json = System.Text.Json.JsonSerializer.Serialize(payload, new System.Text.Json.JsonSerializerOptions { WriteIndented = true });
+        File.WriteAllText(dlg.FileName, json);
+        HistoricalScanStatusMessage = $"✅ Exported JSON integrity report to {dlg.FileName}";
+    }
+
+    [RelayCommand]
+    public void ExportHistoricalScanCsv()
+    {
+        if (_lastHistoricalScanResult == null)
+        {
+            MessageBox.Show("Run a historical integrity scan first before exporting.", "No Scan Result", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var dlg = new Microsoft.Win32.SaveFileDialog
+        {
+            Filter = "CSV Report (*.csv)|*.csv",
+            FileName = $"PyroSync_Historical_Integrity_{DateTime.Now:yyyyMMdd_HHmmss}.csv"
+        };
+        if (dlg.ShowDialog() != true) return;
+
+        static string Esc(string? s) => "\"" + (s ?? string.Empty).Replace("\"", "\"\"") + "\"";
+        var lines = new List<string>
+        {
+            "FindingId,Date,Shift,DsmName,DsmEntryId,RemoteGuid,PrimaryPump,StoredConnected,Category,Severity,Confidence,SafeForAutoRepair,StoredGrossSales,UnscopedSummaryGross,ExpectedGrossSales,ActualNozzles,ProposedChanges,Reason"
+        };
+        foreach (var f in _lastHistoricalScanResult.Findings)
+        {
+            lines.Add(string.Join(",",
+                Esc(f.FindingId),
+                Esc(f.ShiftDate.ToString("yyyy-MM-dd")),
+                Esc(f.ShiftType),
+                Esc(f.DsmName),
+                f.DsmEntryId,
+                Esc(f.RemoteGuid),
+                f.PrimaryPumpId,
+                Esc(f.StoredConnectedLabel),
+                Esc(f.Category.ToString()),
+                Esc(f.SeverityLabel),
+                Esc(f.ConfidenceLabel),
+                f.IsSafeForAutoRepair,
+                f.StoredHeaderGrossSales.ToString("F2"),
+                f.UnscopedSummaryGrossSales.ToString("F2"),
+                f.ExpectedSummaryGrossSales?.ToString("F2") ?? "",
+                Esc(f.ActualNozzlesSummary),
+                Esc(f.ProposedChanges),
+                Esc(f.Reason)));
+        }
+        File.WriteAllLines(dlg.FileName, lines);
+        HistoricalScanStatusMessage = $"✅ Exported CSV integrity report to {dlg.FileName}";
     }
 
     [RelayCommand]
@@ -1897,6 +2895,13 @@ public partial class DeveloperMainWindowViewModel
         try
         {
             var features = await _featureToggleService.GetAllFeaturesAsync();
+            var canonicalOpening = AppFeatureSetting.GetCanonicalDefaults()
+                .FirstOrDefault(f => string.Equals(f.FeatureKey, "Operations_AllowManagerEditOpeningReadings", StringComparison.OrdinalIgnoreCase));
+            if (canonicalOpening != null
+                && !features.Any(f => string.Equals(f.FeatureKey, canonicalOpening.FeatureKey, StringComparison.OrdinalIgnoreCase)))
+            {
+                features.Add(canonicalOpening);
+            }
             void UpdateUi()
             {
                 FeatureSettings.Clear();
@@ -1985,7 +2990,10 @@ public partial class DeveloperMainWindowViewModel
             var success = await _featureToggleService.SaveFeaturesAsync(FeatureSettings);
             if (success)
             {
-                FeatureStatusMessage = "✅ Feature matrix saved successfully!";
+                bool isOnlineNow = _syncEngine?.CurrentStatus.IsConnected == true;
+                FeatureStatusMessage = isOnlineNow
+                    ? "✅ Feature matrix saved & applied! Syncing with cloud..."
+                    : "✅ Feature matrix saved locally (offline — applied immediately, will sync when online).";
                 _ = Task.Run(async () =>
                 {
                     try
@@ -2002,8 +3010,14 @@ public partial class DeveloperMainWindowViewModel
                         Log.Warning(bgEx, "Background feature sync failed for station {StationId}", StationId);
                     }
                 });
-                System.Windows.MessageBox.Show("Client feature configuration saved successfully!\nAdmin and Owner interfaces will now reflect these settings.", 
-                    "Features Saved", MessageBoxButton.OK, MessageBoxImage.Information);
+                if (!string.Equals(Environment.GetEnvironmentVariable("FUELPRO_ENV"), "TEST", StringComparison.OrdinalIgnoreCase))
+                {
+                    System.Windows.MessageBox.Show(
+                        isOnlineNow
+                            ? "Client feature configuration saved successfully!\nAdmin and Owner interfaces will now reflect these settings."
+                            : "Client feature configuration saved locally and applied immediately.\nChanges will automatically sync to Supabase once online.",
+                        "Features Saved", MessageBoxButton.OK, MessageBoxImage.Information);
+                }
             }
             else
             {
@@ -2836,9 +3850,11 @@ public partial class DeveloperMainWindowViewModel
                 var normalizedStationId = string.IsNullOrWhiteSpace(StationId) ? "" : System.Text.RegularExpressions.Regex.Replace(StationId.Trim(), @"\s+", "_").ToUpperInvariant();
                 var current = await _syncConfigService.GetSettingsAsync();
                 current.SupabaseUrl = SupabaseUrl.Trim();
-                current.SupabaseApiKey = SupabaseApiKey.Trim();
-                if (!string.IsNullOrWhiteSpace(SupabaseServiceRoleKey))
-                    current.SupabaseServiceRoleKey = SupabaseServiceRoleKey.Trim();
+                if (!SupabaseApiKey.Contains("service_role", StringComparison.OrdinalIgnoreCase))
+                {
+                    current.SupabaseApiKey = SupabaseApiKey.Trim();
+                }
+                current.SupabaseServiceRoleKey = string.Empty;
                 if (!string.IsNullOrWhiteSpace(normalizedStationId))
                     current.StationId = normalizedStationId;
                 if (!string.IsNullOrWhiteSpace(MachineId))
@@ -3769,6 +4785,721 @@ public partial class DeveloperMainWindowViewModel
             PumpConnectionStatusMessage = $"❌ Error loading connections: {ex.Message}";
         }
     }
+
+    // ── Computer Management Commands (Issue 6) ───────────────────────────────────
+
+    [RelayCommand]
+    public async Task LoadStationDevicesAsync()
+    {
+        if (_pairingService == null || string.IsNullOrWhiteSpace(StationId))
+        {
+            StationDevices.Clear();
+            RegisteredDeviceCount = 0;
+            return;
+        }
+
+        try
+        {
+            var devices = await _pairingService.ListStationDevicesAsync(StationId.Trim());
+            var previousSelectedMachine = SelectedStationDevice?.MachineId;
+
+            StationDevices.Clear();
+            foreach (var d in devices)
+            {
+                StationDevices.Add(d);
+            }
+            RegisteredDeviceCount = StationDevices.Count;
+
+            if (_pairingService.LastListUsedOfflineCache)
+            {
+                DeviceManagementStatusMessage = _pairingService.LastListCacheNote ?? $"Offline — showing {StationDevices.Count} cached workstation(s).";
+            }
+
+            if (!string.IsNullOrWhiteSpace(previousSelectedMachine))
+            {
+                SelectedStationDevice = StationDevices.FirstOrDefault(d => string.Equals(d.MachineId, previousSelectedMachine, StringComparison.OrdinalIgnoreCase));
+            }
+            if (SelectedStationDevice == null && StationDevices.Count > 0)
+            {
+                SelectedStationDevice = StationDevices[0];
+            }
+
+            var settings = await _syncConfigService.GetSettingsAsync();
+            var self = StationDevices.FirstOrDefault(d => string.Equals(d.MachineId, settings.MachineId, StringComparison.OrdinalIgnoreCase));
+            if (self != null)
+            {
+                await _syncConfigService.SetDeviceAuthorizationAndRoleAsync(self.IsAuthorized, self.RevocationReason, self.Role);
+                CurrentComputerRoleDisplay = self.Role;
+                if (_capabilityService != null)
+                {
+                    await _capabilityService.RefreshAsync();
+                }
+            }
+            else
+            {
+                CurrentComputerRoleDisplay = settings.ComputerRole;
+            }
+        }
+        catch (Exception ex)
+        {
+            Log.Warning(ex, "Failed to load station devices in Developer Control Center");
+            DeviceManagementStatusMessage = $"❌ Could not load workstations: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
+    public async Task RegisterCurrentDeviceAsync()
+    {
+        if (_pairingService == null) return;
+        DeviceManagementStatusMessage = "⏳ Registering current computer in StationDevices...";
+        var res = await _pairingService.EnsureDeviceRegisteredAsync(CurrentComputerRoleDisplay);
+        if (res.Success)
+        {
+            CurrentComputerRoleDisplay = res.Data!;
+            DeviceManagementStatusMessage = $"✅ Computer registered as '{res.Data}'.";
+            await LoadStationDevicesAsync();
+        }
+        else
+        {
+            DeviceManagementStatusMessage = $"❌ {res.Error}";
+        }
+    }
+
+    [RelayCommand]
+    public async Task AssignSelectedDeviceRoleAsync()
+    {
+        if (_pairingService == null || SelectedStationDevice == null)
+        {
+            DeviceManagementStatusMessage = "❌ Select a workstation first.";
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(SelectedDeviceRoleOption))
+        {
+            DeviceManagementStatusMessage = "❌ Choose a role (Primary, Secondary, or Tertiary).";
+            return;
+        }
+
+        DeviceManagementStatusMessage = $"⏳ Updating '{SelectedStationDevice.MachineName}' to {SelectedDeviceRoleOption}...";
+        var res = await _pairingService.UpdateDeviceRoleAsync(StationId, SelectedStationDevice.MachineId, SelectedDeviceRoleOption);
+        if (res.Success)
+        {
+            DeviceManagementStatusMessage = $"✅ Role updated to '{SelectedDeviceRoleOption}' for '{SelectedStationDevice.MachineName}'.";
+            await LoadStationDevicesAsync();
+        }
+        else
+        {
+            DeviceManagementStatusMessage = $"❌ {res.Error}";
+        }
+    }
+
+    [RelayCommand]
+    public async Task RevokeSelectedDeviceAsync()
+    {
+        if (_pairingService == null || SelectedStationDevice == null)
+        {
+            DeviceManagementStatusMessage = "❌ Select a workstation first.";
+            return;
+        }
+
+        DeviceManagementStatusMessage = $"⏳ Revoking '{SelectedStationDevice.MachineName}'...";
+        var res = await _pairingService.SetDeviceAuthorizationAsync(StationId, SelectedStationDevice.MachineId, false, "Revoked in Developer Control Center");
+        if (res.Success)
+        {
+            DeviceManagementStatusMessage = $"✅ Revoked access for '{SelectedStationDevice.MachineName}'.";
+            await LoadStationDevicesAsync();
+        }
+        else
+        {
+            DeviceManagementStatusMessage = $"❌ {res.Error}";
+        }
+    }
+
+    [RelayCommand]
+    public async Task ReauthorizeSelectedDeviceAsync()
+    {
+        if (_pairingService == null || SelectedStationDevice == null)
+        {
+            DeviceManagementStatusMessage = "❌ Select a workstation first.";
+            return;
+        }
+
+        DeviceManagementStatusMessage = $"⏳ Re-authorizing '{SelectedStationDevice.MachineName}'...";
+        var res = await _pairingService.SetDeviceAuthorizationAsync(StationId, SelectedStationDevice.MachineId, true, null);
+        if (res.Success)
+        {
+            DeviceManagementStatusMessage = $"✅ Re-authorized '{SelectedStationDevice.MachineName}'.";
+            await LoadStationDevicesAsync();
+        }
+        else
+        {
+            DeviceManagementStatusMessage = $"❌ {res.Error}";
+        }
+    }
+
+    private void RefreshDeveloperCloudSessionState()
+    {
+        var devSess = _operatorSessionService?.CurrentDeveloperSession;
+        IsDeveloperCloudAuthenticated = devSess != null;
+        DeveloperCloudStatusMessage = devSess != null
+            ? $"✅ Developer Cloud Session active ({devSess.Email}, expires {devSess.ExpiresAtUtc.ToLocalTime():HH:mm})"
+            : "Not signed in — sign in with your Rashtra Developer cloud account to register PCs or transfer Primary roles.";
+    }
+
+    [RelayCommand]
+    public async Task SignInDeveloperCloudAsync()
+    {
+        if (_operatorSessionService == null)
+        {
+            DeveloperCloudStatusMessage = "❌ Cloud session service is not available.";
+            return;
+        }
+
+        var settings = await _syncConfigService.GetSettingsAsync();
+        var effectiveUrl = !string.IsNullOrWhiteSpace(SupabaseUrl) ? SupabaseUrl : settings.SupabaseUrl;
+        var effectiveKey = !string.IsNullOrWhiteSpace(SupabaseApiKey) ? SupabaseApiKey : settings.SupabaseApiKey;
+
+        var authRes = await _operatorSessionService.AuthenticateDeveloperAsync(
+            effectiveUrl,
+            effectiveKey,
+            DeveloperCloudEmail,
+            DeveloperCloudPassword);
+        DeveloperCloudPassword = string.Empty;
+
+        if (authRes.Success)
+        {
+            RefreshDeveloperCloudSessionState();
+            await LoadStationDevicesAsync();
+        }
+        else
+        {
+            IsDeveloperCloudAuthenticated = false;
+            DeveloperCloudStatusMessage = $"❌ {authRes.Error}";
+        }
+    }
+
+    [RelayCommand]
+    public void SignOutDeveloperCloud()
+    {
+        DeveloperCloudPassword = string.Empty;
+        _operatorSessionService?.ClearDeveloperSession();
+        RefreshDeveloperCloudSessionState();
+    }
+
+    [RelayCommand]
+    public Task SyncEnrollStationOperatorsAsync()
+        => SyncEnrollStationOperatorsCoreAsync();
+
+    public async Task<Result<OperatorEnrollmentReport>> SyncEnrollStationOperatorsCoreAsync(
+        IReadOnlyDictionary<string, string>? suppliedOperatorPins = null)
+    {
+        OperatorEnrollmentResults.Clear();
+        OperatorEnrollmentStatusMessage = string.Empty;
+
+        try
+        {
+            if (_authService == null || _authService.CurrentUser == null || !_authService.IsDeveloper)
+            {
+                const string msg = "Only an authenticated Developer can sync or enroll station operators.";
+                OperatorEnrollmentStatusMessage = $"❌ {msg}";
+                return Result<OperatorEnrollmentReport>.Fail(msg);
+            }
+
+            if (_operatorSessionService?.CurrentDeveloperSession == null)
+            {
+                const string msg = "Developer Cloud Auth session is required before enrolling station operators.";
+                OperatorEnrollmentStatusMessage = $"❌ {msg}";
+                return Result<OperatorEnrollmentReport>.Fail(msg);
+            }
+
+            if (_pairingService == null || _userRepo == null)
+            {
+                const string msg = "Pairing or user repository service is unavailable.";
+                OperatorEnrollmentStatusMessage = $"❌ {msg}";
+                return Result<OperatorEnrollmentReport>.Fail(msg);
+            }
+
+            var usersResult = await _userRepo.GetAllUsersAsync();
+            if (!usersResult.Success || usersResult.Data == null)
+            {
+                var err = usersResult.Error ?? "Failed to load local station users.";
+                OperatorEnrollmentStatusMessage = $"❌ {err}";
+                return Result<OperatorEnrollmentReport>.Fail(err);
+            }
+
+            // Query existing cloud StationOperators metadata (read-only; falls back cleanly if older Edge Function returns UNSUPPORTED_ACTION)
+            var cloudOps = new Dictionary<string, CloudOperatorMetadata>(StringComparer.OrdinalIgnoreCase);
+            var listRes = await _pairingService.ListStationOperatorsAsync();
+            if (listRes.Success && listRes.Data != null)
+            {
+                foreach (var c in listRes.Data)
+                {
+                    var key = !string.IsNullOrWhiteSpace(c.UsernameNorm)
+                        ? c.UsernameNorm.Trim().ToLowerInvariant()
+                        : c.DisplayUsername.Trim().ToLowerInvariant();
+                    if (!string.IsNullOrEmpty(key))
+                    {
+                        cloudOps[key] = c;
+                    }
+                }
+            }
+            else if (!string.IsNullOrWhiteSpace(listRes.Error) &&
+                     !listRes.Error.Contains("Unsupported action", StringComparison.OrdinalIgnoreCase))
+            {
+                OperatorEnrollmentStatusMessage = $"❌ {listRes.Error}";
+                return Result<OperatorEnrollmentReport>.Fail(listRes.Error);
+            }
+
+            var pinMap = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            if (suppliedOperatorPins != null)
+            {
+                foreach (var kv in suppliedOperatorPins)
+                {
+                    if (!string.IsNullOrWhiteSpace(kv.Key) && !string.IsNullOrEmpty(kv.Value))
+                    {
+                        pinMap[kv.Key.Trim()] = kv.Value;
+                    }
+                }
+            }
+            if (!string.IsNullOrWhiteSpace(OperatorEnrollmentUsername) && !string.IsNullOrEmpty(OperatorEnrollmentPin))
+            {
+                pinMap[OperatorEnrollmentUsername.Trim()] = OperatorEnrollmentPin;
+            }
+
+            var toSync = new List<(string Username, string Role, bool IsActive, string? Pin)>();
+            var reportItems = new List<OperatorEnrollmentItemResult>();
+
+            foreach (var u in usersResult.Data.OrderBy(x => x.Username, StringComparer.OrdinalIgnoreCase))
+            {
+                var uname = (u.Username ?? string.Empty).Trim();
+                if (string.IsNullOrWhiteSpace(uname)) continue;
+
+                if (u.IsDeveloper || string.Equals(u.Role, "Developer", StringComparison.OrdinalIgnoreCase))
+                {
+                    reportItems.Add(new OperatorEnrollmentItemResult(uname, "skipped", "Developer accounts use Developer Cloud Auth JWT and are never enrolled in StationOperators."));
+                    continue;
+                }
+
+                var mappedRole = string.Equals(u.Role, "Owner", StringComparison.OrdinalIgnoreCase)
+                    ? "Owner"
+                    : (string.Equals(u.Role, "Manager", StringComparison.OrdinalIgnoreCase) || string.Equals(u.Role, "Admin", StringComparison.OrdinalIgnoreCase))
+                        ? "Manager"
+                        : null;
+
+                if (mappedRole == null)
+                {
+                    reportItems.Add(new OperatorEnrollmentItemResult(uname, "skipped", $"Role '{u.Role}' is not authorized for cloud operator PIN authentication."));
+                    continue;
+                }
+
+                var normUser = uname.ToLowerInvariant();
+                cloudOps.TryGetValue(normUser, out var existingCloud);
+                bool hasCloudVerifier = existingCloud?.HasVerifier == true;
+
+                if (!u.IsActive)
+                {
+                    if (existingCloud != null && existingCloud.IsActive)
+                    {
+                        toSync.Add((uname, mappedRole, false, null));
+                    }
+                    else
+                    {
+                        reportItems.Add(new OperatorEnrollmentItemResult(uname, "skipped", "Account is inactive/disabled locally."));
+                    }
+                    continue;
+                }
+
+                if (pinMap.TryGetValue(uname, out var suppliedPin))
+                {
+                    if (string.IsNullOrEmpty(u.PinHash) || !BCrypt.Net.BCrypt.Verify(suppliedPin, u.PinHash))
+                    {
+                        reportItems.Add(new OperatorEnrollmentItemResult(uname, "failed", "Supplied PIN does not match local account PIN hash."));
+                        continue;
+                    }
+                    toSync.Add((uname, mappedRole, true, suppliedPin));
+                    continue;
+                }
+
+                if (hasCloudVerifier)
+                {
+                    toSync.Add((uname, mappedRole, true, null));
+                }
+                else
+                {
+                    reportItems.Add(new OperatorEnrollmentItemResult(uname, "skipped", "Not yet enrolled in cloud StationOperators; enter this operator's current PIN or use Reset PIN to enroll."));
+                }
+            }
+
+            int syncedCount = 0;
+            if (toSync.Count > 0)
+            {
+                var syncRes = await _pairingService.SyncStationOperatorsDetailedAsync(toSync);
+                if (!syncRes.Success || syncRes.Data == null)
+                {
+                    var err = syncRes.Error ?? "Failed to sync station operators.";
+                    foreach (var op in toSync)
+                    {
+                        reportItems.Add(new OperatorEnrollmentItemResult(op.Username, "failed", err));
+                    }
+                    foreach (var item in reportItems)
+                    {
+                        OperatorEnrollmentResults.Add(item);
+                    }
+                    OperatorEnrollmentStatusMessage = $"❌ {err}";
+                    return Result<OperatorEnrollmentReport>.Fail(err);
+                }
+
+                syncedCount = syncRes.Data.SyncedCount;
+                reportItems.AddRange(syncRes.Data.Items);
+            }
+
+            foreach (var item in reportItems)
+            {
+                OperatorEnrollmentResults.Add(item);
+            }
+
+            int enrolledCount = reportItems.Count(i => string.Equals(i.Status, "enrolled", StringComparison.OrdinalIgnoreCase));
+            int updatedCount = reportItems.Count(i => string.Equals(i.Status, "updated", StringComparison.OrdinalIgnoreCase) || string.Equals(i.Status, "deactivated", StringComparison.OrdinalIgnoreCase));
+            int skippedCount = reportItems.Count(i => string.Equals(i.Status, "skipped", StringComparison.OrdinalIgnoreCase));
+            int failedCount = reportItems.Count(i => string.Equals(i.Status, "failed", StringComparison.OrdinalIgnoreCase));
+
+            var finalReport = new OperatorEnrollmentReport(
+                syncedCount, enrolledCount, updatedCount, skippedCount, failedCount, reportItems);
+
+            OperatorEnrollmentStatusMessage = failedCount > 0
+                ? $"⚠️ Operator enrollment completed with {failedCount} failure(s): Enrolled={enrolledCount}, Verified/Updated={updatedCount}, Skipped={skippedCount}, Failed={failedCount}."
+                : $"✅ Operator sync complete: Enrolled={enrolledCount}, Verified/Updated={updatedCount}, Skipped={skippedCount}.";
+
+            return Result<OperatorEnrollmentReport>.Ok(finalReport);
+        }
+        catch (Exception ex)
+        {
+            Log.Error(ex, "Failed to sync/enroll station operators");
+            OperatorEnrollmentStatusMessage = $"❌ Operator enrollment error: {ex.Message}";
+            return Result<OperatorEnrollmentReport>.Fail(ex.Message);
+        }
+        finally
+        {
+            OperatorEnrollmentPin = string.Empty;
+        }
+    }
+
+    [RelayCommand]
+    public async Task RotateCurrentDeviceKeyAsync()
+    {
+        if (_pairingService == null) return;
+        DeviceManagementStatusMessage = "⏳ Rotating workstation ECDSA P-256 keypair...";
+        var res = await _pairingService.RotateDeviceKeyAsync();
+        DeviceManagementStatusMessage = res.Success
+            ? "✅ Workstation ECDSA keypair rotated and registered on server."
+            : $"❌ {res.Error}";
+    }
+}
+
+public partial class HistoricalIntegrityFindingVm : ObservableObject
+{
+    private readonly Action _onSelectionChanged;
+    public HistoricalIntegrityFinding Model { get; }
+
+    [ObservableProperty] private bool _isSelected;
+    [ObservableProperty] private HistoricalRepairAction _selectedDirectAction;
+    [ObservableProperty] private HistoricalCandidateParentOption? _selectedDirectParent;
+    [ObservableProperty] private bool _clearConnectedPumpWithRepair;
+
+    public List<HistoricalRepairAction> AvailableDirectActions { get; } = new();
+    public ObservableCollection<ManualNozzleReviewRowVm> EditableNozzleRows { get; } = new();
+
+    public HistoricalIntegrityFindingVm(HistoricalIntegrityFinding model, Action onSelectionChanged)
+    {
+        Model = model;
+        _onSelectionChanged = onSelectionChanged;
+
+        if (model.IsAutoRepairEligible && model.ProposedAction != HistoricalRepairAction.NoneManualReview)
+        {
+            AvailableDirectActions.Add(model.ProposedAction);
+            _selectedDirectAction = model.ProposedAction;
+        }
+        else
+        {
+            if (model.AvailableManualActions.Count > 0)
+                AvailableDirectActions.AddRange(model.AvailableManualActions);
+            else
+                AvailableDirectActions.Add(HistoricalRepairAction.RecalculateStoredFinancialHeader);
+
+            _selectedDirectParent = model.CandidateParentEntries.FirstOrDefault(c => c.SameShift && c.SameDsmName)
+                ?? model.CandidateParentEntries.FirstOrDefault();
+
+            if (model.ManualApproval?.ApprovedAction is HistoricalRepairAction ma && ma != HistoricalRepairAction.NoneManualReview)
+            {
+                _selectedDirectAction = ma;
+            }
+            else
+            {
+                _selectedDirectAction = PickDefaultDirectAction(model, _selectedDirectParent);
+            }
+        }
+
+        // Pre-populate editable nozzle rows and smart delete flags for foreign / duplicate rows
+        var seenDuplicateNozzles = new HashSet<int>();
+        var orderedNozzles = model.ActualNozzles
+            .OrderBy(n => n.NozzleNumber)
+            .ThenByDescending(n => !string.IsNullOrWhiteSpace(n.RemoteGuid))
+            .ThenBy(n => n.NozzleReadingId);
+
+        foreach (var nr in orderedNozzles)
+        {
+            bool markDelete = model.ManualApproval?.OverrideSpec?.VerifiedNozzleReadingIdsToDelete.Contains(nr.NozzleReadingId) == true;
+            if (!markDelete && !nr.IsInEntryPumpScope && model.Category == HistoricalIntegrityCategory.ForeignNozzleReadingsAttached)
+            {
+                markDelete = true;
+            }
+            else if (!markDelete && nr.IsDuplicateNozzleNumber && !seenDuplicateNozzles.Add(nr.NozzleNumber))
+            {
+                // Keep first row of duplicate nozzle group as survivor, mark extra rows
+                markDelete = true;
+            }
+
+            EditableNozzleRows.Add(new ManualNozzleReviewRowVm(nr, () => OnPropertyChanged(nameof(DirectActionSummary)))
+            {
+                IsMarkedForDeletion = markDelete
+            });
+        }
+    }
+
+    private static HistoricalRepairAction PickDefaultDirectAction(HistoricalIntegrityFinding model, HistoricalCandidateParentOption? bestParent)
+    {
+        return model.Category switch
+        {
+            HistoricalIntegrityCategory.MismatchedOrDuplicateSlaveLink or HistoricalIntegrityCategory.SelfReferencingSlave
+                => (bestParent != null && bestParent.SameDsmName && bestParent.SameShift && (bestParent.PumpConfiguredOnPrimary || !bestParent.ConnectedPumpId.HasValue))
+                    ? HistoricalRepairAction.RelinkSlaveToVerifiedPrimary
+                    : HistoricalRepairAction.UnlinkSlaveToStandalone,
+            HistoricalIntegrityCategory.StaleConnectedPumpMetadata => HistoricalRepairAction.ClearStaleConnectedPumpMetadata,
+            HistoricalIntegrityCategory.ForeignNozzleReadingsAttached => model.AvailableManualActions.Contains(HistoricalRepairAction.DeleteForeignNozzleReadingsAndClearStaleConnectedPump)
+                ? HistoricalRepairAction.DeleteForeignNozzleReadingsAndClearStaleConnectedPump
+                : HistoricalRepairAction.DeleteForeignNozzleReadings,
+            HistoricalIntegrityCategory.DuplicateNozzleRowsInEntry => HistoricalRepairAction.DeduplicateIdenticalNozzleRows,
+            HistoricalIntegrityCategory.FaultyAutoConnectedPump => HistoricalRepairAction.DetachConnectedPumpAndRecalculate,
+            _ => HistoricalRepairAction.RecalculateStoredFinancialHeader
+        };
+    }
+
+    partial void OnSelectedDirectActionChanged(HistoricalRepairAction value)
+    {
+        OnPropertyChanged(nameof(ApprovedActionLabel));
+        OnPropertyChanged(nameof(DirectActionSummary));
+    }
+
+    partial void OnSelectedDirectParentChanged(HistoricalCandidateParentOption? value)
+    {
+        OnPropertyChanged(nameof(DirectActionSummary));
+    }
+
+    partial void OnIsSelectedChanged(bool value)
+    {
+        if (value && !Model.CanSelectForRepair)
+        {
+            _isSelected = false;
+            OnPropertyChanged(nameof(IsSelected));
+            return;
+        }
+        _onSelectionChanged();
+    }
+
+    public ManualRepairOverrideSpec BuildDirectUserOverride()
+    {
+        var act = SelectedDirectAction;
+        bool clearConn = ClearConnectedPumpWithRepair ||
+            act == HistoricalRepairAction.DeleteForeignNozzleReadingsAndClearStaleConnectedPump ||
+            act == HistoricalRepairAction.ClearStaleConnectedPumpMetadata;
+
+        var spec = new ManualRepairOverrideSpec
+        {
+            ApprovedAction = act,
+            VerifiedParentEntryId = SelectedDirectParent?.DsmEntryId,
+            VerifiedParentRemoteGuid = SelectedDirectParent?.RemoteGuid,
+            VerifiedNozzleReadingIdsToDelete = EditableNozzleRows.Where(r => r.IsMarkedForDeletion).Select(r => r.NozzleReadingId).ToList(),
+            UpdateConnectedPumpMetadata = clearConn,
+            VerifiedConnectedPumpId = clearConn ? null : Model.StoredConnectedPumpId,
+            VerifiedConnectedPumpIdsJson = clearConn ? null : Model.StoredConnectedPumpIdsJson,
+            SecondaryFinancialConfirmation = true
+        };
+
+        if (act == HistoricalRepairAction.ReplaceOrEditVerifiedNozzleReadings)
+        {
+            spec.VerifiedNozzleReplacements = EditableNozzleRows
+                .Where(r => r.HasModifiedMeterValues && !r.IsMarkedForDeletion)
+                .Select(r => new VerifiedNozzleReplacementSpec
+                {
+                    NozzleReadingId = r.NozzleReadingId,
+                    NozzleNumber = r.NozzleNumber,
+                    OpeningReading = r.EditOpeningReading,
+                    ClosingReading = r.EditClosingReading,
+                    Rate = r.EditRate
+                })
+                .ToList();
+        }
+
+        return spec;
+    }
+
+    public string DirectActionSummary => SelectedDirectAction switch
+    {
+        HistoricalRepairAction.RelinkSlaveToVerifiedPrimary or HistoricalRepairAction.RelinkSelfReferencingSlave
+            => SelectedDirectParent != null
+                ? $"Relink to #{SelectedDirectParent.DsmEntryId} (Pump {SelectedDirectParent.PumpId} {SelectedDirectParent.DsmName})"
+                : "Relink (select parent below)",
+        HistoricalRepairAction.UnlinkSlaveToStandalone => "Unlink Slave (clear ReconciledToPumpId)",
+        HistoricalRepairAction.DeleteVerifiedSlaveEntry => $"Delete Slave DsmEntry #{Model.DsmEntryId} + tombstones",
+        HistoricalRepairAction.RecalculateStoredFinancialHeader => $"Recalculate GrossSales -> ₹{(Model.ExpectedSummaryGrossSales ?? Model.StoredHeaderGrossSales):N2} (TotalCollection preserved)",
+        HistoricalRepairAction.ClearStaleConnectedPumpMetadata => "Clear stale ConnectedPumpId -> NULL",
+        HistoricalRepairAction.DeduplicateIdenticalNozzleRows => $"Delete {EditableNozzleRows.Count(r => r.IsMarkedForDeletion)} duplicate NozzleRow(s)",
+        HistoricalRepairAction.DeleteForeignNozzleReadings => $"Delete {EditableNozzleRows.Count(r => r.IsMarkedForDeletion)} foreign NozzleRow(s)",
+        HistoricalRepairAction.DeleteForeignNozzleReadingsAndClearStaleConnectedPump => $"Delete {EditableNozzleRows.Count(r => r.IsMarkedForDeletion)} foreign NozzleRow(s) + Clear ConnectedPump",
+        HistoricalRepairAction.DetachConnectedPumpAndRecalculate => $"Detach Pump 2 & recalc GrossSales -> ₹{(Model.ExpectedSummaryGrossSales ?? Model.StoredHeaderGrossSales):N2} (Collection preserved)",
+        _ => SelectedDirectAction.ToString()
+    };
+
+    public void NotifyReviewStateChanged()
+    {
+        if (!Model.CanSelectForRepair && _isSelected)
+        {
+            _isSelected = false;
+            OnPropertyChanged(nameof(IsSelected));
+        }
+        OnPropertyChanged(nameof(IsSafeForAutoRepair));
+        OnPropertyChanged(nameof(IsManuallyApproved));
+        OnPropertyChanged(nameof(CanSelectForRepair));
+        OnPropertyChanged(nameof(EligibilityLabel));
+        OnPropertyChanged(nameof(ManualReviewStatusLabel));
+        OnPropertyChanged(nameof(ApprovedActionLabel));
+        OnPropertyChanged(nameof(ExecutionStatusLabel));
+    }
+
+    public string ShiftLabel => Model.ShiftLabel;
+    public string DsmName => Model.DsmName;
+    public int DsmEntryId => Model.DsmEntryId;
+    public string PrimaryPumpLabel => Model.PrimaryPumpLabel;
+    public string StoredConnectedLabel => Model.StoredConnectedLabel;
+    public string CategoryLabel => Model.Category.ToString();
+    public string SeverityLabel => Model.SeverityLabel;
+    public string ConfidenceLabel => Model.ConfidenceLabel;
+    public bool IsSafeForAutoRepair => Model.IsAutoRepairEligible;
+    public bool IsManuallyApproved => Model.IsManuallyApproved;
+    public bool CanSelectForRepair => Model.CanSelectForRepair;
+    public string EligibilityLabel => IsSafeForAutoRepair ? "Safe Auto-Repair" : "Manual Review Only";
+    public string ManualReviewStatusLabel => Model.ReviewStatus switch
+    {
+        ManualReviewStatus.PendingReview when Model.IsMarkedReviewed => "Reviewed (No Approval)",
+        _ => Model.ReviewStatus.ToString()
+    };
+    public string ApprovedActionLabel => IsSafeForAutoRepair ? Model.ProposedAction.ToString() : SelectedDirectAction.ToString();
+    public string ExecutionStatusLabel => Model.ReviewStatus switch
+    {
+        ManualReviewStatus.RepairApplied => "Applied",
+        _ => IsSafeForAutoRepair ? "Ready (Auto)" : "Selectable (Manual)"
+    };
+    public decimal UnscopedSummaryGrossSales => Model.UnscopedSummaryGrossSales;
+    public decimal? ExpectedSummaryGrossSales => Model.ExpectedSummaryGrossSales;
+    public decimal StoredHeaderGrossSales => Model.StoredHeaderGrossSales;
+    public decimal StoredHeaderTotalCollection => Model.StoredHeaderTotalCollection;
+    public decimal StoredHeaderMismatch => Model.StoredHeaderMismatch;
+    public string ProposedChanges => Model.ProposedChanges;
+    public string Reason => Model.Reason;
+    public string AmbiguityExplanation => Model.AmbiguityExplanation;
+    public string MissingEvidenceSummary => Model.MissingEvidenceSummary;
+    public string ActualNozzlesSummary => Model.ActualNozzlesSummary;
+    public string AuditComparisonNote => Model.AuditComparisonNote;
+    public string? RemoteGuid => Model.RemoteGuid;
+    public int? ReconciledToPumpId => Model.ReconciledToPumpId;
+    public string? ReconciledToPumpGuid => Model.ReconciledToPumpGuid;
+    public string LinkedSlavesText => Model.LinkedSlaveSummaries.Count > 0 ? string.Join(" | ", Model.LinkedSlaveSummaries) : "None";
+    public HistoricalContinuityContext? ContinuityContext => Model.ContinuityContext;
+    public List<HistoricalNozzleOwnershipItem> ActualNozzles => Model.ActualNozzles;
+}
+
+public partial class ManualNozzleReviewRowVm : ObservableObject
+{
+    private readonly Action _onEdited;
+    public HistoricalNozzleOwnershipItem Model { get; }
+
+    [ObservableProperty] private bool _isMarkedForDeletion;
+    [ObservableProperty] private double _editOpeningReading;
+    [ObservableProperty] private double _editClosingReading;
+    [ObservableProperty] private double _editRate;
+
+    public ManualNozzleReviewRowVm(HistoricalNozzleOwnershipItem model, Action onEdited)
+    {
+        Model = model;
+        _onEdited = onEdited;
+        _editOpeningReading = model.OpeningReading;
+        _editClosingReading = model.ClosingReading;
+        _editRate = model.Rate;
+    }
+
+    partial void OnIsMarkedForDeletionChanged(bool value) => _onEdited();
+    partial void OnEditOpeningReadingChanged(double value) { OnPropertyChanged(nameof(PreviewAmount)); _onEdited(); }
+    partial void OnEditClosingReadingChanged(double value) { OnPropertyChanged(nameof(PreviewAmount)); _onEdited(); }
+    partial void OnEditRateChanged(double value) { OnPropertyChanged(nameof(PreviewAmount)); _onEdited(); }
+
+    public int NozzleReadingId => Model.NozzleReadingId;
+    public int NozzleNumber => Model.NozzleNumber;
+    public int PhysicalPumpId => Model.PhysicalPumpId;
+    public string FuelType => Model.FuelType;
+    public double OpeningReading => Model.OpeningReading;
+    public double ClosingReading => Model.ClosingReading;
+    public double Rate => Model.Rate;
+    public double Amount => Model.Amount;
+    public double PreviewAmount => Math.Max(0, Math.Round((EditClosingReading - EditOpeningReading) * EditRate, 2));
+    public string OwnershipNote => Model.OwnershipNote;
+    public string? RemoteGuid => Model.RemoteGuid;
+    public bool HasModifiedMeterValues =>
+        Math.Abs(EditOpeningReading - Model.OpeningReading) > 0.001 ||
+        Math.Abs(EditClosingReading - Model.ClosingReading) > 0.001 ||
+        Math.Abs(EditRate - Model.Rate) > 0.001;
+}
+
+public partial class ChildDuplicateRowVm : ObservableObject
+{
+    [ObservableProperty] private bool _isSelected;
+    public string TableName { get; set; } = string.Empty;
+    public int EntityId { get; set; }
+    public int? DsmEntryId { get; set; }
+    public string PrimaryLabel { get; set; } = string.Empty;
+    public string SecondaryLabel { get; set; } = string.Empty;
+    public double Amount { get; set; }
+    public string SyncGuid { get; set; } = string.Empty;
+    public DateTime CreatedAt { get; set; }
+    public string MachineId { get; set; } = string.Empty;
+    public string Notes { get; set; } = string.Empty;
+    public bool IsPossibleLegitimateRepeat { get; set; }
+
+    public static ChildDuplicateRowVm FromModel(ChildDuplicateRowDetail d) => new()
+    {
+        IsSelected = false,
+        TableName = d.TableName,
+        EntityId = d.EntityId,
+        DsmEntryId = d.DsmEntryId,
+        PrimaryLabel = d.PrimaryLabel,
+        SecondaryLabel = d.SecondaryLabel,
+        Amount = d.Amount,
+        SyncGuid = d.SyncGuid,
+        CreatedAt = d.CreatedAt,
+        MachineId = d.MachineId,
+        Notes = d.Notes,
+        IsPossibleLegitimateRepeat = d.IsPossibleLegitimateRepeat
+    };
+}
+
+public class SyncReviewItemVm
+{
+    public int Id { get; set; }
+    public string TableName { get; set; } = string.Empty;
+    public int RecordId { get; set; }
+    public string Operation { get; set; } = string.Empty;
+    public string SyncGuid { get; set; } = string.Empty;
+    public DateTime CreatedAt { get; set; }
+    public string ReviewReason { get; set; } = string.Empty;
 }
 
 

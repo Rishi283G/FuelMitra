@@ -1,7 +1,10 @@
+using System;
 using System.Windows;
 using FuelPro.Core.Common;
+using FuelPro.UI.Helpers;
 using FuelPro.UI.ViewModels;
 using Microsoft.Extensions.DependencyInjection;
+using Serilog;
 
 namespace FuelPro.UI.Views;
 
@@ -23,24 +26,83 @@ public partial class LoginView : Window
 
     private void OnLoginSuccess()
     {
-        Window nextWindow;
+        CompleteLoginTransition(CreateWindowForRole);
+    }
 
-        if (_vm.LoggedInRole == UserRole.Owner)
-        {
-            nextWindow = new OwnerMainWindow();
-        }
-        else if (_vm.LoggedInRole == UserRole.Developer)
-        {
-            nextWindow = new DeveloperMainWindow();
-        }
-        else
-        {
-            // Manager role (and legacy Operator/Admin) uses MainWindow
-            nextWindow = new MainWindow();
-        }
+    internal static Window CreateWindowForRole(UserRole role) => role switch
+    {
+        UserRole.Owner => new OwnerMainWindow(),
+        UserRole.Developer => new DeveloperMainWindow(),
+        _ => new MainWindow()
+    };
 
-        nextWindow.Show();
-        Close();
+    internal bool CompleteLoginTransition(
+        Func<UserRole, Window> windowFactory,
+        Action<Window>? showWindow = null,
+        Action<string, string, MessageBoxImage>? notifyUser = null)
+    {
+        Window? nextWindow = null;
+        try
+        {
+            nextWindow = windowFactory(_vm.LoggedInRole);
+            nextWindow.ApplyTemplate();
+
+            if (showWindow != null)
+                showWindow(nextWindow);
+            else
+                nextWindow.Show();
+
+            if (Application.Current != null && Application.Current.Dispatcher.CheckAccess())
+            {
+                Application.Current.MainWindow = nextWindow;
+            }
+
+            _vm.ErrorMessage = string.Empty;
+            _vm.Pin = string.Empty;
+            PinBox.Clear();
+            Close();
+            return true;
+        }
+        catch (Exception ex)
+        {
+            if (nextWindow != null)
+            {
+                try { nextWindow.Close(); } catch { /* ignore cleanup errors */ }
+            }
+
+            if (Application.Current != null &&
+                Application.Current.Dispatcher.CheckAccess() &&
+                !ReferenceEquals(Application.Current.MainWindow, this))
+            {
+                Application.Current.MainWindow = this;
+            }
+
+            _vm.Pin = string.Empty;
+            PinBox.Clear();
+            _vm.ErrorMessage = $"Unable to open {_vm.LoggedInRole} workspace: {ex.GetBaseException().Message}";
+
+            var details = UiExceptionDialogGuard.FormatFullExceptionDetails(ex);
+            Log.Error(ex, "Failed to initialize {Role} window during login transition:\n{Details}",
+                _vm.LoggedInRole, details);
+
+            if (App.ExceptionDialogGuard.TryBeginManualDialog(ex, DateTime.UtcNow))
+            {
+                try
+                {
+                    var message = UiExceptionDialogGuard.BuildUserMessage(ex, UiExceptionSeverity.Fatal);
+                    if (notifyUser != null)
+                        notifyUser(message, "PyroSync — Workspace Initialization Error", MessageBoxImage.Error);
+                    else
+                        MessageBox.Show(message, "PyroSync — Workspace Initialization Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                }
+                finally
+                {
+                    App.ExceptionDialogGuard.EndDialog();
+                }
+            }
+
+            return false;
+        }
     }
 }
 

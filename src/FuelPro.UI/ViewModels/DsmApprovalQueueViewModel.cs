@@ -138,6 +138,7 @@ public partial class DsmNozzleRow : ObservableObject
     [ObservableProperty] private int _nozzleId;
     [ObservableProperty] private string _fuelType = "";
     [ObservableProperty] private double _openingReading;
+    public double SubmittedOpeningReading { get; set; }
     [ObservableProperty] private double _closingReading;
     [ObservableProperty] private double _rate;
     [ObservableProperty] private double _saleLitres;
@@ -697,6 +698,19 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
     public bool ShowCash1DenominationFields => IsCash1DenominationsEnabled || (Cash1?.HasDenominationCounts ?? false);
     public bool ShowCash1ScalarField => !ShowCash1DenominationFields;
     public bool IsCash2DenominationsEnabled => (_featureToggleService?.IsFeatureEnabled("Operations_Cash2", true) ?? true) && (_featureToggleService?.IsFeatureEnabled("Operations_Cash2Denominations", true) ?? true);
+
+    public bool IsWorkstationReadOnly => _serviceProvider?.GetService<IComputerCapabilityService>()?.IsReadOnlyWorkstation ?? false;
+    public bool CanApproveSubmissionsWorkstation => _serviceProvider?.GetService<IComputerCapabilityService>()?.CanApproveDsmSubmissions ?? true;
+    public string WorkstationCapabilityBanner => _serviceProvider?.GetService<IComputerCapabilityService>()?.CapabilityBannerMessage ?? string.Empty;
+
+    public bool CanEditOpeningReadings =>
+        !IsWorkstationReadOnly &&
+        (_authService?.CurrentUser == null
+        || _authService.IsDeveloper
+        || _authService.IsOwner
+        || (_featureToggleService?.IsFeatureEnabled("Operations_AllowManagerEditOpeningReadings", false) ?? false));
+
+    public bool IsOpeningReadingReadOnly => !CanEditOpeningReadings;
     public ObservableCollection<DsmDebtorRepaymentRow> DebtorRepayments { get; } = new();
     public bool HasDebtorRepayments => DebtorRepayments.Count > 0;
     private bool _isLoadingSubmission;
@@ -1053,24 +1067,11 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
     // UI Expand state
     [ObservableProperty] private bool _isRecentlyApprovedExpanded;
 
-    public DsmApprovalQueueViewModel(IServiceProvider serviceProvider) : this()
+    public DsmApprovalQueueViewModel() : this(App.Services)
     {
-        _serviceProvider = serviceProvider;
-        if (_serviceProvider != null)
-        {
-            _supabaseService = _serviceProvider.GetService<SupabaseDsmService>()!;
-            _dsmEntryService = _serviceProvider.GetService<DsmEntryService>()!;
-            _nozzleRepo = _serviceProvider.GetService<INozzleReadingRepository>()!;
-            _dsmCalculationService = _serviceProvider.GetService<IDsmCalculationService>()!;
-            _authService = _serviceProvider.GetService<AuthService>()!;
-            _pollingService = _serviceProvider.GetService<DsmSubmissionPollingService>()!;
-            _featureToggleService = _serviceProvider.GetService<IFeatureToggleService>();
-            _collectionTypeService = _serviceProvider.GetService<ICollectionTypeService>();
-            _shiftCycleService = _serviceProvider.GetService<IShiftCycleService>() ?? new ShiftCycleService();
-        }
     }
 
-    public DsmApprovalQueueViewModel()
+    public DsmApprovalQueueViewModel(IServiceProvider? serviceProvider)
     {
         Cash1 = new CashDenomRow
         {
@@ -1109,7 +1110,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                 }
             }
         };
-        _serviceProvider = App.Services;
+        _serviceProvider = serviceProvider!;
         if (_serviceProvider != null)
         {
             _supabaseService = _serviceProvider.GetService<SupabaseDsmService>()!;
@@ -1144,6 +1145,8 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                         OnPropertyChanged(nameof(ShowCash1DenominationFields));
                         OnPropertyChanged(nameof(ShowCash1ScalarField));
                         OnPropertyChanged(nameof(IsCash2DenominationsEnabled));
+                        OnPropertyChanged(nameof(CanEditOpeningReadings));
+                        OnPropertyChanged(nameof(IsOpeningReadingReadOnly));
                     });
                 }
                 else
@@ -1155,6 +1158,8 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                     OnPropertyChanged(nameof(ShowCash1DenominationFields));
                     OnPropertyChanged(nameof(ShowCash1ScalarField));
                     OnPropertyChanged(nameof(IsCash2DenominationsEnabled));
+                    OnPropertyChanged(nameof(CanEditOpeningReadings));
+                    OnPropertyChanged(nameof(IsOpeningReadingReadOnly));
                 }
             };
             _featureToggleService.FeatureConfigurationChanged += _featureChangedHandler;
@@ -1461,6 +1466,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             {
                 NozzleReadings.Clear();
                 OilDefSales.Clear();
+                _approvalTidOwnedStandardCodes.Clear();
                 ManualTidTransactions.Clear();
                 IsEditing = false;
                 IsReadOnlyMode = false;
@@ -1598,6 +1604,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                         NozzleId = nozzleId,
                         FuelType = resolvedFuelType,
                         OpeningReading = opening,
+                        SubmittedOpeningReading = opening,
                         ClosingReading = closing,
                         Rate = rate,
                         SubmittedRate = rate,
@@ -1656,6 +1663,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             // 4. Parse editable collections (Debtor Entries and Card Swipe Details) from MetadataJson
             DebtorEntries.Clear();
             CardSwipeDetails.Clear();
+            _approvalTidOwnedStandardCodes.Clear();
             ManualTidTransactions.Clear();
             _dynamicManualAmounts.Clear();
             _dynamicManualTids.Clear();
@@ -3004,6 +3012,36 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         }
     }
 
+    private readonly HashSet<string> _approvalTidOwnedStandardCodes = new(StringComparer.OrdinalIgnoreCase);
+
+    private void SyncApprovalStandardTidScalars(string code, double tidSum)
+    {
+        if (tidSum > 0)
+        {
+            _approvalTidOwnedStandardCodes.Add(code);
+            return;
+        }
+
+        if (!_isLoadingSubmission && _approvalTidOwnedStandardCodes.Remove(code))
+        {
+            switch (code)
+            {
+                case "PHONEPE":
+                    UpiAmount = 0;
+                    PhonePeMorning = PhonePeDay = PhonePeNight = 0;
+                    break;
+                case "CREDIT_CARD":
+                    CardAmount = 0;
+                    CreditCardMorning = CreditCardDay = CreditCardNight = 0;
+                    break;
+                case "PETROCARD":
+                    PetroCardAmount = 0;
+                    PetroCardMorning = PetroCardDay = PetroCardNight = 0;
+                    break;
+            }
+        }
+    }
+
     private void RecalculateTotals()
     {
         GrossSales = NozzleReadings.Sum(r => r.Amount);
@@ -3191,6 +3229,10 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         double phTidSum = ManualTidTransactions
             .Where(t => PaymentCollection.NormalizeCollectionTypeCode(t.Mode) == "PHONEPE")
             .Sum(t => t.Amount);
+
+        SyncApprovalStandardTidScalars("PHONEPE", phTidSum);
+        SyncApprovalStandardTidScalars("CREDIT_CARD", ccTidSum);
+        SyncApprovalStandardTidScalars("PETROCARD", pcTidSum);
 
         double ccOtpSum = CardSwipeDetails
             .Where(c => PaymentCollection.NormalizeCollectionTypeCode(c.Mode) == "CREDIT_CARD" && !string.IsNullOrWhiteSpace(c.Otp))
@@ -4460,6 +4502,14 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             return;
         }
 
+        var capabilityCheck = _serviceProvider?.GetService<IComputerCapabilityService>()?.EnsureCanApproveDsmSubmissions("Approve DSM submission");
+        if (capabilityCheck != null && !capabilityCheck.Success)
+        {
+            StatusMessage = $"❌ {capabilityCheck.Error}";
+            ShowUiMessage(capabilityCheck.Error!, "Workstation Read-Only", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
         // Completeness Guard
         if (!IsSubmissionComplete)
         {
@@ -4487,6 +4537,14 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         {
             ShowUiMessage("Cannot approve: Closing reading cannot be less than opening reading.", 
                 "Reading Error", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
+
+        if (!CanEditOpeningReadings && NozzleReadings.Any(r => Math.Abs(r.OpeningReading - r.SubmittedOpeningReading) > 0.0001))
+        {
+            StatusMessage = "❌ Permission denied: Editing Opening Readings is disabled for Manager users by Developer configuration.";
+            ShowUiMessage("Permission denied: Editing Opening Readings is disabled for Manager users by Developer configuration.",
+                "Opening Reading Locked", MessageBoxButton.OK, MessageBoxImage.Warning);
             return;
         }
 
@@ -5388,6 +5446,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             {
                 approvalSaveScope = await syncCoordinator.BeginSaveScopeAsync();
             }
+            var approvalTimings = ShiftCycleService.ResolveShiftDisplayTimings(SelectedSubmission.ShiftType, null, null, _featureToggleService);
             transaction = await context.Database.BeginTransactionAsync();
                 var localSaveResult = await _dsmEntryService.SaveCompleteEntryWithContextAsync(
                     context,
@@ -5402,12 +5461,15 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                     expenseModels,
                     cashModels,
                     connectedPumpId: connectedPumpId,
+                    startTime: approvalTimings.StartTime,
+                    endTime: approvalTimings.EndTime,
                     personalDebtors: personalDebtors,
                     khandharePetroleumEntries: KhandhareEntries.ToList(),
                     qrPayments: QrPayments.ToList(),
                     connectedPumpIds: connectedPumpIds,
                     productSales: (decimal)TotalOilDefSales,
-                    settledDebtorRepayments: (decimal)SettledDebtorRepaymentsTotal
+                    settledDebtorRepayments: (decimal)SettledDebtorRepaymentsTotal,
+                    mobileSubmittedOpeningReadings: NozzleReadings.ToDictionary(n => n.NozzleId, n => n.SubmittedOpeningReading)
                 );
 
                 if (!localSaveResult.Success)
@@ -5621,6 +5683,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                 var approvedData = new
                 {
                     DsmEntryId = savedEntry.DsmEntryId,
+                    DsmEntrySyncGuid = savedEntry.DsmEntryId > 0 ? DeterministicGuid.CreateDsmEntryGuid(submissionId, savedEntry.PumpId) : null,
                     ShiftId = savedEntry.ShiftId,
                     savedEntry.GrossSales,
                     savedEntry.TotalCollection,
@@ -5830,8 +5893,18 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                         int delayMs = 2000;
                         for (int attempt = 1; attempt <= maxRetries; attempt++)
                         {
-                            var completeResult = await _supabaseService.CompleteSubmissionApprovalAsync(
-                                submissionId, machineId, lockId, claimToken, claimVersion, approvedBy, approvedAtTimestamp);
+                            Result completeResult;
+                            if (!awaitingCloudReconciliation && attempt == 1 && !string.IsNullOrWhiteSpace(claimToken))
+                            {
+                                completeResult = await _supabaseService.CompleteSubmissionApprovalAsync(
+                                    submissionId, machineId, lockId, claimToken, claimVersion, approvedBy, approvedAtTimestamp);
+                            }
+                            else
+                            {
+                                completeResult = await _supabaseService.ApproveSubmissionAsync(
+                                    submissionId, approvedBy, Guid.NewGuid().ToString("N"), approvedAtTimestamp);
+                            }
+
                             if (completeResult.Success)
                             {
                                 _logger.Information("Successfully completed deferred cloud approval for {SubId} in Supabase on retry attempt {Attempt}", submissionId, attempt);
@@ -5929,6 +6002,14 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
     private async Task RejectAsync()
     {
         if (SelectedSubmission == null) return;
+
+        var capabilityCheck = _serviceProvider?.GetService<IComputerCapabilityService>()?.EnsureCanApproveDsmSubmissions("Reject DSM submission");
+        if (capabilityCheck != null && !capabilityCheck.Success)
+        {
+            StatusMessage = $"❌ {capabilityCheck.Error}";
+            ShowUiMessage(capabilityCheck.Error!, "Workstation Read-Only", MessageBoxButton.OK, MessageBoxImage.Warning);
+            return;
+        }
 
         // Prompt for reason
         var reasonWindow = new Views.DsmRejectionReasonWindow();
@@ -6136,16 +6217,33 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
 
             await HealCorruptedApprovedEntriesAsync(context, localAudits);
 
-            var auditMap = localAudits.ToDictionary(a => a.SubmissionId);
+            var auditMap = localAudits
+                .GroupBy(a => a.SubmissionId)
+                .ToDictionary(g => g.Key, g => g.OrderByDescending(a => a.ApprovedAt).First());
 
-            var entryIds = new List<int>();
-            foreach (var a in localAudits)
+            var guidToEntryId = await context.SyncIdMappings
+                .AsNoTracking()
+                .Where(m => m.TableName == "DsmEntries" && !string.IsNullOrWhiteSpace(m.RemoteGuid))
+                .GroupBy(m => m.RemoteGuid)
+                .ToDictionaryAsync(g => g.Key, g => g.OrderByDescending(m => m.Id).First().LocalId);
+
+            var entryIds = new HashSet<int>();
+            var resolvedAuditEntryIds = new Dictionary<Guid, int>();
+            foreach (var a in auditMap.Values)
             {
                 try
                 {
                     var approvedObj = JsonConvert.DeserializeObject<dynamic>(a.ApprovedDataJson);
                     int entryId = (int)(approvedObj?.DsmEntryId ?? 0);
-                    if (entryId > 0) entryIds.Add(entryId);
+                    string? entrySyncGuid = (string?)approvedObj?.DsmEntrySyncGuid;
+                    int resolved = (!string.IsNullOrWhiteSpace(entrySyncGuid) && guidToEntryId.TryGetValue(entrySyncGuid.Trim(), out var gid))
+                        ? gid
+                        : entryId;
+                    if (resolved > 0)
+                    {
+                        entryIds.Add(resolved);
+                        resolvedAuditEntryIds[a.SubmissionId] = resolved;
+                    }
                 }
                 catch {}
             }
@@ -6162,16 +6260,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                 foreach (var item in supabaseResult.Data)
                 {
                     Guid subId = item.Id;
-                    int entryId = 0;
-                    if (auditMap.TryGetValue(subId, out var audit))
-                    {
-                        try
-                        {
-                            var approvedObj = JsonConvert.DeserializeObject<dynamic>(audit.ApprovedDataJson);
-                            entryId = (int)(approvedObj?.DsmEntryId ?? 0);
-                        }
-                        catch {}
-                    }
+                    int entryId = resolvedAuditEntryIds.TryGetValue(subId, out var rId) ? rId : 0;
 
                     double gross = 0;
                     double coll = 0;
@@ -6792,6 +6881,28 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                         Cash2.Denom500 = Cash2.Denom200 = Cash2.Denom100 = Cash2.Denom50 = Cash2.Denom20 = Cash2.Denom10 = Cash2.Coins = null;
                     }
 
+                    var cash3Denom = entry.CashDenominations.FirstOrDefault(c => c.CashType == "Cash3");
+                    if (cash3Denom != null)
+                    {
+                        Cash3.Denom500 = cash3Denom.Denom500;
+                        Cash3.Denom200 = cash3Denom.Denom200;
+                        Cash3.Denom100 = cash3Denom.Denom100;
+                        Cash3.Denom50 = cash3Denom.Denom50;
+                        Cash3.Denom20 = cash3Denom.Denom20;
+                        Cash3.Denom10 = cash3Denom.Denom10;
+                        Cash3.Coins = cash3Denom.Coins;
+                        if (Cash3.TotalAmount == 0 && cash3Denom.TotalAmount > 0)
+                        {
+                            Cash3.TotalAmount = cash3Denom.TotalAmount;
+                        }
+                    }
+                    else
+                    {
+                        Cash3.Denom500 = Cash3.Denom200 = Cash3.Denom100 = Cash3.Denom50 = Cash3.Denom20 = Cash3.Denom10 = Cash3.Coins = null;
+                        Cash3.TotalAmount = 0;
+                    }
+                    IsCash3Enabled = (_featureToggleService?.IsFeatureEnabled("Operations_Cash3", true) ?? true) || Cash3.TotalAmount > 0;
+
                     CashAmount = cash2Total > 0 ? cash2Total : CashAmount;
                     UpiAmount = pc.PhonePeMorning + pc.PhonePeDay + pc.PhonePeNight + pc.PhonePeCardMorning + pc.PhonePeCardDay + pc.PhonePeCardNight;
                     CardAmount = pc.CreditCardMorning + pc.CreditCardDay + pc.CreditCardNight;
@@ -6836,6 +6947,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                     ShortAmount = (double)(entry.Mismatch < 0 ? Math.Abs(entry.Mismatch) : 0);
                     ExcessAmount = (double)(entry.Mismatch > 0 ? entry.Mismatch : 0);
 
+                    _approvalTidOwnedStandardCodes.Clear();
                     ManualTidTransactions.Clear();
                     var allItems = pc.GetAllItems()?.ToList() ?? new List<PaymentCollectionItem>();
                     var distinctCodes = allItems

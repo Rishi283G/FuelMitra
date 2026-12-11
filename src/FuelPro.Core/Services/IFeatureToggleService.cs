@@ -46,4 +46,9 @@ public interface IFeatureToggleService
     /// Refreshes in-memory cache from the database.
     /// </summary>
     Task RefreshCacheAsync();
+
+    /// <summary>
+    /// Notifies subscribers that feature toggles changed (e.g., after sync pull).
+    /// </summary>
+    void NotifyFeatureConfigurationChanged() { }
 }

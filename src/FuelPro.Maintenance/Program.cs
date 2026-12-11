@@ -258,8 +258,14 @@ If you need to roll back this reset, restore the backup from:
 
         // Fetch ALL NozzleReadings from Supabase
         using var http = new System.Net.Http.HttpClient();
-        string supUrl = "https://rvcibryprvjbzrtwqktk.supabase.co/rest/v1";
-        string supKey = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJ2Y2licnlwcnZqYnpydHdxa3RrIiwicm9sZSI6ImFub24iLCJpYXQiOjE3ODEzMTIxMTcsImV4cCI6MjA5Njg4ODExN30.vMTA97993upfnOCs5ja-kxIhDSHbcx1gEQ6itNm5BBk";
+        string baseSupUrl = (Environment.GetEnvironmentVariable("PYROSYNC_SUPABASE_URL") ?? "").Trim().TrimEnd('/');
+        string supKey = (Environment.GetEnvironmentVariable("PYROSYNC_SUPABASE_ANON_KEY") ?? "").Trim();
+        if (string.IsNullOrEmpty(baseSupUrl) || string.IsNullOrEmpty(supKey))
+        {
+            Console.WriteLine("Set PYROSYNC_SUPABASE_URL and PYROSYNC_SUPABASE_ANON_KEY environment variables to run maintenance cloud verification.");
+            return 1;
+        }
+        string supUrl = $"{baseSupUrl}/rest/v1";
         http.DefaultRequestHeaders.Add("apikey", supKey);
         http.DefaultRequestHeaders.Add("Authorization", $"Bearer {supKey}");
 

@@ -492,18 +492,20 @@ public class ConnectedPumpsReconciliationTests
         string finalCalcHtml = File.ReadAllText(finalCalcPath);
         string dayTotalHtml = File.ReadAllText(dayTotalPath);
 
-        // Assert Total DSM Short row in FinalCalculationPrintTemplate.html
-        Assert.Contains("id=\"trDsmShort\"", finalCalcHtml);
-        Assert.Contains("Total DSM Short", finalCalcHtml);
-        Assert.Contains("#c62828", finalCalcHtml);
+        // Assert DSM Short column and reconciliation Short styling in FinalCalculationPrintTemplate.html
+        Assert.Contains("class=\"col-short\"", finalCalcHtml);
+        Assert.Contains(">Short<", finalCalcHtml);
+        Assert.Contains("catLower.indexOf('short')", finalCalcHtml);
+        Assert.Contains("#D32F2F", finalCalcHtml);
 
         // Assert pure meter gross header in FinalCalculationPrintTemplate.html
         Assert.Contains("totalFuelAmount", finalCalcHtml);
 
-        // Assert Total DSM Short row in DayTotalPrintTemplate.html
-        Assert.Contains("id=\"trDsmShort\"", dayTotalHtml);
-        Assert.Contains("Total DSM Short", dayTotalHtml);
-        Assert.Contains("#c62828", dayTotalHtml);
+        // Assert DSM Short column and reconciliation Short styling in DayTotalPrintTemplate.html
+        Assert.Contains("class=\"col-short\"", dayTotalHtml);
+        Assert.Contains(">Short<", dayTotalHtml);
+        Assert.Contains("catLower.indexOf('short')", dayTotalHtml);
+        Assert.Contains("#D32F2F", dayTotalHtml);
     }
 
     [Fact]

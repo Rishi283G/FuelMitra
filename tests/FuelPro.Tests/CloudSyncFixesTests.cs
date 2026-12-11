@@ -457,21 +457,15 @@ public class CloudSyncFixesTests : IDisposable
     // ═══════════════════════════════════════════════════════════════════════
 
     [Fact]
-    public async Task GeneratePairingCode_MissingCloudTablePgrst205_ReturnsActionableMigrationGuidance()
+    public async Task GeneratePairingCode_MissingCloudEndpoint404_ReturnsActionableError()
     {
         var handler = new CapturingHttpHandler((req, _) =>
         {
-            if (req.RequestUri!.PathAndQuery.Contains("StationPairingCodes"))
+            if (req.RequestUri!.PathAndQuery.Contains("functions/v1/station-device-admin"))
             {
-                var pgrst205 = JsonConvert.SerializeObject(new
-                {
-                    code = "PGRST205",
-                    message = "Could not find the table 'public.StationPairingCodes' in the schema cache",
-                    hint = "Perhaps you meant the table 'public.AdditionalSettings'"
-                });
                 return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)
                 {
-                    Content = new StringContent(pgrst205, Encoding.UTF8, "application/json")
+                    Content = new StringContent("{\"message\":\"Function not found\"}", Encoding.UTF8, "application/json")
                 });
             }
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("[]") });
@@ -494,31 +488,25 @@ public class CloudSyncFixesTests : IDisposable
 
         Assert.False(result.Success);
         Assert.Null(result.Data);
-        Assert.Contains("PGRST205", result.Error);
-        Assert.Contains("StationPairingCodes", result.Error);
-        Assert.Contains("20261121_multi_computer_tables.sql", result.Error);
-        Assert.DoesNotContain("AdditionalSettings", result.Error);
+        Assert.Contains("station-device-admin", result.Error);
     }
 
     [Fact]
-    public async Task GeneratePairingCode_PrimaryDeviceRegistrationFails_DoesNotReturnPairingCode()
+    public async Task GeneratePairingCode_ServerDenied_DoesNotFallbackToDirectRest_AndDoesNotReturnPairingCode()
     {
+        bool touchedDirectTable = false;
         var handler = new CapturingHttpHandler((req, _) =>
         {
             var path = req.RequestUri!.PathAndQuery;
-            if (path.Contains("StationPairingCodes"))
+            if (path.Contains("/rest/v1/StationDevices") || path.Contains("/rest/v1/StationPairingCodes"))
             {
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created)
-                {
-                    Content = new StringContent("[]", Encoding.UTF8, "application/json")
-                });
+                touchedDirectTable = true;
             }
-
-            if (path.Contains("StationDevices"))
+            if (path.Contains("functions/v1/station-device-admin"))
             {
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound)
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
                 {
-                    Content = new StringContent("{\"code\":\"PGRST205\",\"message\":\"Could not find the table 'public.StationDevices' in the schema cache\"}", Encoding.UTF8, "application/json")
+                    Content = new StringContent("{\"success\":false,\"code\":\"FORBIDDEN_NOT_PRIMARY\",\"error\":\"Only the Primary computer can create pairing codes.\"}", Encoding.UTF8, "application/json")
                 });
             }
 
@@ -542,92 +530,121 @@ public class CloudSyncFixesTests : IDisposable
 
         Assert.False(result.Success);
         Assert.Null(result.Data);
-        Assert.Contains("StationDevices", result.Error);
+        Assert.False(touchedDirectTable);
+        Assert.Contains("Primary", result.Error);
     }
 
     [Fact]
     public async Task GenerateAndRedeemPairingCode_EndToEndFlow_PublishesRedeemsRegistersAndIsolatesStation()
     {
         var storedCodes = new Dictionary<string, JObject>();
-        var storedDevices = new List<JObject>();
+        var storedDevices = new List<JObject>
+        {
+            new()
+            {
+                ["station_id"] = "STATION-PAIR-01",
+                ["MachineId"] = "PC-PRIMARY",
+                ["MachineName"] = "Primary-PC",
+                ["Role"] = "Primary",
+                ["IsAuthorized"] = true
+            }
+        };
 
         var handler = new CapturingHttpHandler((req, body) =>
         {
             var path = req.RequestUri!.PathAndQuery;
-            if (req.Method == HttpMethod.Post && path.Contains("StationPairingCodes") && !string.IsNullOrEmpty(body))
+            if (req.Method == HttpMethod.Post && path.Contains("functions/v1/station-device-admin") && !string.IsNullOrEmpty(body))
             {
-                var arr = JArray.Parse(body);
-                foreach (JObject rec in arr)
-                {
-                    storedCodes[rec["PairingCode"]!.ToString()] = rec;
-                }
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created)
-                {
-                    Content = new StringContent(body, Encoding.UTF8, "application/json")
-                });
-            }
+                var payload = JObject.Parse(body);
+                var action = payload["action"]?.ToString() ?? "";
 
-            if (req.Method == HttpMethod.Post && path.Contains("StationDevices") && !string.IsNullOrEmpty(body))
-            {
-                var arr = JArray.Parse(body);
-                foreach (JObject dev in arr)
+                if (action == "create_pairing_code")
                 {
-                    storedDevices.RemoveAll(d =>
-                        string.Equals(d["station_id"]?.ToString(), dev["station_id"]?.ToString(), StringComparison.OrdinalIgnoreCase) &&
-                        string.Equals(d["MachineId"]?.ToString(), dev["MachineId"]?.ToString(), StringComparison.OrdinalIgnoreCase));
-                    storedDevices.Add(dev);
-                }
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.Created)
-                {
-                    Content = new StringContent(body, Encoding.UTF8, "application/json")
-                });
-            }
-
-            if (req.Method == HttpMethod.Post && path.Contains("rpc/redeem_station_pairing_code") && !string.IsNullOrEmpty(body))
-            {
-                var args = JObject.Parse(body);
-                var code = args["p_pairing_code"]!.ToString();
-                if (!storedCodes.TryGetValue(code, out var rec))
-                {
+                    var code = payload["pairing_code"]!.ToString();
+                    storedCodes[code] = new JObject
+                    {
+                        ["PairingCode"] = code,
+                        ["station_id"] = payload["station_id"]!.ToString().ToUpperInvariant(),
+                        ["IsUsed"] = false
+                    };
                     return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
                     {
-                        Content = new StringContent(JsonConvert.SerializeObject(new { success = false, error = "Invalid pairing code." }))
+                        Content = new StringContent(JsonConvert.SerializeObject(new { success = true, code = "CREATED" }), Encoding.UTF8, "application/json")
                     });
                 }
 
-                var rpcOk = JsonConvert.SerializeObject(new
+                if (action == "redeem_pairing_code")
                 {
-                    success = true,
-                    station_id = rec["station_id"]!.ToString(),
-                    encrypted_credentials = rec["EncryptedCredentials"]!.ToString()
-                });
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(rpcOk, Encoding.UTF8, "application/json")
-                });
-            }
-
-            if (req.Method == HttpMethod.Get && path.Contains("StationDevices"))
-            {
-                IEnumerable<JObject> filtered = storedDevices;
-                var mIdx = path.IndexOf("MachineId=eq.", StringComparison.OrdinalIgnoreCase);
-                if (mIdx >= 0)
-                {
-                    var rest = path.Substring(mIdx + "MachineId=eq.".Length);
-                    var amp = rest.IndexOf('&');
-                    var targetMachine = Uri.UnescapeDataString(amp >= 0 ? rest.Substring(0, amp) : rest);
-                    filtered = filtered.Where(d => string.Equals(d["MachineId"]?.ToString(), targetMachine, StringComparison.OrdinalIgnoreCase));
+                    var code = payload["pairing_code"]!.ToString().ToUpperInvariant();
+                    if (!storedCodes.TryGetValue(code, out var rec) || rec["IsUsed"]!.Value<bool>())
+                    {
+                        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.BadRequest)
+                        {
+                            Content = new StringContent(JsonConvert.SerializeObject(new { success = false, error = "Invalid or used pairing code." }), Encoding.UTF8, "application/json")
+                        });
+                    }
+                    rec["IsUsed"] = true;
+                    var station = rec["station_id"]!.ToString();
+                    var mId = payload["machine_id"]!.ToString();
+                    storedDevices.Add(new JObject
+                    {
+                        ["station_id"] = station,
+                        ["MachineId"] = mId,
+                        ["MachineName"] = payload["machine_name"]!.ToString(),
+                        ["Role"] = "Secondary",
+                        ["IsAuthorized"] = true,
+                        ["PublicKeySpki"] = payload["public_key_spki"]?.ToString()
+                    });
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(JsonConvert.SerializeObject(new { success = true, station_id = station, role = "Secondary" }), Encoding.UTF8, "application/json")
+                    });
                 }
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+
+                if (action == "list_devices")
                 {
-                    Content = new StringContent(new JArray(filtered).ToString(), Encoding.UTF8, "application/json")
-                });
+                    var st = payload["station_id"]!.ToString();
+                    var matching = storedDevices.Where(d => string.Equals(d["station_id"]?.ToString(), st, StringComparison.OrdinalIgnoreCase)).ToList();
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(JsonConvert.SerializeObject(new { success = true, devices = matching }), Encoding.UTF8, "application/json")
+                    });
+                }
+
+                if (action == "set_authorization")
+                {
+                    var target = storedDevices.First(d => d["MachineId"]!.ToString() == payload["target_machine_id"]!.ToString());
+                    target["IsAuthorized"] = payload["is_authorized"]!.Value<bool>();
+                    target["RevocationReason"] = payload["reason"]?.ToString();
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(JsonConvert.SerializeObject(new { success = true }), Encoding.UTF8, "application/json")
+                    });
+                }
+
+                if (action == "check_and_heartbeat")
+                {
+                    var mId = payload["machine_id"]!.ToString();
+                    var dev = storedDevices.First(d => d["MachineId"]!.ToString() == mId);
+                    var isAuth = dev["IsAuthorized"]!.Value<bool>();
+                    return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+                    {
+                        Content = new StringContent(JsonConvert.SerializeObject(new
+                        {
+                            success = true,
+                            registered = true,
+                            is_authorized = isAuth,
+                            role = dev["Role"]!.ToString(),
+                            revocation_reason = dev["RevocationReason"]?.ToString()
+                        }), Encoding.UTF8, "application/json")
+                    });
+                }
             }
 
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         });
 
-        // 1. Primary publishes code
+        // 1. Primary publishes code + encrypted bootstrap bundle
         using var spPrimary = BuildServices(handler);
         var primaryConfig = spPrimary.GetRequiredService<SyncConfigService>();
         await primaryConfig.SaveSettingsAsync(new SyncSettings
@@ -641,12 +658,13 @@ public class CloudSyncFixesTests : IDisposable
         });
 
         var primaryPairing = spPrimary.GetRequiredService<StationPairingService>();
-        var genRes = await primaryPairing.GeneratePairingCodeAsync();
+        var genRes = await primaryPairing.GeneratePairingCodeWithBundleAsync();
         Assert.True(genRes.Success, genRes.Error);
-        Assert.StartsWith("PYRO-", genRes.Data);
+        Assert.StartsWith("PYRO-", genRes.Data!.FormattedCode);
+        Assert.StartsWith(FuelPro.Sync.Security.PairingBootstrapCrypto.TokenPrefix, genRes.Data.BootstrapToken);
         Assert.Single(storedCodes);
 
-        // 2. Secondary redeems code in its own SQLite DB
+        // 2. Fresh Blank Secondary redeems bundle + code in its own SQLite DB (zero preconfigured URL/key!)
         var secDbPath = System.IO.Path.Combine(System.IO.Path.GetTempPath(), $"fuelpro_sec_{Guid.NewGuid():N}.db");
         try
         {
@@ -669,14 +687,14 @@ public class CloudSyncFixesTests : IDisposable
             });
 
             var secPairing = spSecondary.GetRequiredService<StationPairingService>();
-            var redeemRes = await secPairing.RedeemPairingCodeAsync(genRes.Data!, "Office-PC-2", "https://mock.supabase.co", "anon-client-key");
+            var redeemRes = await secPairing.RedeemPairingBundleAndCodeAsync(genRes.Data.BootstrapToken, genRes.Data.FormattedCode, "Office-PC-2");
 
             Assert.True(redeemRes.Success, redeemRes.Error);
             Assert.Equal("STATION-PAIR-01", redeemRes.Data!.StationId);
             Assert.True(redeemRes.Data.SyncEnabled);
             Assert.Equal(2, storedDevices.Count);
             Assert.Contains(storedDevices, d => d["MachineId"]?.ToString() == "PC-PRIMARY" && d["Role"]?.ToString() == "Primary");
-            Assert.Contains(storedDevices, d => d["MachineId"]?.ToString() == "PC-SECONDARY" && d["Role"]?.ToString() == "Secondary");
+            Assert.Contains(storedDevices, d => d["MachineId"]?.ToString() == "PC-SECONDARY" && d["Role"]?.ToString() == "Secondary" && !string.IsNullOrWhiteSpace(d["PublicKeySpki"]?.ToString()));
 
             // 3. List, check authorization, and revoke secondary
             var devices = await primaryPairing.ListStationDevicesAsync("STATION-PAIR-01");

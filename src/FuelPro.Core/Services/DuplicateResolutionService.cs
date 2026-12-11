@@ -387,6 +387,16 @@ public class DuplicateResolutionService
             {
                 db.Set<CreditorRepayment>().RemoveRange(toDelete);
                 await db.SaveChangesAsync();
+
+                var mappingsToDelete = await db.Set<SyncIdMapping>()
+                    .Where(m => m.TableName == "CreditorRepayments" && duplicateRepaymentIds.Contains(m.LocalId))
+                    .ToListAsync();
+                if (mappingsToDelete.Count > 0)
+                {
+                    db.Set<SyncIdMapping>().RemoveRange(mappingsToDelete);
+                    await db.SaveChangesAsync();
+                }
+
                 await transaction.CommitAsync();
 
                 var msg = $"Deleted {toDelete.Count} duplicate CreditorRepayment row(s): IDs [{string.Join(", ", toDelete.Select(r => r.CreditorRepaymentId))}].";
@@ -402,6 +412,159 @@ public class DuplicateResolutionService
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to delete duplicate CreditorRepayments");
+            return Result<string>.Fail($"Delete failed: {ex.Message}");
+        }
+    }
+
+    public async Task<Result<string>> DeleteDuplicateCashDenominationsAsync(List<int> duplicateCashIds)
+    {
+        if (duplicateCashIds == null || duplicateCashIds.Count == 0)
+            return Result<string>.Fail("No CashDenomination IDs provided.");
+
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<DbContext>();
+
+            var toDelete = await db.Set<CashDenomination>()
+                .Where(c => duplicateCashIds.Contains(c.CashDenomId))
+                .ToListAsync();
+
+            if (toDelete.Count == 0)
+                return Result<string>.Fail("None of the specified CashDenomination IDs were found.");
+
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            try
+            {
+                db.Set<CashDenomination>().RemoveRange(toDelete);
+                await db.SaveChangesAsync();
+
+                var mappingsToDelete = await db.Set<SyncIdMapping>()
+                    .Where(m => m.TableName == "CashDenominations" && duplicateCashIds.Contains(m.LocalId))
+                    .ToListAsync();
+                if (mappingsToDelete.Count > 0)
+                {
+                    db.Set<SyncIdMapping>().RemoveRange(mappingsToDelete);
+                    await db.SaveChangesAsync();
+                }
+
+                await transaction.CommitAsync();
+                var msg = $"Deleted {toDelete.Count} duplicate CashDenomination row(s): IDs [{string.Join(", ", toDelete.Select(c => c.CashDenomId))}].";
+                _logger.Information(msg);
+                DsmEntryService.RaiseDsmEntryChanged();
+                return Result<string>.Ok(msg);
+            }
+            catch (Exception)
+            {
+                await transaction.RollbackAsync();
+                throw;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to delete duplicate CashDenominations");
+            return Result<string>.Fail($"Delete failed: {ex.Message}");
+        }
+    }
+
+    public async Task<Result<string>> DeleteDuplicatePaymentCollectionsAsync(List<int> duplicatePaymentIds)
+    {
+        if (duplicatePaymentIds == null || duplicatePaymentIds.Count == 0)
+            return Result<string>.Fail("No PaymentCollection IDs provided.");
+
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<DbContext>();
+
+            var toDelete = await db.Set<PaymentCollection>()
+                .Where(p => duplicatePaymentIds.Contains(p.PaymentId))
+                .ToListAsync();
+
+            if (toDelete.Count == 0)
+                return Result<string>.Fail("None of the specified PaymentCollection IDs were found.");
+
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            try
+            {
+                db.Set<PaymentCollection>().RemoveRange(toDelete);
+                await db.SaveChangesAsync();
+
+                var mappingsToDelete = await db.Set<SyncIdMapping>()
+                    .Where(m => m.TableName == "PaymentCollections" && duplicatePaymentIds.Contains(m.LocalId))
+                    .ToListAsync();
+                if (mappingsToDelete.Count > 0)
+                {
+                    db.Set<SyncIdMapping>().RemoveRange(mappingsToDelete);
+                    await db.SaveChangesAsync();
+                }
+
+                await transaction.CommitAsync();
+                var msg = $"Deleted {toDelete.Count} duplicate PaymentCollection row(s): IDs [{string.Join(", ", toDelete.Select(p => p.PaymentId))}].";
+                _logger.Information(msg);
+                DsmEntryService.RaiseDsmEntryChanged();
+                return Result<string>.Ok(msg);
+            }
+            catch (Exception)
+            {
+                await transaction.RollbackAsync();
+                throw;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to delete duplicate PaymentCollections");
+            return Result<string>.Fail($"Delete failed: {ex.Message}");
+        }
+    }
+
+    public async Task<Result<string>> DeleteDuplicatePersonalDebtorsAsync(List<int> duplicatePersonalDebtorIds)
+    {
+        if (duplicatePersonalDebtorIds == null || duplicatePersonalDebtorIds.Count == 0)
+            return Result<string>.Fail("No DsmPersonalDebtor IDs provided.");
+
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<DbContext>();
+
+            var toDelete = await db.Set<DsmPersonalDebtor>()
+                .Where(p => duplicatePersonalDebtorIds.Contains(p.Id))
+                .ToListAsync();
+
+            if (toDelete.Count == 0)
+                return Result<string>.Fail("None of the specified DsmPersonalDebtor IDs were found.");
+
+            await using var transaction = await db.Database.BeginTransactionAsync();
+            try
+            {
+                db.Set<DsmPersonalDebtor>().RemoveRange(toDelete);
+                await db.SaveChangesAsync();
+
+                var mappingsToDelete = await db.Set<SyncIdMapping>()
+                    .Where(m => m.TableName == "DsmPersonalDebtors" && duplicatePersonalDebtorIds.Contains(m.LocalId))
+                    .ToListAsync();
+                if (mappingsToDelete.Count > 0)
+                {
+                    db.Set<SyncIdMapping>().RemoveRange(mappingsToDelete);
+                    await db.SaveChangesAsync();
+                }
+
+                await transaction.CommitAsync();
+                var msg = $"Deleted {toDelete.Count} duplicate DsmPersonalDebtor row(s): IDs [{string.Join(", ", toDelete.Select(p => p.Id))}].";
+                _logger.Information(msg);
+                DsmEntryService.RaiseDsmEntryChanged();
+                return Result<string>.Ok(msg);
+            }
+            catch (Exception)
+            {
+                await transaction.RollbackAsync();
+                throw;
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to delete duplicate DsmPersonalDebtors");
             return Result<string>.Fail($"Delete failed: {ex.Message}");
         }
     }

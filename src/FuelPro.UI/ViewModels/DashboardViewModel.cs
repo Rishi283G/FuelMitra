@@ -12,7 +12,7 @@ using System.Linq;
 
 namespace FuelPro.UI.ViewModels;
 
-public partial class DashboardViewModel : ObservableObject
+public partial class DashboardViewModel : ObservableObject, IDisposable
 {
     private readonly ShiftCalculationService _calcService;
     private readonly IShiftRepository _shiftRepository;
@@ -122,6 +122,9 @@ public partial class DashboardViewModel : ObservableObject
     [ObservableProperty] private bool _showIntegrityWarning;
     [ObservableProperty] private string _integrityWarningMessage = "";
 
+    private int _pendingReloadQueued;
+    private bool _disposed;
+
     public DashboardViewModel()
     {
         _calcService = App.Services.GetRequiredService<ShiftCalculationService>();
@@ -137,8 +140,47 @@ public partial class DashboardViewModel : ObservableObject
             IntegrityWarningMessage = $"⚠️ Database integrity issues detected: {App.StartupIntegrityReport.DuplicateDsmEntries} duplicate DSM entries, {App.StartupIntegrityReport.DuplicateDebitEntries} duplicate debits, {App.StartupIntegrityReport.OrphanRecords} orphans. Please contact administrator or check Developer Tools → Data Integrity.";
         }
 
+        if (App.Services != null)
+        {
+            DsmEntryService.DsmEntryChanged += OnOperationalDataChanged;
+            DsmEntryService.DebtorChanged += OnOperationalDataChanged;
+        }
+
         _ = LoadDataAsync();
         _ = LoadAgsDataAsync();
+    }
+
+    private void OnOperationalDataChanged()
+    {
+        if (_disposed) return;
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.HasShutdownStarted && !dispatcher.HasShutdownFinished && dispatcher.Thread.IsAlive)
+        {
+            if (System.Threading.Interlocked.Exchange(ref _pendingReloadQueued, 1) == 0)
+            {
+                dispatcher.InvokeAsync(async () =>
+                {
+                    System.Threading.Interlocked.Exchange(ref _pendingReloadQueued, 0);
+                    if (!_disposed)
+                    {
+                        await LoadDataAsync();
+                    }
+                });
+            }
+        }
+        else
+        {
+            _ = LoadDataAsync();
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        DsmEntryService.DsmEntryChanged -= OnOperationalDataChanged;
+        DsmEntryService.DebtorChanged -= OnOperationalDataChanged;
+        GC.SuppressFinalize(this);
     }
 
     [RelayCommand]

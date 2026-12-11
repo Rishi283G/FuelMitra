@@ -81,16 +81,26 @@ public interface IOilDefManagementService
 public class OilDefManagementService : IOilDefManagementService
 {
     private readonly AuthService? _authService;
+    private readonly IComputerCapabilityService? _capabilityService;
 
-    public OilDefManagementService(AuthService? authService = null)
+    public OilDefManagementService(AuthService? authService = null, IComputerCapabilityService? capabilityService = null)
     {
         _authService = authService;
+        _capabilityService = capabilityService;
     }
 
-    public bool CanManageOilDef => _authService?.CanManageOilDef ?? false;
+    public bool CanManageOilDef =>
+        (_authService?.CanManageOilDef ?? false) && (_capabilityService?.CanModifyOperationalData ?? true);
 
-    public void EnsureAuthorized(string? actionDescription = null) =>
+    public void EnsureAuthorized(string? actionDescription = null)
+    {
         OilDefAdminSalePersistence.EnsureAuthorized(_authService, actionDescription);
+        var capCheck = _capabilityService?.EnsureCanModifyOperationalData(actionDescription);
+        if (capCheck != null && !capCheck.Success)
+        {
+            throw new UnauthorizedAccessException(capCheck.Error);
+        }
+    }
 
     public async Task<OilDefDailyLog> SaveSaleAsync(
         FuelProDbContext context,

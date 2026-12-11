@@ -1076,46 +1076,21 @@ public class Batch1OperationalReliabilityTests : IDisposable
         var handler = new IssueCStubHandler((req, _) =>
         {
             var path = req.RequestUri!.PathAndQuery;
-            if (path.Contains("rpc/complete_dsm_approval", StringComparison.OrdinalIgnoreCase))
+            if (path.Contains("functions/v1/dsm-submission-admin", StringComparison.OrdinalIgnoreCase))
             {
                 Interlocked.Increment(ref completeRpcCalls);
                 return new HttpResponseMessage(HttpStatusCode.NotFound)
                 {
-                    Content = new StringContent("{\"code\":\"PGRST202\",\"message\":\"Could not find the function public.complete_dsm_approval\"}", Encoding.UTF8, "application/json")
+                    Content = new StringContent("{\"message\":\"Function not found\"}", Encoding.UTF8, "application/json")
                 };
             }
 
             if (req.Method == HttpMethod.Patch && path.Contains("DsmSubmissions", StringComparison.OrdinalIgnoreCase))
             {
                 Interlocked.Increment(ref patchCalls);
-                if (patchBehavior == "network_error")
-                {
-                    throw new HttpRequestException("Simulated transient timeout after remote commit");
-                }
-                if (patchBehavior == "empty")
-                {
-                    return new HttpResponseMessage(HttpStatusCode.OK)
-                    {
-                        Content = new StringContent("[]", Encoding.UTF8, "application/json")
-                    };
-                }
                 return new HttpResponseMessage(HttpStatusCode.OK)
                 {
-                    Content = new StringContent(JsonConvert.SerializeObject(new[]
-                    {
-                        new { id = currentSubId, Status = "Approved", ApprovalLockId = currentLockId }
-                    }), Encoding.UTF8, "application/json")
-                };
-            }
-
-            if (req.Method == HttpMethod.Get && path.Contains("DsmSubmissions", StringComparison.OrdinalIgnoreCase))
-            {
-                return new HttpResponseMessage(HttpStatusCode.OK)
-                {
-                    Content = new StringContent(JsonConvert.SerializeObject(new[]
-                    {
-                        new { id = currentSubId, Status = "Approved", ApprovalLockId = currentLockId }
-                    }), Encoding.UTF8, "application/json")
+                    Content = new StringContent("[]", Encoding.UTF8, "application/json")
                 };
             }
 
@@ -1137,33 +1112,13 @@ public class Batch1OperationalReliabilityTests : IDisposable
 
         var dsmSvc = new SupabaseDsmService(sp.GetRequiredService<SyncConfigService>(), new HttpClient(handler));
 
-        // 1) First call probes RPC -> 404 PGRST202 -> caches baseUrl -> falls back to PATCH
+        // 1) Even in Single-PC mode, missing dsm-submission-admin MUST NOT fall back to direct REST PATCH DsmSubmissions
         var res1 = await dsmSvc.CompleteSubmissionApprovalAsync(currentSubId, "PC-01", currentLockId);
-        Assert.True(res1.Success, res1.Error);
+        Assert.False(res1.Success);
         Assert.Equal(1, completeRpcCalls);
-        Assert.Equal(1, patchCalls);
+        Assert.Equal(0, patchCalls);
 
-        // 2) Second call on same Single-PC station skips missing RPC completely!
-        currentSubId = Guid.NewGuid();
-        currentLockId = "lock-2";
-        var res2 = await dsmSvc.CompleteSubmissionApprovalAsync(currentSubId, "PC-01", currentLockId);
-        Assert.True(res2.Success, res2.Error);
-        Assert.Equal(1, completeRpcCalls);
-        Assert.Equal(2, patchCalls);
-
-        // 3) 0-row PATCH with remote already Approved under same lockId -> confirmed Result.Ok
-        patchBehavior = "empty";
-        var res3 = await dsmSvc.CompleteSubmissionApprovalAsync(currentSubId, "PC-01", currentLockId);
-        Assert.True(res3.Success, res3.Error);
-        Assert.Equal(3, patchCalls);
-
-        // 4) Transient network exception after remote commit -> verified remotely -> Result.Ok
-        patchBehavior = "network_error";
-        var res4 = await dsmSvc.CompleteSubmissionApprovalAsync(currentSubId, "PC-01", currentLockId);
-        Assert.True(res4.Success, res4.Error);
-        Assert.Equal(4, patchCalls);
-
-        // 5) MultiComputerEnabled = true MUST still require RPC and fail on 404 (no single-PC fallback/bypass)
+        // 2) MultiComputerEnabled = true MUST also fail closed with zero REST PATCH fallback
         await sp.GetRequiredService<SyncConfigService>().SaveSettingsAsync(new SyncSettings
         {
             SyncEnabled = true,
@@ -1176,6 +1131,8 @@ public class Batch1OperationalReliabilityTests : IDisposable
         var resMulti = await dsmSvc.CompleteSubmissionApprovalAsync(currentSubId, "PC-01", currentLockId);
         Assert.False(resMulti.Success);
         Assert.Equal(2, completeRpcCalls);
+        Assert.Equal(0, patchCalls);
+        _ = patchBehavior;
     }
 
     private sealed class IssueCStubHandler : HttpMessageHandler

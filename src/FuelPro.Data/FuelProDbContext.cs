@@ -24,6 +24,11 @@ public class FuelProDbContext : DbContext
                 }
             }
         }
+
+        if (Database.IsSqlite())
+        {
+            SqliteLegacySchemaEnsurer.EnsureUpgradedIfExistingFile(Database.GetDbConnection());
+        }
     }
 
     public DbSet<User> Users => Set<User>();
@@ -45,6 +50,7 @@ public class FuelProDbContext : DbContext
     public DbSet<OpeningBalance> OpeningBalances => Set<OpeningBalance>();
     public DbSet<SyncChangeLog> SyncChangeLogs => Set<SyncChangeLog>();
     public DbSet<SyncIdMapping> SyncIdMappings => Set<SyncIdMapping>();
+    public DbSet<SyncTombstone> SyncTombstones => Set<SyncTombstone>();
     public DbSet<FuelProfitMargin> FuelProfitMargins => Set<FuelProfitMargin>();
     public DbSet<ProductMaster> ProductMasters => Set<ProductMaster>();
     public DbSet<OilDefInventory> OilDefInventories => Set<OilDefInventory>();
@@ -363,6 +369,7 @@ public class FuelProDbContext : DbContext
         {
             entity.HasIndex(e => e.MobileNumber).IsUnique();
             entity.HasIndex(e => e.EmployeeCode);
+            entity.Property(e => e.IsCloudAuthSynced).HasDefaultValue(true);
         });
 
         // DsmPumpAssignment
@@ -471,6 +478,12 @@ public class FuelProDbContext : DbContext
             entity.HasIndex(e => new { e.DsmName, e.Date });
             entity.HasIndex(e => e.TargetDsmName);
         });
+
+        modelBuilder.Entity<SyncTombstone>(entity =>
+        {
+            entity.HasIndex(e => new { e.StationId, e.TableName, e.RecordGuid }).IsUnique();
+            entity.HasIndex(e => new { e.TableName, e.RecordGuid });
+        });
     }
 
     public override int SaveChanges()
@@ -500,6 +513,10 @@ public class FuelProDbContext : DbContext
 
     public override async Task<int> SaveChangesAsync(System.Threading.CancellationToken cancellationToken = default)
     {
+        if (Database.IsSqlite())
+        {
+            SqliteLegacySchemaEnsurer.EnsureUpgradedIfExistingFile(Database.GetDbConnection());
+        }
         var changes = CaptureChanges();
         try
         {
@@ -548,7 +565,7 @@ public class FuelProDbContext : DbContext
 
         foreach (var entry in entries)
         {
-            if (entry.Entity is SyncChangeLog || entry.Entity is OuterExpense) continue;
+            if (entry.Entity is SyncChangeLog || entry.Entity is OuterExpense || entry.Entity is SyncTombstone) continue;
             if (entry.Entity.GetType().Namespace?.StartsWith("FuelPro.Core.Models") != true) continue;
 
             if (entry.State == EntityState.Added)
@@ -562,6 +579,8 @@ public class FuelProDbContext : DbContext
             }
             else if (entry.State == EntityState.Modified)
             {
+                if (!HasRealPersistedModification(entry)) continue;
+
                 list.Add(new CapturedChange
                 {
                     Entity = entry.Entity,
@@ -667,55 +686,180 @@ public class FuelProDbContext : DbContext
         }
     }
 
-    private void SaveChangeLogs(List<CapturedChange> changes)
+    private static bool AreTrackValuesEqual(object? left, object? right)
     {
-        if (changes.Count == 0) return;
-
-        foreach (var change in changes)
-        {
-            var recordId = change.Operation == "INSERT" ? GetPrimaryKeyValue(change.Entity) : change.RecordId;
-            if (recordId == 0) continue; // Skip if no valid key
-
-            var log = new SyncChangeLog
-            {
-                TableName = change.TableName,
-                RecordId = recordId,
-                Operation = change.Operation,
-                CreatedAt = DateTime.Now,
-                IsSynced = false,
-                SyncGuid = Guid.NewGuid().ToString(),
-                RecordGuid = change.RecordGuid
-            };
-            PopulateStationAndMachine(log);
-            SyncChangeLogs.Add(log);
-        }
-
-        base.SaveChanges();
+        if (ReferenceEquals(left, right)) return true;
+        if (left == null || right == null) return false;
+        if (left is decimal ld && right is decimal rd) return ld == rd;
+        if (left is DateTime ldt && right is DateTime rdt) return ldt == rdt && ldt.Kind == rdt.Kind;
+        return Equals(left, right);
     }
 
-    private async Task SaveChangeLogsAsync(List<CapturedChange> changes)
+    private static bool HasRealPersistedModification(Microsoft.EntityFrameworkCore.ChangeTracking.EntityEntry entry)
     {
-        if (changes.Count == 0) return;
+        foreach (var prop in entry.Properties)
+        {
+            if (prop.Metadata.IsPrimaryKey()) continue;
+            if (!prop.IsModified) continue;
+            if (!AreTrackValuesEqual(prop.OriginalValue, prop.CurrentValue))
+            {
+                return true;
+            }
+        }
+
+        // Fallback for detached Update()/State=Modified calls where OriginalValue was seeded from CurrentValue
+        try
+        {
+            var dbValues = entry.GetDatabaseValues();
+            if (dbValues == null) return false;
+
+            foreach (var prop in entry.Properties)
+            {
+                if (prop.Metadata.IsPrimaryKey()) continue;
+                var dbVal = dbValues[prop.Metadata];
+                if (!AreTrackValuesEqual(dbVal, prop.CurrentValue))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        catch
+        {
+            return true;
+        }
+    }
+
+    private void CoalesceOrAddChangeLogs(List<CapturedChange> changes)
+    {
+        var now = DateTime.Now;
+        var pendingUpdates = new Dictionary<(string TableName, int RecordId, string StationNorm), SyncChangeLog>();
 
         foreach (var change in changes)
         {
             var recordId = change.Operation == "INSERT" ? GetPrimaryKeyValue(change.Entity) : change.RecordId;
             if (recordId == 0) continue;
 
-            var log = new SyncChangeLog
+            var probeLog = new SyncChangeLog
             {
                 TableName = change.TableName,
                 RecordId = recordId,
                 Operation = change.Operation,
-                CreatedAt = DateTime.Now,
+                CreatedAt = now,
                 IsSynced = false,
                 SyncGuid = Guid.NewGuid().ToString(),
                 RecordGuid = change.RecordGuid
             };
-            PopulateStationAndMachine(log);
-            SyncChangeLogs.Add(log);
-        }
+            PopulateStationAndMachine(probeLog);
 
+            if (string.Equals(change.Operation, "UPDATE", StringComparison.Ordinal))
+            {
+                var stationNorm = (probeLog.StationId ?? string.Empty).Trim();
+                var cacheKey = (change.TableName, recordId, stationNorm);
+
+                if (!pendingUpdates.TryGetValue(cacheKey, out var existingUpdate))
+                {
+                    var candidateLogs = SyncChangeLogs
+                        .Where(l => l.TableName == change.TableName && l.RecordId == recordId && !l.IsSynced)
+                        .OrderByDescending(l => l.Id)
+                        .ToList();
+
+                    var latestForStation = candidateLogs.FirstOrDefault(l =>
+                        string.Equals((l.StationId ?? string.Empty).Trim(), stationNorm, StringComparison.OrdinalIgnoreCase));
+
+                    // Never coalesce an UPDATE across a newer pending DELETE
+                    if (latestForStation != null && string.Equals(latestForStation.Operation, "UPDATE", StringComparison.Ordinal))
+                    {
+                        existingUpdate = latestForStation;
+                        pendingUpdates[cacheKey] = existingUpdate;
+                    }
+                }
+
+                if (existingUpdate != null)
+                {
+                    existingUpdate.CreatedAt = now;
+                    existingUpdate.MachineId = probeLog.MachineId;
+                    existingUpdate.NeedsReview = false;
+                    existingUpdate.ReviewReason = null;
+                    if (string.IsNullOrWhiteSpace(existingUpdate.RecordGuid) && !string.IsNullOrWhiteSpace(probeLog.RecordGuid))
+                    {
+                        existingUpdate.RecordGuid = probeLog.RecordGuid;
+                    }
+                    continue;
+                }
+
+                pendingUpdates[cacheKey] = probeLog;
+            }
+            else if (string.Equals(change.Operation, "DELETE", StringComparison.Ordinal))
+            {
+                var stationNorm = (probeLog.StationId ?? string.Empty).Trim();
+                pendingUpdates.Remove((change.TableName, recordId, stationNorm));
+
+                if (!string.IsNullOrWhiteSpace(probeLog.RecordGuid))
+                {
+                    var guidClean = probeLog.RecordGuid.Trim();
+                    var existingTombstone = SyncTombstones.Local.FirstOrDefault(t =>
+                        string.Equals(t.StationId, stationNorm, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(t.TableName, change.TableName, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(t.RecordGuid, guidClean, StringComparison.OrdinalIgnoreCase))
+                        ?? SyncTombstones.FirstOrDefault(t =>
+                            t.StationId == stationNorm &&
+                            t.TableName == change.TableName &&
+                            t.RecordGuid == guidClean);
+
+                    if (existingTombstone != null)
+                    {
+                        existingTombstone.DeletedAtUtc = DateTime.UtcNow;
+                        existingTombstone.LocalRecordId = recordId;
+                        existingTombstone.SourceMachineId = probeLog.MachineId ?? string.Empty;
+                    }
+                    else
+                    {
+                        SyncTombstones.Add(new SyncTombstone
+                        {
+                            StationId = stationNorm,
+                            TableName = change.TableName,
+                            RecordGuid = guidClean,
+                            LocalRecordId = recordId,
+                            SourceMachineId = probeLog.MachineId ?? string.Empty,
+                            DeletedAtUtc = DateTime.UtcNow
+                        });
+                    }
+
+                    // Preserve CashDenomination (DsmEntryId, CashType) -> SyncGuid history so disabling
+                    // and later re-enabling Cash3 reuses its canonical SyncGuid cleanly.
+                    if (change.Entity is CashDenomination cashDel && cashDel.DsmEntryId > 0 && !string.IsNullOrWhiteSpace(cashDel.CashType))
+                    {
+                        var cashKey = $"Sync.CashGuid.{stationNorm}.{cashDel.DsmEntryId}.{cashDel.CashType.Trim().ToUpperInvariant()}";
+                        var existingMeta = AppMeta.Local.FirstOrDefault(m => m.Key == cashKey)
+                            ?? AppMeta.FirstOrDefault(m => m.Key == cashKey);
+                        if (existingMeta != null)
+                        {
+                            existingMeta.Value = guidClean;
+                        }
+                        else
+                        {
+                            AppMeta.Add(new AppMeta { Key = cashKey, Value = guidClean });
+                        }
+                    }
+                }
+            }
+
+            SyncChangeLogs.Add(probeLog);
+        }
+    }
+
+    private void SaveChangeLogs(List<CapturedChange> changes)
+    {
+        if (changes.Count == 0) return;
+        CoalesceOrAddChangeLogs(changes);
+        base.SaveChanges();
+    }
+
+    private async Task SaveChangeLogsAsync(List<CapturedChange> changes)
+    {
+        if (changes.Count == 0) return;
+        CoalesceOrAddChangeLogs(changes);
         await base.SaveChangesAsync();
     }
 

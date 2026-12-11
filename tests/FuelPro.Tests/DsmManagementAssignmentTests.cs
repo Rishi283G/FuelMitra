@@ -403,6 +403,7 @@ public class DsmManagementAssignmentTests : IDisposable
         services.AddLogging();
         services.AddSingleton<IShiftCycleService, ShiftCycleService>();
         services.AddTransient<ISettingsRepository, SettingsRepository>();
+        services.AddTransient<IUserRepository, UserRepository>();
         services.AddTransient<IDsmProfileRepository, DsmProfileRepository>();
         services.AddSingleton<AuthService>();
         services.AddSingleton<SyncConfigService>();

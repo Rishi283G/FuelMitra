@@ -11,10 +11,11 @@
         Background="{DynamicResource MaterialDesign.Brush.Background}"
         TextElement.Foreground="{DynamicResource MaterialDesign.Brush.Foreground}"
         FontFamily="{materialDesign:MaterialDesignFont}"
-        Icon="pack://application:,,,/Resources/fuel-pump-icon.ico">
+        Icon="pack://application:,,,/FuelPro.UI;component/Resources/fuel-pump-icon.ico">
 
     <Window.Resources>
         <BooleanToVisibilityConverter x:Key="BooleanToVisibilityConverter"/>
+        <converters:InverseBoolToVisibilityConverter x:Key="InverseBoolToVisibilityConverter"/>
         <converters:InverseBoolConverter x:Key="InverseBoolConverter"/>
         <converters:IntToColorConverter x:Key="IntToColorConverter"/>
         <converters:IntToVisibilityConverter x:Key="IntToVisibilityConverter"/>
@@ -221,10 +222,11 @@
 
                 <!-- Tab 0: User Management -->
                 <TabItem>
-                    <Grid>
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" PreviewMouseWheel="ScrollViewer_PreviewMouseWheel">
+                    <Grid Margin="0,0,8,0">
                         <Grid.RowDefinitions>
                             <RowDefinition Height="Auto"/>
-                            <RowDefinition Height="*"/>
+                            <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                             <RowDefinition Height="Auto"/>
                         </Grid.RowDefinitions>
@@ -236,10 +238,10 @@
                             <Grid>
                                 <Grid.RowDefinitions>
                                     <RowDefinition Height="Auto"/>
-                                    <RowDefinition Height="*"/>
+                                    <RowDefinition Height="Auto"/>
                                 </Grid.RowDefinitions>
                                 <TextBlock Grid.Row="0" Text="Active Accounts" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,8"/>
-                                <DataGrid Grid.Row="1" ItemsSource="{Binding Users}" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="300" materialDesign:DataGridAssist.CellPadding="12 8">
+                                <DataGrid Grid.Row="1" ItemsSource="{Binding Users}" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="260" materialDesign:DataGridAssist.CellPadding="12 8">
                                     <DataGrid.Columns>
                                         <DataGridTextColumn Header="User ID" Binding="{Binding UserId}" Width="80"/>
                                         <DataGridTextColumn Header="Username" Binding="{Binding Username}" Width="*"/>
@@ -272,7 +274,7 @@
                         </materialDesign:Card>
 
                         <!-- Add User -->
-                        <materialDesign:Card Grid.Row="2" Padding="16" UniformCornerRadius="12" materialDesign:ElevationAssist.Elevation="Dp2">
+                        <materialDesign:Card Grid.Row="2" Padding="16" UniformCornerRadius="12" materialDesign:ElevationAssist.Elevation="Dp2" Margin="0,0,0,16">
                             <StackPanel>
                                 <TextBlock Text="Create Security Profile" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,12"/>
                                 <Grid Margin="0,0,0,12">
@@ -297,7 +299,42 @@
                                 </StackPanel>
                             </StackPanel>
                         </materialDesign:Card>
+
+                        <!-- Sync / Enroll Station Operators (Developer Cloud Auth only) -->
+                        <materialDesign:Card Grid.Row="3" Padding="16" UniformCornerRadius="12" materialDesign:ElevationAssist.Elevation="Dp2">
+                            <StackPanel>
+                                <TextBlock Text="Cloud Operator PIN Enrollment (StationOperators)" FontSize="14" FontWeight="SemiBold" Margin="0,0,0,6"/>
+                                <TextBlock Text="Requires active Developer Cloud Auth (Tab 1). Verifies existing Manager/Owner operator rows idempotently or enrolls an un-enrolled Manager/Owner by validating their current local PIN."
+                                           FontSize="12" Opacity="0.75" TextWrapping="Wrap" Margin="0,0,0,12"/>
+                                <Grid Margin="0,0,0,12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="12"/>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="12"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox Grid.Column="0" Text="{Binding OperatorEnrollmentUsername, UpdateSourceTrigger=PropertyChanged}"
+                                             materialDesign:HintAssist.Hint="Operator Username (optional, to supply PIN)" materialDesign:HintAssist.IsFloating="True"
+                                             Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+                                    <PasswordBox Grid.Column="2" x:Name="OperatorEnrollmentPinBox" PasswordChanged="OperatorEnrollmentPinBox_PasswordChanged"
+                                                 materialDesign:HintAssist.Hint="Operator Current PIN (optional)" materialDesign:HintAssist.IsFloating="True"
+                                                 Style="{StaticResource MaterialDesignOutlinedPasswordBox}"/>
+                                    <Button Grid.Column="4" Content="Sync / Enroll Station Operators" Command="{Binding SyncEnrollStationOperatorsCommand}"
+                                            Height="42" Padding="16,0" Style="{StaticResource MaterialDesignRaisedButton}"/>
+                                </Grid>
+                                <TextBlock Text="{Binding OperatorEnrollmentStatusMessage}" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap" Margin="0,0,0,8" Foreground="#1565C0"/>
+                                <DataGrid ItemsSource="{Binding OperatorEnrollmentResults}" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="180" GridLinesVisibility="Horizontal" materialDesign:DataGridAssist.CellPadding="8 5">
+                                    <DataGrid.Columns>
+                                        <DataGridTextColumn Header="Username" Binding="{Binding Username}" Width="160"/>
+                                        <DataGridTextColumn Header="Status" Binding="{Binding Status}" Width="110" FontWeight="SemiBold"/>
+                                        <DataGridTextColumn Header="Detail" Binding="{Binding Reason}" Width="*"/>
+                                    </DataGrid.Columns>
+                                </DataGrid>
+                            </StackPanel>
+                        </materialDesign:Card>
                     </Grid>
+                    </ScrollViewer>
                 </TabItem>
 
                 <!-- Tab 1: Cloud Configuration -->
@@ -320,33 +357,32 @@
                                 </StackPanel>
 
                                 <!-- Notice/Warning -->
-                                <Border Background="#FFF3E0" BorderBrush="#FFE0B2" BorderThickness="1" CornerRadius="8" Padding="16" Margin="0,0,0,24">
+                                <Border Background="#FFF3E0" BorderBrush="#FFE0B2" BorderThickness="1" CornerRadius="8" Padding="16" Margin="0,0,0,16">
                                     <StackPanel Orientation="Horizontal">
                                         <materialDesign:PackIcon Kind="Alert" Width="20" Height="20" Foreground="#E65100" VerticalAlignment="Center" Margin="0,0,12,0"/>
-                                        <TextBlock Text="Production sync configuration is locked by default. Click 'Unlock Configuration' to perform modifications." VerticalAlignment="Center" Foreground="#E65100" FontWeight="SemiBold" FontSize="12"/>
+                                        <TextBlock Text="Production sync configuration is locked and masked by default. Click 'Unlock Settings' to edit endpoint settings. Privileged service_role keys are stored server-side only (never on desktop)." VerticalAlignment="Center" Foreground="#E65100" FontWeight="SemiBold" FontSize="12" TextWrapping="Wrap"/>
                                     </StackPanel>
                                 </Border>
 
-                                <!-- Supabase Settings Row -->
-                                <Grid Margin="0,0,0,16">
-                                    <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="*"/>
-                                    </Grid.ColumnDefinitions>
-                                    <TextBox Text="{Binding SupabaseUrl, UpdateSourceTrigger=PropertyChanged}"
-                                             IsReadOnly="{Binding IsConfigLocked}"
+                                <!-- Masked Read-Only View When Locked -->
+                                <StackPanel Visibility="{Binding IsConfigLocked, Converter={StaticResource BooleanToVisibilityConverter}}" Margin="0,0,0,16">
+                                    <TextBox Text="{Binding MaskedSupabaseUrl, Mode=OneWay}" IsReadOnly="True" Margin="0,0,0,12"
+                                             materialDesign:HintAssist.Hint="Supabase Endpoint (Masked)" materialDesign:HintAssist.IsFloating="True"
+                                             Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+                                    <TextBox Text="{Binding MaskedSupabaseApiKey, Mode=OneWay}" IsReadOnly="True"
+                                             materialDesign:HintAssist.Hint="Supabase Client Anon Key (Masked &amp; DPAPI Protected)" materialDesign:HintAssist.IsFloating="True"
+                                             Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+                                </StackPanel>
+
+                                <!-- Editable View ONLY When Explicitly Unlocked by Developer -->
+                                <StackPanel Visibility="{Binding IsConfigLocked, Converter={StaticResource InverseBoolToVisibilityConverter}}" Margin="0,0,0,16">
+                                    <TextBox Text="{Binding SupabaseUrl, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,12"
                                              materialDesign:HintAssist.Hint="Supabase URL" materialDesign:HintAssist.IsFloating="True"
                                              Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
-                                </Grid>
-
-                                 <TextBox Text="{Binding SupabaseApiKey, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,16"
-                                          IsReadOnly="{Binding IsConfigLocked}"
-                                          materialDesign:HintAssist.Hint="Supabase Anon API Key" materialDesign:HintAssist.IsFloating="True"
-                                          Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
-
-                                 <TextBox Text="{Binding SupabaseServiceRoleKey, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,0,16"
-                                          IsReadOnly="{Binding IsConfigLocked}"
-                                          materialDesign:HintAssist.Hint="Supabase Service Role Key (Admin)" materialDesign:HintAssist.IsFloating="True"
-                                          Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+                                    <TextBox Text="{Binding SupabaseApiKey, UpdateSourceTrigger=PropertyChanged}"
+                                             materialDesign:HintAssist.Hint="Supabase Anon API Key (Client Key Only)" materialDesign:HintAssist.IsFloating="True"
+                                             Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+                                </StackPanel>
 
                                 <!-- Station ID with Copy & Generate -->
                                 <Grid Margin="0,0,0,16">
@@ -364,11 +400,20 @@
                                             IsEnabled="{Binding IsConfigLocked, Converter={StaticResource InverseBoolConverter}}"/>
                                 </Grid>
 
-                                <!-- Machine ID (Read-only) -->
-                                <TextBox Text="{Binding MachineId, Mode=OneWay}" Margin="0,0,0,16"
-                                         IsReadOnly="True"
-                                         materialDesign:HintAssist.Hint="Machine ID (Read-only Device Identity)" materialDesign:HintAssist.IsFloating="True"
-                                         Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+                                <!-- Masked Local Machine & Installation IDs -->
+                                <Grid Margin="0,0,0,16">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*"/>
+                                        <ColumnDefinition Width="12"/>
+                                        <ColumnDefinition Width="*"/>
+                                    </Grid.ColumnDefinitions>
+                                    <TextBox Grid.Column="0" Text="{Binding ShortMachineId, Mode=OneWay}" IsReadOnly="True"
+                                             materialDesign:HintAssist.Hint="This Computer Machine ID (Masked)" materialDesign:HintAssist.IsFloating="True"
+                                             Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+                                    <TextBox Grid.Column="2" Text="{Binding ShortInstallationId, Mode=OneWay}" IsReadOnly="True"
+                                             materialDesign:HintAssist.Hint="Installation Identity (Masked)" materialDesign:HintAssist.IsFloating="True"
+                                             Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+                                </Grid>
 
                                 <CheckBox Content="Enable Cloud Sync Pipeline" IsChecked="{Binding SyncEnabled}" 
                                           IsEnabled="{Binding IsConfigLocked, Converter={StaticResource InverseBoolConverter}}"
@@ -380,6 +425,7 @@
                                         <TextBlock Text="Station Connection Info" FontSize="14" FontWeight="Bold" Foreground="#37474F" Margin="0,0,0,8"/>
                                         <Grid>
                                             <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
                                                 <ColumnDefinition Width="*"/>
                                                 <ColumnDefinition Width="*"/>
                                             </Grid.ColumnDefinitions>
@@ -415,8 +461,12 @@
                                                 </StackPanel>
                                             </StackPanel>
                                             <StackPanel Grid.Column="1">
-                                                <TextBlock Text="Local Machine Identity:" FontSize="11" Opacity="0.6"/>
-                                                <TextBlock Text="{Binding MachineId}" FontSize="13" FontWeight="Bold" Foreground="#37474F" Margin="0,2,0,0"/>
+                                                <TextBlock Text="Computer Role:" FontSize="11" Opacity="0.6"/>
+                                                <TextBlock Text="{Binding CurrentComputerRoleDisplay}" FontSize="13" FontWeight="Bold" Foreground="#1565C0" Margin="0,2,0,0"/>
+                                            </StackPanel>
+                                            <StackPanel Grid.Column="2">
+                                                <TextBlock Text="Registered Workstations:" FontSize="11" Opacity="0.6"/>
+                                                <TextBlock Text="{Binding RegisteredDeviceCount}" FontSize="13" FontWeight="Bold" Foreground="#37474F" Margin="0,2,0,0"/>
                                             </StackPanel>
                                         </Grid>
                                         <Separator Margin="0,12" Background="#CFD8DC"/>
@@ -441,6 +491,92 @@
                                     <TextBlock Text="{Binding ConfigStatusMessage}" VerticalAlignment="Center" FontSize="13" FontWeight="SemiBold"/>
                                 </StackPanel>
                             </StackPanel>
+                                </materialDesign:Card>
+
+                                <!-- Computer Management (Primary / Secondary / Tertiary) -->
+                                <materialDesign:Card Padding="24" UniformCornerRadius="12" materialDesign:ElevationAssist.Elevation="Dp2" Margin="0,16,0,0">
+                                    <StackPanel>
+                                        <DockPanel Margin="0,0,0,12">
+                                            <StackPanel Orientation="Horizontal" DockPanel.Dock="Left" VerticalAlignment="Center">
+                                                <materialDesign:PackIcon Kind="MonitorMultiple" Width="24" Height="24" Foreground="{DynamicResource MaterialDesign.Brush.Primary}"/>
+                                                <TextBlock Text="Computer Management (Primary / Secondary / Tertiary)" FontSize="18" FontWeight="SemiBold" Margin="8,0,0,0" VerticalAlignment="Center"/>
+                                            </StackPanel>
+                                            <StackPanel Orientation="Horizontal" DockPanel.Dock="Right" HorizontalAlignment="Right">
+                                                <Button Content="Register This PC (Online Only)" Command="{Binding RegisterCurrentDeviceCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Height="34" Padding="14,0" Margin="0,0,8,0"/>
+                                                <Button Content="Rotate Device Key (Online Only)" Command="{Binding RotateCurrentDeviceKeyCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Height="34" Padding="14,0" Margin="0,0,8,0"/>
+                                                <Button Content="Refresh List" Command="{Binding LoadStationDevicesCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Height="34" Padding="14,0"/>
+                                            </StackPanel>
+                                        </DockPanel>
+
+                                        <!-- Developer Cloud Auth Panel (Required for Primary Key Enrollment & Recovery) -->
+                                        <Border Background="#F5F7FA" BorderBrush="#CFD8DC" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,12">
+                                            <StackPanel>
+                                                <TextBlock Text="Developer Cloud Authentication (Required for Workstation Registration &amp; Operator Sync)" FontSize="12" FontWeight="SemiBold" Foreground="#37474F" Margin="0,0,0,8"/>
+                                                <Grid>
+                                                    <Grid.ColumnDefinitions>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="8"/>
+                                                        <ColumnDefinition Width="*"/>
+                                                        <ColumnDefinition Width="8"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                        <ColumnDefinition Width="6"/>
+                                                        <ColumnDefinition Width="Auto"/>
+                                                    </Grid.ColumnDefinitions>
+                                                    <TextBox Grid.Column="0" Text="{Binding DeveloperCloudEmail, UpdateSourceTrigger=PropertyChanged}"
+                                                             materialDesign:HintAssist.Hint="Developer Cloud Email" materialDesign:HintAssist.IsFloating="True"
+                                                             Style="{StaticResource MaterialDesignOutlinedTextBox}" FontSize="12"/>
+                                                    <PasswordBox Grid.Column="2" x:Name="DeveloperCloudPasswordBox" PasswordChanged="DeveloperCloudPasswordBox_PasswordChanged"
+                                                                 materialDesign:HintAssist.Hint="Developer Cloud Password" materialDesign:HintAssist.IsFloating="True"
+                                                                 Style="{StaticResource MaterialDesignOutlinedPasswordBox}" FontSize="12"/>
+                                                    <Button Grid.Column="4" Content="Sign In Cloud" Command="{Binding SignInDeveloperCloudCommand}" Height="38" Padding="12,0"
+                                                            Style="{StaticResource MaterialDesignRaisedButton}"/>
+                                                    <Button Grid.Column="6" Content="Sign Out" Command="{Binding SignOutDeveloperCloudCommand}" Height="38" Padding="10,0"
+                                                            Style="{StaticResource MaterialDesignOutlinedButton}"
+                                                            IsEnabled="{Binding IsDeveloperCloudAuthenticated}"/>
+                                                </Grid>
+                                                <TextBlock Text="{Binding DeveloperCloudStatusMessage}" FontSize="11" FontWeight="SemiBold" Margin="0,6,0,0" Foreground="#1565C0"/>
+                                            </StackPanel>
+                                        </Border>
+
+                                        <TextBlock Text="Primary: full station administration &amp; pairing. Secondary: operational entry, approvals, sync &amp; DSM passwords. Tertiary: strict Read-Only viewing &amp; reports."
+                                                   FontSize="12" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,12"/>
+
+                                        <DataGrid ItemsSource="{Binding StationDevices}" SelectedItem="{Binding SelectedStationDevice}"
+                                                  AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False" CanUserDeleteRows="False"
+                                                  MaxHeight="240" Margin="0,0,0,16" GridLinesVisibility="Horizontal"
+                                                  materialDesign:DataGridAssist.CellPadding="10 6">
+                                            <DataGrid.Columns>
+                                                <DataGridTextColumn Header="Computer Name" Binding="{Binding MachineName}" Width="*"/>
+                                                <DataGridTextColumn Header="Machine ID" Binding="{Binding ShortMachineId}" Width="130"/>
+                                                <DataGridTextColumn Header="Station ID" Binding="{Binding StationId}" Width="110"/>
+                                                <DataGridTextColumn Header="Role" Binding="{Binding Role}" Width="100"/>
+                                                <DataGridTextColumn Header="Status" Binding="{Binding AuthorizationStatusText}" Width="100"/>
+                                                <DataGridTextColumn Header="Paired" Binding="{Binding PairedAt, StringFormat='{}{0:dd MMM yyyy}'}" Width="110"/>
+                                                <DataGridTextColumn Header="Last Seen" Binding="{Binding LastSeen, StringFormat='{}{0:dd MMM yyyy HH:mm}'}" Width="140"/>
+                                            </DataGrid.Columns>
+                                        </DataGrid>
+
+                                        <Grid>
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="180"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="Auto"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBlock Grid.Column="0" Text="Selected Role:" VerticalAlignment="Center" FontWeight="SemiBold" Margin="0,0,10,0"/>
+                                            <ComboBox Grid.Column="1" ItemsSource="{Binding ComputerRoleOptions}" SelectedItem="{Binding SelectedDeviceRoleOption}"
+                                                      Style="{StaticResource MaterialDesignOutlinedComboBox}" Margin="0,0,10,0"/>
+                                            <Button Grid.Column="2" Content="Assign Role (Online Only)" Command="{Binding AssignSelectedDeviceRoleCommand}"
+                                                    Style="{StaticResource MaterialDesignRaisedButton}" Height="38" Padding="16,0" Margin="0,0,8,0"/>
+                                            <Button Grid.Column="3" Content="Revoke Access (Online Only)" Command="{Binding RevokeSelectedDeviceCommand}"
+                                                    Style="{StaticResource MaterialDesignOutlinedButton}" Foreground="#D32F2F" BorderBrush="#E57373" Height="38" Padding="14,0" Margin="0,0,8,0"/>
+                                            <Button Grid.Column="4" Content="Re-authorize (Online Only)" Command="{Binding ReauthorizeSelectedDeviceCommand}"
+                                                    Style="{StaticResource MaterialDesignOutlinedButton}" Foreground="#2E7D32" BorderBrush="#81C784" Height="38" Padding="14,0" Margin="0,0,12,0"/>
+                                            <TextBlock Grid.Column="5" Text="{Binding DeviceManagementStatusMessage}" VerticalAlignment="Center" FontSize="12" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                                        </Grid>
+                                    </StackPanel>
                                 </materialDesign:Card>
 
                                 <!-- Application Branding -->
@@ -523,8 +659,38 @@
                                         
                                         <StackPanel Orientation="Horizontal" HorizontalAlignment="Center" Margin="0,8,0,0">
                                             <Button Content="Sync Now" Command="{Binding ForceSyncNowCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Height="32" Padding="12,0" FontSize="11" Margin="0,0,8,0"/>
-                                            <Button Content="Retry Failed" Command="{Binding RetryFailedSyncCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Height="32" Padding="12,0" FontSize="11"/>
+                                            <Button Content="Retry Failed" Command="{Binding RetryFailedSyncCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Height="32" Padding="12,0" FontSize="11" Margin="0,0,8,0"/>
+                                            <Button Content="Dry-Run Pending" Command="{Binding DryRunStalePendingLogsCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Foreground="#6A1B9A" BorderBrush="#6A1B9A" Height="32" Padding="12,0" FontSize="11"/>
                                         </StackPanel>
+                                        <TextBlock Text="{Binding SyncReviewSummaryText}" FontSize="11" Foreground="#455A64" TextWrapping="Wrap" Margin="0,8,0,0"/>
+                                    </StackPanel>
+                                </materialDesign:Card>
+
+                                <materialDesign:Card Padding="12" UniformCornerRadius="12" materialDesign:ElevationAssist.Elevation="Dp2" Margin="0,0,0,16"
+                                                     Visibility="{Binding NeedsReviewSyncCount, Converter={StaticResource IntToVisibilityConverter}}">
+                                    <StackPanel>
+                                        <TextBlock Text="Sync Conflicts Needing Review" FontSize="14" FontWeight="SemiBold" Foreground="#C62828" Margin="0,0,0,6"/>
+                                        <DataGrid ItemsSource="{Binding NeedsReviewSyncLogs}" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="180" materialDesign:DataGridAssist.CellPadding="6 4">
+                                            <DataGrid.Columns>
+                                                <DataGridTextColumn Header="Table" Binding="{Binding TableName}" Width="110"/>
+                                                <DataGridTextColumn Header="Id" Binding="{Binding RecordId}" Width="45"/>
+                                                <DataGridTextColumn Header="Diff / Conflict" Binding="{Binding ReviewReason}" Width="*"/>
+                                                <DataGridTemplateColumn Header="Action" Width="170">
+                                                    <DataGridTemplateColumn.CellTemplate>
+                                                        <DataTemplate>
+                                                            <StackPanel Orientation="Horizontal">
+                                                                <Button Content="Keep Remote" Style="{StaticResource MaterialDesignOutlinedButton}" Height="22" Padding="6,0" FontSize="10" Margin="0,0,4,0"
+                                                                        Command="{Binding DataContext.ResolveSyncReviewKeepRemoteCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                        CommandParameter="{Binding}"/>
+                                                                <Button Content="Keep Local" Style="{StaticResource MaterialDesignOutlinedButton}" Foreground="#E65100" BorderBrush="#E65100" Height="22" Padding="6,0" FontSize="10"
+                                                                        Command="{Binding DataContext.ResolveSyncReviewKeepLocalCommand, RelativeSource={RelativeSource AncestorType=Window}}"
+                                                                        CommandParameter="{Binding}"/>
+                                                            </StackPanel>
+                                                        </DataTemplate>
+                                                    </DataGridTemplateColumn.CellTemplate>
+                                                </DataGridTemplateColumn>
+                                            </DataGrid.Columns>
+                                        </DataGrid>
                                     </StackPanel>
                                 </materialDesign:Card>
 
@@ -656,6 +822,15 @@
                                     <StackPanel Orientation="Horizontal">
                                         <materialDesign:PackIcon Kind="DatabaseSearch" Width="18" Height="18" Margin="0,0,8,0" VerticalAlignment="Center"/>
                                         <TextBlock Text="Run Full Scan" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                </Button>
+                                <Button Command="{Binding FindDuplicateChildRowsCommand}"
+                                        IsEnabled="{Binding IsRunningIntegrityScan, Converter={StaticResource InverseBoolConverter}}"
+                                        Style="{StaticResource MaterialDesignOutlinedButton}"
+                                        Foreground="#6A1B9A" BorderBrush="#6A1B9A" Height="36" Padding="16,0" Margin="0,0,12,0">
+                                    <StackPanel Orientation="Horizontal">
+                                        <materialDesign:PackIcon Kind="TableSearch" Width="18" Height="18" Margin="0,0,8,0" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Find Duplicate Child Rows" VerticalAlignment="Center"/>
                                     </StackPanel>
                                 </Button>
                                 <materialDesign:Card Padding="12,8" UniformCornerRadius="8" materialDesign:ElevationAssist.Elevation="Dp1"
@@ -1153,6 +1328,329 @@
                                             <DataGridTextColumn Header="Description" Binding="{Binding Description}" Width="*"/>
                                         </DataGrid.Columns>
                                     </DataGrid>
+                                </StackPanel>
+                            </materialDesign:Card>
+
+                            <!-- Child Duplicate Per-Debtor Extra Summary -->
+                            <materialDesign:Card Padding="16" UniformCornerRadius="12" Margin="0,0,0,16"
+                                                 materialDesign:ElevationAssist.Elevation="Dp2"
+                                                 Visibility="{Binding IntegrityChildDuplicateDebtorSummariesCount, Converter={StaticResource IntToVisibilityConverter}}">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                        <materialDesign:PackIcon Kind="AccountAlert" Width="18" Height="18" Margin="0,0,8,0"
+                                                                  Foreground="#D84315" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Debtor Duplicate Inflation Summary (All Debtors)" FontSize="15" FontWeight="SemiBold"
+                                                   Foreground="#D84315" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                    <DataGrid ItemsSource="{Binding ChildDuplicateDebtorSummaries}" AutoGenerateColumns="False"
+                                              IsReadOnly="True" MaxHeight="200"
+                                              materialDesign:DataGridAssist.CellPadding="10 6">
+                                        <DataGrid.Columns>
+                                            <DataGridTextColumn Header="Debtor Name" Binding="{Binding DebtorName}" Width="*"/>
+                                            <DataGridTextColumn Header="Groups" Binding="{Binding GroupCount}" Width="80"/>
+                                            <DataGridTextColumn Header="Extra Rows" Binding="{Binding DuplicateRowCount}" Width="90"/>
+                                            <DataGridTextColumn Header="Total Extra Amount" Binding="{Binding TotalExtraAmount, StringFormat='₹#,##0.00'}" Width="140"/>
+                                        </DataGrid.Columns>
+                                    </DataGrid>
+                                </StackPanel>
+                            </materialDesign:Card>
+
+                            <!-- Duplicate Child Rows Across All Tables -->
+                            <materialDesign:Card Padding="16" UniformCornerRadius="12" Margin="0,0,0,16"
+                                                 materialDesign:ElevationAssist.Elevation="Dp2"
+                                                 Visibility="{Binding IntegrityChildDuplicateRowsCount, Converter={StaticResource IntToVisibilityConverter}}">
+                                <StackPanel>
+                                    <Grid Margin="0,0,0,10">
+                                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                            <materialDesign:PackIcon Kind="FormatListChecks" Width="18" Height="18" Margin="0,0,8,0"
+                                                                      Foreground="#6A1B9A" VerticalAlignment="Center"/>
+                                            <TextBlock Text="Duplicate Child Rows (All Tables — Select Rows Explicitly to Delete)" FontSize="15" FontWeight="SemiBold"
+                                                       Foreground="#6A1B9A" VerticalAlignment="Center"/>
+                                        </StackPanel>
+                                        <Button HorizontalAlignment="Right"
+                                                Content="Delete Selected Child Rows"
+                                                Style="{StaticResource MaterialDesignRaisedButton}"
+                                                Background="#C62828" BorderBrush="#C62828" Foreground="White"
+                                                Height="30" Padding="12,0" FontSize="11"
+                                                Command="{Binding DeleteSelectedChildDuplicateRowsCommand}"/>
+                                    </Grid>
+                                    <DataGrid ItemsSource="{Binding ChildDuplicateRows}" AutoGenerateColumns="False"
+                                              IsReadOnly="False" MaxHeight="280"
+                                              materialDesign:DataGridAssist.CellPadding="10 6">
+                                        <DataGrid.Columns>
+                                            <DataGridCheckBoxColumn Header="Del" Binding="{Binding IsSelected, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" Width="45"/>
+                                            <DataGridTextColumn Header="Table" Binding="{Binding TableName}" IsReadOnly="True" Width="135"/>
+                                            <DataGridTextColumn Header="ID" Binding="{Binding EntityId}" IsReadOnly="True" Width="60"/>
+                                            <DataGridTextColumn Header="DSM#" Binding="{Binding DsmEntryId}" IsReadOnly="True" Width="60"/>
+                                            <DataGridTextColumn Header="Label" Binding="{Binding PrimaryLabel}" IsReadOnly="True" Width="150"/>
+                                            <DataGridTextColumn Header="Details" Binding="{Binding SecondaryLabel}" IsReadOnly="True" Width="140"/>
+                                            <DataGridTextColumn Header="Amount" Binding="{Binding Amount, StringFormat='₹#,##0.00'}" IsReadOnly="True" Width="95"/>
+                                            <DataGridTextColumn Header="SyncGuid" Binding="{Binding SyncGuid}" IsReadOnly="True" Width="150"/>
+                                            <DataGridTextColumn Header="Created" Binding="{Binding CreatedAt, StringFormat=dd-MMM HH:mm:ss}" IsReadOnly="True" Width="115"/>
+                                            <DataGridTextColumn Header="Machine" Binding="{Binding MachineId}" IsReadOnly="True" Width="105"/>
+                                            <DataGridTextColumn Header="Flag / Reason" Binding="{Binding Notes}" IsReadOnly="True" Width="*"/>
+                                        </DataGrid.Columns>
+                                    </DataGrid>
+                                </StackPanel>
+                            </materialDesign:Card>
+
+                            <!-- Read-Only Report: Connected Slaves with Mismatched Primary -->
+                            <materialDesign:Card Padding="16" UniformCornerRadius="12" Margin="0,0,0,16"
+                                                 materialDesign:ElevationAssist.Elevation="Dp2"
+                                                 Visibility="{Binding IntegritySlavePrimaryMismatches, Converter={StaticResource IntToVisibilityConverter}}">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                        <materialDesign:PackIcon Kind="AlertOctagonOutline" Width="18" Height="18" Margin="0,0,8,0"
+                                                                  Foreground="#C62828" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Connected Slaves with Mismatched/Invalid Primary (Read-Only Report)" FontSize="15" FontWeight="SemiBold"
+                                                   Foreground="#C62828" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                    <DataGrid ItemsSource="{Binding MismatchedSlavePrimaries}" AutoGenerateColumns="False"
+                                              IsReadOnly="True" MaxHeight="220"
+                                              materialDesign:DataGridAssist.CellPadding="10 6">
+                                        <DataGrid.Columns>
+                                            <DataGridTextColumn Header="Slave ID" Binding="{Binding SlaveDsmEntryId}" Width="75"/>
+                                            <DataGridTextColumn Header="Shift" Binding="{Binding SlaveShiftId}" Width="65"/>
+                                            <DataGridTextColumn Header="Slave DSM" Binding="{Binding SlaveDsmName}" Width="140"/>
+                                            <DataGridTextColumn Header="Pump" Binding="{Binding SlavePumpId}" Width="60"/>
+                                            <DataGridTextColumn Header="Primary ID" Binding="{Binding ReconciledToPumpId}" Width="80"/>
+                                            <DataGridTextColumn Header="Primary DSM" Binding="{Binding PrimaryDsmName}" Width="140"/>
+                                            <DataGridTextColumn Header="Reason" Binding="{Binding MismatchReason}" Width="*"/>
+                                        </DataGrid.Columns>
+                                    </DataGrid>
+                                </StackPanel>
+                            </materialDesign:Card>
+
+                            <!-- Read-Only Report: All Duplicate (ShiftId, DsmName, PumpId) Groups -->
+                            <materialDesign:Card Padding="16" UniformCornerRadius="12" Margin="0,0,0,16"
+                                                 materialDesign:ElevationAssist.Elevation="Dp2"
+                                                 Visibility="{Binding IntegrityShiftDsmDuplicateGroups, Converter={StaticResource IntToVisibilityConverter}}">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                        <materialDesign:PackIcon Kind="FileDocumentMultipleOutline" Width="18" Height="18" Margin="0,0,8,0"
+                                                                  Foreground="#6A1B9A" VerticalAlignment="Center"/>
+                                        <TextBlock Text="Duplicate (Shift, DSM, Pump) Groups — Including Differing Readings (Read-Only Report)" FontSize="15" FontWeight="SemiBold"
+                                                   Foreground="#6A1B9A" VerticalAlignment="Center"/>
+                                    </StackPanel>
+                                    <DataGrid ItemsSource="{Binding DuplicateShiftDsmGroups}" AutoGenerateColumns="False"
+                                              IsReadOnly="True" MaxHeight="220"
+                                              materialDesign:DataGridAssist.CellPadding="10 6">
+                                        <DataGrid.Columns>
+                                            <DataGridTextColumn Header="Shift" Binding="{Binding ShiftId}" Width="65"/>
+                                            <DataGridTextColumn Header="DSM Name" Binding="{Binding DsmName}" Width="150"/>
+                                            <DataGridTextColumn Header="Pump" Binding="{Binding PumpId}" Width="60"/>
+                                            <DataGridTextColumn Header="Count" Binding="{Binding EntryCount}" Width="60"/>
+                                            <DataGridTextColumn Header="Entry IDs" Binding="{Binding EntryIdsDisplay}" Width="120"/>
+                                            <DataGridTextColumn Header="Roles" Binding="{Binding RoleSummary}" Width="140"/>
+                                            <DataGridTextColumn Header="Notes" Binding="{Binding Notes}" Width="*"/>
+                                        </DataGrid.Columns>
+                                    </DataGrid>
+                                </StackPanel>
+                            </materialDesign:Card>
+
+                            <!-- DSM Historical Entry Integrity Scanner & Repair Utility -->
+                            <materialDesign:Card Padding="16" UniformCornerRadius="12" Margin="0,0,0,16"
+                                                 materialDesign:ElevationAssist.Elevation="Dp2">
+                                <StackPanel>
+                                    <StackPanel Orientation="Horizontal" Margin="0,0,0,10">
+                                        <materialDesign:PackIcon Kind="ShieldCheckOutline" Width="20" Height="20" Margin="0,0,8,0"
+                                                                  Foreground="#0D47A1" VerticalAlignment="Center"/>
+                                        <TextBlock Text="DSM Historical Entry Integrity Scanner &amp; Repair Utility (Dry-Run Default)" FontSize="15" FontWeight="Bold"
+                                                   Foreground="#0D47A1" VerticalAlignment="Center"/>
+                                    </StackPanel>
+
+                                    <WrapPanel Margin="0,0,0,10">
+                                        <DatePicker SelectedDate="{Binding HistoricalScanFromDate}" Width="135" Margin="0,0,8,4"
+                                                    materialDesign:HintAssist.Hint="From Date" Style="{StaticResource MaterialDesignOutlinedDatePicker}"/>
+                                        <DatePicker SelectedDate="{Binding HistoricalScanToDate}" Width="135" Margin="0,0,8,4"
+                                                    materialDesign:HintAssist.Hint="To Date" Style="{StaticResource MaterialDesignOutlinedDatePicker}"/>
+                                        <ComboBox ItemsSource="{Binding HistoricalFilterOptions}" SelectedItem="{Binding SelectedHistoricalFilter}"
+                                                  Width="190" Margin="0,0,8,4" materialDesign:HintAssist.Hint="Filter Findings"
+                                                  Style="{StaticResource MaterialDesignOutlinedComboBox}"/>
+                                        <Button Command="{Binding ScanHistoricalIntegrityAllCommand}"
+                                                IsEnabled="{Binding IsRunningHistoricalScan, Converter={StaticResource InverseBoolConverter}}"
+                                                Style="{StaticResource MaterialDesignRaisedButton}" Background="#0D47A1" Foreground="White"
+                                                Height="34" Padding="14,0" Margin="0,0,8,4">
+                                            <TextBlock Text="Scan All (Dry-Run)"/>
+                                        </Button>
+                                        <Button Command="{Binding ScanHistoricalIntegrityFilteredCommand}"
+                                                IsEnabled="{Binding IsRunningHistoricalScan, Converter={StaticResource InverseBoolConverter}}"
+                                                Style="{StaticResource MaterialDesignOutlinedButton}" BorderBrush="#0D47A1" Foreground="#0D47A1"
+                                                Height="34" Padding="12,0" Margin="0,0,8,4">
+                                            <TextBlock Text="Scan Date Range"/>
+                                        </Button>
+                                        <Button Command="{Binding SelectAllSafeHistoricalRepairsCommand}"
+                                                Style="{StaticResource MaterialDesignOutlinedButton}"
+                                                Height="34" Padding="10,0" Margin="0,0,8,4">
+                                            <TextBlock Text="Select Safe Auto"/>
+                                        </Button>
+                                        <Button Command="{Binding SelectAllHistoricalFindingsCommand}"
+                                                Style="{StaticResource MaterialDesignOutlinedButton}" BorderBrush="#6A1B9A" Foreground="#6A1B9A"
+                                                Height="34" Padding="10,0" Margin="0,0,8,4">
+                                            <TextBlock Text="Select All"/>
+                                        </Button>
+                                        <Button Command="{Binding ClearHistoricalRepairSelectionCommand}"
+                                                Style="{StaticResource MaterialDesignOutlinedButton}"
+                                                Height="34" Padding="10,0" Margin="0,0,8,4">
+                                            <TextBlock Text="Clear Selection"/>
+                                        </Button>
+                                        <Button Command="{Binding ExportHistoricalScanJsonCommand}"
+                                                Style="{StaticResource MaterialDesignOutlinedButton}"
+                                                Height="34" Padding="10,0" Margin="0,0,8,4">
+                                            <TextBlock Text="Export JSON"/>
+                                        </Button>
+                                        <Button Command="{Binding ExportHistoricalScanCsvCommand}"
+                                                Style="{StaticResource MaterialDesignOutlinedButton}"
+                                                Height="34" Padding="10,0" Margin="0,0,8,4">
+                                            <TextBlock Text="Export CSV"/>
+                                        </Button>
+                                        <Button Command="{Binding ApplySelectedHistoricalRepairsCommand}"
+                                                IsEnabled="{Binding IsRunningHistoricalScan, Converter={StaticResource InverseBoolConverter}}"
+                                                Style="{StaticResource MaterialDesignRaisedButton}" Background="#C62828" Foreground="White"
+                                                Height="34" Padding="14,0" Margin="0,0,0,4">
+                                            <TextBlock Text="{Binding HistoricalApplyButtonText}"/>
+                                        </Button>
+                                    </WrapPanel>
+
+                                    <TextBlock Text="{Binding HistoricalScanStatusMessage}" FontSize="12" FontWeight="SemiBold"
+                                               Foreground="#37474F" TextWrapping="Wrap" Margin="0,0,0,10"/>
+
+                                    <UniformGrid Columns="5" Margin="0,0,0,12">
+                                        <Border Background="#F5F7FA" CornerRadius="6" Padding="8,6" Margin="0,0,6,0">
+                                            <TextBlock Text="{Binding HistoricalTotalScanned, StringFormat='Entries Scanned: {0}'}" FontSize="11" FontWeight="SemiBold"/>
+                                        </Border>
+                                        <Border Background="#E8F5E9" CornerRadius="6" Padding="8,6" Margin="0,0,6,0">
+                                            <TextBlock Text="{Binding HistoricalSafeRepairCount, StringFormat='Safe Auto: {0}'}" FontSize="11" FontWeight="SemiBold" Foreground="#2E7D32"/>
+                                        </Border>
+                                        <Border Background="#FFF3E0" CornerRadius="6" Padding="8,6" Margin="0,0,6,0">
+                                            <TextBlock Text="{Binding HistoricalManualReviewCount, StringFormat='Manual Findings: {0}'}" FontSize="11" FontWeight="SemiBold" Foreground="#E65100"/>
+                                        </Border>
+                                        <Border Background="#F3E5F5" CornerRadius="6" Padding="8,6" Margin="0,0,6,0">
+                                            <TextBlock Text="{Binding SelectedHistoricalRepairsCount, StringFormat='Selected: {0}'}" FontSize="11" FontWeight="SemiBold" Foreground="#6A1B9A"/>
+                                        </Border>
+                                        <Border Background="#E3F2FD" CornerRadius="6" Padding="8,6">
+                                            <TextBlock Text="{Binding HistoricalAppliedCount, StringFormat='Applied: {0}'}" FontSize="11" FontWeight="SemiBold" Foreground="#0D47A1"/>
+                                        </Border>
+                                    </UniformGrid>
+
+                                    <DataGrid ItemsSource="{Binding HistoricalIntegrityFindings}"
+                                              SelectedItem="{Binding SelectedHistoricalFinding}"
+                                              AutoGenerateColumns="False" MaxHeight="270" CanUserAddRows="False"
+                                              materialDesign:DataGridAssist.CellPadding="8 5" Margin="0,0,0,12">
+                                        <DataGrid.Columns>
+                                            <DataGridTemplateColumn Header="Select" Width="58">
+                                                <DataGridTemplateColumn.CellTemplate>
+                                                    <DataTemplate>
+                                                        <CheckBox IsChecked="{Binding IsSelected, UpdateSourceTrigger=PropertyChanged}"
+                                                                  IsEnabled="{Binding CanSelectForRepair}"
+                                                                  HorizontalAlignment="Center"/>
+                                                    </DataTemplate>
+                                                </DataGridTemplateColumn.CellTemplate>
+                                            </DataGridTemplateColumn>
+                                            <DataGridTextColumn Header="ID" Binding="{Binding DsmEntryId}" IsReadOnly="True" Width="52"/>
+                                            <DataGridTextColumn Header="Date / Shift" Binding="{Binding ShiftLabel}" IsReadOnly="True" Width="120"/>
+                                            <DataGridTextColumn Header="DSM" Binding="{Binding DsmName}" IsReadOnly="True" Width="120"/>
+                                            <DataGridTextColumn Header="Pump" Binding="{Binding PrimaryPumpLabel}" IsReadOnly="True" Width="68"/>
+                                            <DataGridTextColumn Header="Stored Conn" Binding="{Binding StoredConnectedLabel}" IsReadOnly="True" Width="90"/>
+                                            <DataGridTextColumn Header="Category" Binding="{Binding CategoryLabel}" IsReadOnly="True" Width="190"/>
+                                            <DataGridTextColumn Header="Eligibility" Binding="{Binding EligibilityLabel}" IsReadOnly="True" Width="125"/>
+                                            <DataGridTemplateColumn Header="Repair Action" Width="210">
+                                                <DataGridTemplateColumn.CellTemplate>
+                                                    <DataTemplate>
+                                                        <ComboBox ItemsSource="{Binding AvailableDirectActions}"
+                                                                  SelectedItem="{Binding SelectedDirectAction, UpdateSourceTrigger=PropertyChanged}"
+                                                                  IsEnabled="{Binding CanSelectForRepair}"
+                                                                  FontSize="11" Padding="4,2"/>
+                                                    </DataTemplate>
+                                                </DataGridTemplateColumn.CellTemplate>
+                                            </DataGridTemplateColumn>
+                                            <DataGridTextColumn Header="Status" Binding="{Binding ExecutionStatusLabel}" IsReadOnly="True" Width="120"/>
+                                            <DataGridTextColumn Header="View Summary" Binding="{Binding UnscopedSummaryGrossSales, StringFormat='₹#,##0.00'}" IsReadOnly="True" Width="100"/>
+                                            <DataGridTextColumn Header="Expected" Binding="{Binding ExpectedSummaryGrossSales, StringFormat='₹#,##0.00'}" IsReadOnly="True" Width="95"/>
+                                            <DataGridTextColumn Header="Action Preview" Binding="{Binding DirectActionSummary}" IsReadOnly="True" Width="280"/>
+                                        </DataGrid.Columns>
+                                    </DataGrid>
+
+                                    <Border Background="#FFF8E1" BorderBrush="#FFE082" BorderThickness="1" CornerRadius="6" Padding="10" Margin="0,0,0,10"
+                                            Visibility="{Binding HasSelectedHistoricalFinding, Converter={StaticResource InverseBoolToVisibilityConverter}}">
+                                        <TextBlock Text="Check any finding row above and click 'Apply Selected' to repair directly, or click any row to inspect nozzle ownership, continuity, and candidate parents below."
+                                                   FontSize="12" Foreground="#5D4037" TextWrapping="Wrap"/>
+                                    </Border>
+
+                                    <!-- Selected Finding Details & Optional Overrides Panel -->
+                                    <Border Background="#FAFAFA" BorderBrush="#CFD8DC" BorderThickness="1" CornerRadius="8" Padding="14"
+                                            Visibility="{Binding HasSelectedHistoricalFinding, Converter={StaticResource BooleanToVisibilityConverter}}">
+                                        <StackPanel>
+                                            <TextBlock Text="Selected Entry Details &amp; Optional Adjustments" FontSize="14" FontWeight="Bold" Foreground="#0D47A1" Margin="0,0,0,8"/>
+
+                                            <Grid Margin="0,0,0,8">
+                                                <Grid.ColumnDefinitions>
+                                                    <ColumnDefinition Width="*"/>
+                                                    <ColumnDefinition Width="*"/>
+                                                </Grid.ColumnDefinitions>
+                                                <StackPanel Grid.Column="0" Margin="0,0,10,0">
+                                                    <TextBlock Text="{Binding SelectedHistoricalFinding.Reason}" FontSize="12" FontWeight="SemiBold" Foreground="#B71C1C" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                                    <TextBlock Text="{Binding SelectedHistoricalFinding.AuditComparisonNote}" FontSize="11" Foreground="#455A64" TextWrapping="Wrap" Margin="0,0,0,4"/>
+                                                </StackPanel>
+                                                <StackPanel Grid.Column="1">
+                                                    <TextBlock Text="{Binding SelectedHistoricalFinding.LinkedSlavesText, StringFormat='Linked Slaves: {0}'}" FontSize="11" Foreground="#37474F" TextWrapping="Wrap" Margin="0,0,0,3"/>
+                                                    <TextBlock Text="{Binding SelectedHistoricalFinding.ReconciledToPumpId, StringFormat='ReconciledToPumpId: {0}'}" FontSize="11" Foreground="#37474F" Margin="0,0,0,3"/>
+                                                    <TextBlock FontSize="11" FontWeight="SemiBold" Foreground="#263238" Margin="0,0,0,3">
+                                                        <Run Text="Stored Gross: ₹"/>
+                                                        <Run Text="{Binding SelectedHistoricalFinding.StoredHeaderGrossSales, StringFormat='#,##0.00', Mode=OneWay}"/>
+                                                        <Run Text=" | TotalCollection (Preserved): ₹"/>
+                                                        <Run Text="{Binding SelectedHistoricalFinding.StoredHeaderTotalCollection, StringFormat='#,##0.00', Mode=OneWay}"/>
+                                                        <Run Text=" | Calc Expected Gross: ₹"/>
+                                                        <Run Text="{Binding SelectedHistoricalFinding.ExpectedSummaryGrossSales, StringFormat='#,##0.00', Mode=OneWay}"/>
+                                                    </TextBlock>
+                                                    <TextBlock Text="{Binding SelectedHistoricalFinding.RemoteGuid, StringFormat='Entry SyncGuid: {0}'}" FontSize="11" Foreground="#607D8B"/>
+                                                </StackPanel>
+                                            </Grid>
+
+                                            <!-- Nozzle Ownership & Optional Edit / Delete Breakdown -->
+                                            <TextBlock Text="Nozzle Readings (toggle Delete or adjust Opening/Closing/Rate if editing/deduplicating nozzles):" FontSize="11" FontWeight="SemiBold" Foreground="#263238" Margin="0,4,0,4"/>
+                                            <DataGrid ItemsSource="{Binding EditableNozzleRowsForSelected}" AutoGenerateColumns="False" CanUserAddRows="False" MaxHeight="165"
+                                                      materialDesign:DataGridAssist.CellPadding="6 4" Margin="0,0,0,8">
+                                                <DataGrid.Columns>
+                                                    <DataGridCheckBoxColumn Header="Delete" Binding="{Binding IsMarkedForDeletion, UpdateSourceTrigger=PropertyChanged}" Width="55"/>
+                                                    <DataGridTextColumn Header="NR ID" Binding="{Binding NozzleReadingId}" IsReadOnly="True" Width="55"/>
+                                                    <DataGridTextColumn Header="Nozzle" Binding="{Binding NozzleNumber}" IsReadOnly="True" Width="55"/>
+                                                    <DataGridTextColumn Header="Phys Pump" Binding="{Binding PhysicalPumpId}" IsReadOnly="True" Width="70"/>
+                                                    <DataGridTextColumn Header="Fuel" Binding="{Binding FuelType}" IsReadOnly="True" Width="65"/>
+                                                    <DataGridTextColumn Header="Edit Opening" Binding="{Binding EditOpeningReading, UpdateSourceTrigger=LostFocus}" Width="95"/>
+                                                    <DataGridTextColumn Header="Edit Closing" Binding="{Binding EditClosingReading, UpdateSourceTrigger=LostFocus}" Width="95"/>
+                                                    <DataGridTextColumn Header="Edit Rate" Binding="{Binding EditRate, UpdateSourceTrigger=LostFocus}" Width="75"/>
+                                                    <DataGridTextColumn Header="Preview Amt" Binding="{Binding PreviewAmount, StringFormat='₹#,##0.00'}" IsReadOnly="True" Width="95"/>
+                                                    <DataGridTextColumn Header="Ownership" Binding="{Binding OwnershipNote}" IsReadOnly="True" Width="125"/>
+                                                    <DataGridTextColumn Header="SyncGuid" Binding="{Binding RemoteGuid}" IsReadOnly="True" Width="*"/>
+                                                </DataGrid.Columns>
+                                            </DataGrid>
+
+                                            <!-- Previous / Next Shift Continuity Table -->
+                                            <TextBlock Text="Same-Pump Previous &amp; Next Shift Continuity:" FontSize="11" FontWeight="SemiBold" Foreground="#263238" Margin="0,4,0,4"/>
+                                            <DataGrid ItemsSource="{Binding SelectedHistoricalFinding.ContinuityContext.Lines}" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="120"
+                                                      materialDesign:DataGridAssist.CellPadding="6 4" Margin="0,0,0,8">
+                                                <DataGrid.Columns>
+                                                    <DataGridTextColumn Header="Nozzle" Binding="{Binding NozzleNumber}" Width="55"/>
+                                                    <DataGridTextColumn Header="Prev Shift" Binding="{Binding PreviousShiftLabel}" Width="90"/>
+                                                    <DataGridTextColumn Header="Prev Close" Binding="{Binding PreviousClosingReading, StringFormat='#,##0.00'}" Width="90"/>
+                                                    <DataGridTextColumn Header="Curr Open" Binding="{Binding CurrentOpeningReading, StringFormat='#,##0.00'}" Width="90"/>
+                                                    <DataGridTextColumn Header="Curr Close" Binding="{Binding CurrentClosingReading, StringFormat='#,##0.00'}" Width="90"/>
+                                                    <DataGridTextColumn Header="Next Shift" Binding="{Binding NextShiftLabel}" Width="90"/>
+                                                    <DataGridTextColumn Header="Next Open" Binding="{Binding NextOpeningReading, StringFormat='#,##0.00'}" Width="90"/>
+                                                    <DataGridTextColumn Header="Continuity Note" Binding="{Binding ContinuityNote}" Width="*"/>
+                                                </DataGrid.Columns>
+                                            </DataGrid>
+
+                                            <!-- Optional Candidate Parent Selector for Slave Relinks -->
+                                            <TextBlock Text="Target Primary Entry (used if Repair Action is RelinkSlaveToVerifiedPrimary):" FontSize="11" FontWeight="SemiBold" Foreground="#263238" Margin="0,4,0,4"/>
+                                            <ComboBox ItemsSource="{Binding CandidateParentOptionsForSelected}"
+                                                      SelectedItem="{Binding SelectedCandidateParent}"
+                                                      DisplayMemberPath="DisplayLabel"
+                                                      Style="{StaticResource MaterialDesignOutlinedComboBox}"
+                                                      Margin="0,0,0,4"/>
+                                        </StackPanel>
+                                    </Border>
                                 </StackPanel>
                             </materialDesign:Card>
 

@@ -794,27 +794,7 @@ public class NozzleReadingRepository : INozzleReadingRepository
     {
         try
         {
-            var existing = await _context.NozzleReadings.Where(r => r.DsmEntryId == dsmEntryId).ToListAsync();
-            _context.NozzleReadings.RemoveRange(existing);
-
-            var distinctReadings = (readings ?? new List<NozzleReading>())
-                .GroupBy(r => r.NozzleNumber)
-                .Select(g => g.Last())
-                .ToList();
-
-            foreach (var r in distinctReadings)
-            {
-                r.NozzleReadingId = 0;
-                r.DsmEntryId = dsmEntryId;
-                r.DsmEntry = null;
-                if (r.ClosingReading < r.OpeningReading)
-                {
-                    throw new ArgumentException("Closing cannot be less than opening");
-                }
-                r.SaleLitres = r.ClosingReading - r.OpeningReading;
-                r.Amount = r.SaleLitres * r.Rate;
-            }
-            _context.NozzleReadings.AddRange(distinctReadings);
+            await FuelPro.Core.Services.DsmEntryService.ReconcileNozzleReadingsAsync(_context, dsmEntryId, readings);
             await _context.SaveChangesAsync();
             return Result.Ok();
         }
@@ -991,34 +971,13 @@ public class DebitEntryRepository : IDebitEntryRepository
     {
         try
         {
-            var existing = await _context.DebitEntries.Where(d => d.DsmEntryId == dsmEntryId).ToListAsync();
-            _context.DebitEntries.RemoveRange(existing);
-
-            // Deduplicate incoming debits to prevent accidental duplication
-            var distinctDebits = new List<DebitEntry>();
-            if (debits != null)
-            {
-                foreach (var d in debits)
-                {
-                    if (string.IsNullOrWhiteSpace(d.DebtorName) || d.Amount <= 0) continue;
-                    
-                    if (!distinctDebits.Any(existingD => 
-                        string.Equals(existingD.DebtorName?.Trim(), d.DebtorName?.Trim(), StringComparison.OrdinalIgnoreCase)
-                        && Math.Abs(existingD.Amount - d.Amount) < 0.001
-                        && string.Equals(existingD.ChequeNo?.Trim(), d.ChequeNo?.Trim(), StringComparison.OrdinalIgnoreCase)
-                        && string.Equals(existingD.VehicleNumber?.Trim(), d.VehicleNumber?.Trim(), StringComparison.OrdinalIgnoreCase)))
-                    {
-                        d.DebitId = 0;
-                        d.DsmEntryId = dsmEntryId;
-                        d.DsmEntry = null;
-                        distinctDebits.Add(d);
-                    }
-                }
-            }
+            var validDebits = (debits ?? Enumerable.Empty<DebitEntry>())
+                .Where(d => !string.IsNullOrWhiteSpace(d.DebtorName) && d.Amount > 0)
+                .ToList();
 
             // Auto-register any new debtor name in Creditors table
             bool newCreditorAdded = false;
-            foreach (var d in distinctDebits)
+            foreach (var d in validDebits)
             {
                 var cleanName = d.DebtorName.Trim();
                 var creditor = await _context.Creditors
@@ -1055,7 +1014,7 @@ public class DebitEntryRepository : IDebitEntryRepository
                 }
             }
 
-            _context.DebitEntries.AddRange(distinctDebits);
+            await FuelPro.Core.Services.ChildCollectionReconciler.ReconcileDebitEntriesAsync(_context, dsmEntryId, validDebits);
             await _context.SaveChangesAsync();
 
             if (newCreditorAdded)
@@ -1161,29 +1120,7 @@ public class ExpenseRepository : IExpenseRepository
     {
         try
         {
-            var existing = await _context.Expenses.Where(e => e.DsmEntryId == dsmEntryId).ToListAsync();
-            _context.Expenses.RemoveRange(existing);
-
-            var distinctExpenses = new List<Expense>();
-            if (expenses != null)
-            {
-                foreach (var e in expenses)
-                {
-                    if (string.IsNullOrWhiteSpace(e.Description) || e.Amount <= 0) continue;
-
-                    if (!distinctExpenses.Any(existingE =>
-                        string.Equals(existingE.Description?.Trim(), e.Description?.Trim(), StringComparison.OrdinalIgnoreCase)
-                        && Math.Abs(existingE.Amount - e.Amount) < 0.001))
-                    {
-                        e.ExpenseId = 0;
-                        e.DsmEntryId = dsmEntryId;
-                        e.DsmEntry = null;
-                        distinctExpenses.Add(e);
-                    }
-                }
-            }
-
-            _context.Expenses.AddRange(distinctExpenses);
+            await FuelPro.Core.Services.ChildCollectionReconciler.ReconcileExpensesAsync(_context, dsmEntryId, expenses);
             await _context.SaveChangesAsync();
             return Result.Ok();
         }
@@ -2259,32 +2196,12 @@ public class DsmPersonalDebtorRepository : IDsmPersonalDebtorRepository
     {
         try
         {
-            // 1. Remove existing ones
-            var existing = await _context.DsmPersonalDebtors
-                .Where(d => d.DsmEntryId == dsmEntryId)
-                .ToListAsync();
-            _context.DsmPersonalDebtors.RemoveRange(existing);
-
-            // 2. Set Entry ID and DsmName / Date / Time
             var entry = await _context.DsmEntries.FindAsync(dsmEntryId);
-            if (entry != null)
-            {
-                foreach (var pd in personalDebtors)
-                {
-                    pd.DsmEntryId = dsmEntryId;
-                    pd.DsmName = entry.DsmName;
-                    
-                    // Fetch shift date if needed
-                    var shift = await _context.Shifts.FindAsync(entry.ShiftId);
-                    if (shift != null)
-                    {
-                        pd.Date = shift.ShiftDate;
-                    }
-                }
-            }
+            var dsmName = entry?.DsmName ?? string.Empty;
+            var shiftDate = entry != null ? ((await _context.Shifts.FindAsync(entry.ShiftId))?.ShiftDate ?? DateTime.Today) : DateTime.Today;
 
-            // 3. Add new ones
-            _context.DsmPersonalDebtors.AddRange(personalDebtors);
+            await FuelPro.Core.Services.ChildCollectionReconciler.ReconcilePersonalDebtorsAsync(
+                _context, dsmEntryId, dsmName, shiftDate, personalDebtors);
             await _context.SaveChangesAsync();
             return Result.Ok();
         }

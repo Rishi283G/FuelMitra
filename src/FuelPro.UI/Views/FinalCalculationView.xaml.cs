@@ -461,7 +461,7 @@ public partial class FinalCalculationView : UserControl
     private static CashAggregateDto BuildCashAgg(FinalCalculationViewModel vm, string cashType)
     {
         var dto  = new CashAggregateDto();
-        var rows = cashType == "Cash1" ? vm.Cash1Rows : vm.Cash2Rows;
+        var rows = cashType == "Cash1" ? vm.Cash1Rows : (cashType == "Cash3" ? vm.Cash3Rows : vm.Cash2Rows);
 
         foreach (var row in rows)
         {
@@ -478,7 +478,7 @@ public partial class FinalCalculationView : UserControl
             }
         }
 
-        dto.GrandTotal = cashType == "Cash1" ? vm.Cash1Total : vm.Cash2Total;
+        dto.GrandTotal = cashType == "Cash1" ? vm.Cash1Total : (cashType == "Cash3" ? vm.Cash3Total : vm.Cash2Total);
         return dto;
     }
 }

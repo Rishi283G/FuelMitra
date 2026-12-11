@@ -21,9 +21,11 @@ public class DsmSubmissionPollingService : IDisposable
     private readonly SyncConfigService _configService;
     private readonly FuelPro.Core.Services.IFeatureToggleService? _featureToggleService;
     private readonly SyncEngine? _syncEngine;
+    private readonly SupabaseDsmService? _supabaseDsmService;
     private readonly HttpClient _client;
     private readonly bool _ownsClient;
     private readonly ILogger _logger = Log.ForContext<DsmSubmissionPollingService>();
+    private readonly Dictionary<Guid, DateTime> _autoHealAttemptUtc = new();
 
     private Timer? _pollingTimer;
     private readonly SemaphoreSlim _pollLock = new(1, 1);
@@ -86,11 +88,13 @@ public class DsmSubmissionPollingService : IDisposable
         SyncConfigService configService,
         FuelPro.Core.Services.IFeatureToggleService? featureToggleService = null,
         HttpClient? httpClient = null,
-        SyncEngine? syncEngine = null)
+        SyncEngine? syncEngine = null,
+        SupabaseDsmService? supabaseDsmService = null)
     {
         _configService = configService ?? throw new ArgumentNullException(nameof(configService));
         _featureToggleService = featureToggleService;
         _syncEngine = syncEngine;
+        _supabaseDsmService = supabaseDsmService;
 
         if (httpClient != null)
         {
@@ -461,8 +465,57 @@ public class DsmSubmissionPollingService : IDisposable
                         return new PollOutcome(IsSuccess: true, StatusCode: response.StatusCode, RetryAfter: null);
                     }
 
-                    var locallyApprovedIds = await _configService.GetApprovedSubmissionIdsAsync();
+                    var validatedAudits = await _configService.GetValidatedApprovedAuditsAsync();
+                    var locallyApprovedIds = new HashSet<Guid>(validatedAudits.Keys);
                     var evaluated = DsmPendingSubmissionEvaluator.Evaluate(items, locallyApprovedIds, stationId);
+
+                    if (_supabaseDsmService != null
+                        && evaluated.LocallyApprovedIds.Count > 0
+                        && !latestSettings.IsDeviceRevoked
+                        && !string.Equals(latestSettings.ComputerRole, "Tertiary", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var nowUtc = DateTime.UtcNow;
+                        var toHeal = new List<ValidatedApprovalAudit>();
+                        lock (_stateLock)
+                        {
+                            foreach (var subId in evaluated.LocallyApprovedIds)
+                            {
+                                if (!validatedAudits.TryGetValue(subId, out var audit)) continue;
+                                if (_autoHealAttemptUtc.TryGetValue(subId, out var lastAttempt)
+                                    && (nowUtc - lastAttempt) < TimeSpan.FromSeconds(60))
+                                    continue;
+                                _autoHealAttemptUtc[subId] = nowUtc;
+                                toHeal.Add(audit);
+                            }
+                        }
+
+                        if (toHeal.Count > 0)
+                        {
+                            _ = Task.Run(async () =>
+                            {
+                                foreach (var audit in toHeal)
+                                {
+                                    try
+                                    {
+                                        var healRes = await _supabaseDsmService.ApproveSubmissionAsync(
+                                            audit.SubmissionId, audit.ApprovedBy, Guid.NewGuid().ToString("N"), audit.ApprovedAt);
+                                        if (healRes.Success)
+                                        {
+                                            _logger.Information("Background polling auto-healed Supabase status for locally approved submission {SubId}.", audit.SubmissionId);
+                                        }
+                                        else
+                                        {
+                                            _logger.Debug("Background polling auto-heal deferred for {SubId}: {Error}", audit.SubmissionId, healRes.Error);
+                                        }
+                                    }
+                                    catch (Exception ex)
+                                    {
+                                        _logger.Debug(ex, "Exception during background auto-heal for submission {SubId}", audit.SubmissionId);
+                                    }
+                                }
+                            });
+                        }
+                    }
 
                     ApplyAuthoritativeCountIfCurrent(evaluated.Count, stationId, requestVersion);
                     return new PollOutcome(IsSuccess: true, StatusCode: response.StatusCode, RetryAfter: null);
