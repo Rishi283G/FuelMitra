@@ -48,6 +48,7 @@ public class LedgerTransactionRow
     public double Amount { get; set; }
     public DateTime CreatedAt { get; set; }
     public bool CanEdit { get; set; }
+    public string? PaymentMode { get; set; }
 }
 
 public partial class DebtorManagementViewModel : ObservableObject, IDisposable
@@ -139,6 +140,14 @@ public partial class DebtorManagementViewModel : ObservableObject, IDisposable
     public ObservableCollection<string> PaymentModes { get; } = new();
     [ObservableProperty] private string _selectedRepaymentShift = "Shift A";
     public ObservableCollection<string> RepaymentShifts { get; } = new();
+
+    // Cheque bounce charge logging form (Manager only)
+    [ObservableProperty] private string _bounceDebtorName = "";
+    [ObservableProperty] private string? _bounceChequeNumber = "";
+    [ObservableProperty] private double _bounceChargeAmount;
+    [ObservableProperty] private DateTime _bounceChargeDate = DateTime.Today;
+    [ObservableProperty] private string _bounceRemarks = "";
+    [ObservableProperty] private string _bounceStatusMessage = "";
 
     // True when Cash is selected — used for XAML visibility of denomination grid vs manual amount
     public bool IsCashPaymentMode => SelectedPaymentMode == "Cash";
@@ -251,6 +260,7 @@ public partial class DebtorManagementViewModel : ObservableObject, IDisposable
     }
 
     public bool IsOwner => App.Services.GetRequiredService<AuthService>().CurrentUser?.IsOwner ?? false;
+    public bool IsManagerOnly => (_services ?? App.Services).GetService<AuthService>()?.CurrentUser is { } user && user.IsManager && !user.IsOwner;
 
     // Vehicle management properties
     [ObservableProperty] private DebtorDisplayRow? _selectedDebtor;
@@ -1008,6 +1018,122 @@ public partial class DebtorManagementViewModel : ObservableObject, IDisposable
     }
 
     [RelayCommand]
+    private async Task AddChequeBounceChargeAsync()
+    {
+        if (!IsManagerOnly)
+        {
+            BounceStatusMessage = "❌ Only managers can add cheque bounce charges.";
+            return;
+        }
+
+        if (string.IsNullOrWhiteSpace(BounceDebtorName))
+        {
+            BounceStatusMessage = "❌ Debtor Name is required.";
+            return;
+        }
+
+        if (BounceChargeAmount <= 0)
+        {
+            BounceStatusMessage = "❌ Bounce charge amount must be greater than zero.";
+            return;
+        }
+
+        try
+        {
+            var services = _services ?? App.Services;
+            using var context = services.GetRequiredService<FuelProDbContext>();
+            var debtorName = BounceDebtorName.Trim();
+
+            var existingCreditor = await context.Creditors
+                .AsNoTracking()
+                .FirstOrDefaultAsync(c => c.Name.Trim().ToLower() == debtorName.ToLower());
+            var canonicalDebtorName = existingCreditor?.Name ?? debtorName;
+
+            var latestDsm = await context.DsmEntries
+                .Where(e => !e.ReconciledToPumpId.HasValue)
+                .OrderByDescending(e => e.DsmEntryId)
+                .FirstOrDefaultAsync()
+                ?? await context.DsmEntries
+                    .OrderByDescending(e => e.DsmEntryId)
+                    .FirstOrDefaultAsync();
+            if (latestDsm == null)
+            {
+                BounceStatusMessage = "❌ No DSM entry exists yet to link this cheque bounce charge.";
+                return;
+            }
+
+            var chequeNo = string.IsNullOrWhiteSpace(BounceChequeNumber) ? null : BounceChequeNumber.Trim();
+            var extraNote = string.IsNullOrWhiteSpace(BounceRemarks) ? null : BounceRemarks.Trim();
+            var effectiveRemarks = string.IsNullOrWhiteSpace(extraNote)
+                ? "Cheque Bounce Charges"
+                : $"Cheque Bounce Charges - {extraNote}";
+            var entryTimestamp = BounceChargeDate.Date == DateTime.Today
+                ? DateTime.Now
+                : BounceChargeDate.Date.AddHours(12);
+
+            var bounceDebit = new DebitEntry
+            {
+                DsmEntryId = latestDsm.DsmEntryId,
+                DebtorName = canonicalDebtorName,
+                Amount = BounceChargeAmount,
+                PaymentMethod = DebitEntry.ChequeBouncePaymentMethod,
+                ChequeNo = chequeNo,
+                SlipNumber = null,
+                VehicleNumber = "",
+                Remarks = effectiveRemarks,
+                CreatedAt = entryTimestamp
+            };
+
+            context.DebitEntries.Add(bounceDebit);
+            await context.SaveChangesAsync();
+
+            var auditLogService = services.GetService<IAuditLogService>();
+            if (auditLogService != null)
+            {
+                var currentUser = services.GetService<AuthService>()?.CurrentUser?.Username ?? "Manager";
+                await auditLogService.LogAsync(
+                    tableName: "DebitEntries",
+                    recordId: bounceDebit.DebitId,
+                    action: "Insert",
+                    fieldName: "ChequeBounceCharges",
+                    oldValue: null,
+                    newValue: $"{canonicalDebtorName}: ₹{bounceDebit.Amount:F2}" + (chequeNo != null ? $" (Cheque: {chequeNo})" : ""),
+                    modifiedBy: currentUser,
+                    reason: effectiveRemarks);
+            }
+
+            BounceStatusMessage = "✅ Cheque bounce charges added successfully!";
+            BounceChargeAmount = 0;
+            BounceChequeNumber = "";
+            BounceRemarks = "";
+            BounceChargeDate = DateTime.Today;
+
+            DsmEntryService.RaiseDebtorChanged();
+
+            _ = Task.Run(async () =>
+            {
+                try
+                {
+                    var syncEngine = services.GetService<SyncEngine>();
+                    if (syncEngine != null) await syncEngine.ForceSyncAsync();
+                }
+                catch { }
+            });
+
+            await LoadDataAsync();
+            if (!string.IsNullOrEmpty(LedgerDebtorName) && LedgerDebtorName.Trim().Equals(canonicalDebtorName.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                await LoadLedgerAsync();
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Failed to add cheque bounce charges");
+            BounceStatusMessage = $"❌ Failed to save cheque bounce charges: {ex.Message}";
+        }
+    }
+
+    [RelayCommand]
     public async Task LoadLedgerAsync()
     {
         if (string.IsNullOrWhiteSpace(LedgerDebtorName))
@@ -1035,10 +1161,10 @@ public partial class DebtorManagementViewModel : ObservableObject, IDisposable
             var allDebits = rawDebits
                 .Where(d => !string.IsNullOrWhiteSpace(d.DebtorName) && d.DebtorName.Trim().Equals(name, StringComparison.OrdinalIgnoreCase))
                 .Select(d => {
-                    bool isManualAdjustment = d.Remarks != null && 
-                        (d.Remarks.StartsWith("Profile", StringComparison.OrdinalIgnoreCase) || 
+                    bool isManualAdjustment = DebitEntry.IsChequeBounceCharge(d) || (d.Remarks != null &&
+                        (d.Remarks.StartsWith("Profile", StringComparison.OrdinalIgnoreCase) ||
                          d.Remarks.IndexOf("Adjustment", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                         d.Remarks.IndexOf("Opening", StringComparison.OrdinalIgnoreCase) >= 0);
+                         d.Remarks.IndexOf("Opening", StringComparison.OrdinalIgnoreCase) >= 0));
 
                     DateTime? shiftDate = (!isManualAdjustment) ? d.DsmEntry?.Shift?.ShiftDate : null;
                     DateTime? dsmEntryCreatedAt = d.DsmEntry?.CreatedAt;
@@ -1098,18 +1224,39 @@ public partial class DebtorManagementViewModel : ObservableObject, IDisposable
                     bool within48Hours = (DateTime.Now - (x.Debit.CreatedAt == default ? x.Date : x.Debit.CreatedAt)).TotalHours <= 48;
                     bool canEdit = isOwner || (!isLocked && within48Hours);
 
+                    bool isChequeBounce = DebitEntry.IsChequeBounceCharge(x.Debit);
                     var slipStr = !string.IsNullOrWhiteSpace(x.Debit.SlipNumber) ? x.Debit.SlipNumber : x.Debit.ChequeNo;
                     var details = new List<string>();
-                    if (!string.IsNullOrWhiteSpace(slipStr)) details.Add($"Slip: {slipStr}");
-                    if (!string.IsNullOrWhiteSpace(x.Debit.VehicleNumber)) details.Add($"Vehicle: {x.Debit.VehicleNumber}");
-                    if (!string.IsNullOrWhiteSpace(x.Debit.Remarks) && x.Debit.Remarks != "Credit") details.Add(x.Debit.Remarks);
+                    if (!string.IsNullOrWhiteSpace(slipStr))
+                        details.Add(isChequeBounce ? $"Cheque No: {slipStr}" : $"Slip: {slipStr}");
+                    if (!isChequeBounce && !string.IsNullOrWhiteSpace(x.Debit.VehicleNumber))
+                        details.Add($"Vehicle: {x.Debit.VehicleNumber}");
+                    if (isChequeBounce)
+                    {
+                        if (!string.IsNullOrWhiteSpace(x.Debit.Remarks))
+                        {
+                            var note = x.Debit.Remarks.Trim();
+                            const string prefix = "Cheque Bounce Charges - ";
+                            if (note.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                                note = note.Substring(prefix.Length).Trim();
+                            else if (string.Equals(note, "Cheque Bounce Charges", StringComparison.OrdinalIgnoreCase))
+                                note = string.Empty;
+
+                            if (!string.IsNullOrWhiteSpace(note))
+                                details.Add(note);
+                        }
+                    }
+                    else if (!string.IsNullOrWhiteSpace(x.Debit.Remarks) && x.Debit.Remarks != "Credit")
+                    {
+                        details.Add(x.Debit.Remarks);
+                    }
                     string detailsStr = details.Count > 0 ? $" ({string.Join(", ", details)})" : "";
 
                     return new LedgerTransactionRow
                     {
                         Date = x.Date.Date,
-                        Shift = x.Debit.DsmEntry?.Shift?.ShiftType ?? "—",
-                        Description = $"Debt{detailsStr}",
+                        Shift = isChequeBounce ? "—" : (x.Debit.DsmEntry?.Shift?.ShiftType ?? "—"),
+                        Description = isChequeBounce ? $"Cheque Bounce Charges{detailsStr}" : $"Debt{detailsStr}",
                         Debit = x.Debit.Amount,
                         Credit = 0,
                         TransactionType = "Debt",
@@ -1119,7 +1266,8 @@ public partial class DebtorManagementViewModel : ObservableObject, IDisposable
                         VehicleNumber = x.Debit.VehicleNumber,
                         Amount = x.Debit.Amount,
                         CreatedAt = x.Debit.CreatedAt == default ? x.Date : x.Debit.CreatedAt,
-                        CanEdit = canEdit
+                        CanEdit = canEdit,
+                        PaymentMode = x.Debit.PaymentMethod
                     };
                 })
                 .ToList();
@@ -1513,7 +1661,15 @@ public partial class DebtorManagementViewModel : ObservableObject, IDisposable
                         changes["Amount"] = (entry.Amount.ToString("F2"), EditTxAmount.ToString("F2"));
                         entry.Amount = EditTxAmount;
                     }
-                    if (entry.SlipNumber != EditTxSlipNumber)
+                    if (DebitEntry.IsChequeBounceCharge(entry))
+                    {
+                        if (entry.ChequeNo != EditTxSlipNumber)
+                        {
+                            changes["ChequeNo"] = (entry.ChequeNo, EditTxSlipNumber);
+                            entry.ChequeNo = EditTxSlipNumber;
+                        }
+                    }
+                    else if (entry.SlipNumber != EditTxSlipNumber)
                     {
                         changes["SlipNumber"] = (entry.SlipNumber, EditTxSlipNumber);
                         entry.SlipNumber = EditTxSlipNumber;
@@ -1858,9 +2014,10 @@ public partial class DebtorManagementViewModel : ObservableObject, IDisposable
                                         + (entry.PaymentCollection?.DynamicItemsTotal ?? 0);
 
                 TotalExpenses += entry.Expenses.Sum(e => e.Amount);
-                TotalDebitorsOutstanding += entry.DebitEntries.Sum(d => d.Amount);
+                var shiftDebits = entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)).ToList();
+                TotalDebitorsOutstanding += shiftDebits.Sum(d => d.Amount);
 
-                foreach (var d in entry.DebitEntries)
+                foreach (var d in shiftDebits)
                 {
                     DebtorLogs.Add(new DebtorLogEntryDto
                     {

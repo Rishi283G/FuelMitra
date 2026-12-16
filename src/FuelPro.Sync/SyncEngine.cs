@@ -2326,6 +2326,10 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
 
     private async Task<bool> RecordSyncChangeLogTombstoneAsync(SyncChangeLog del, string targetRecordGuid, SyncSettings settings)
     {
+        var createdUtc = SyncTimestampHelper.ToUtcDateTime(del.CreatedAt, SyncTimestampSemantics.LocalInstant);
+        var nowUtc = DateTime.UtcNow;
+        var pushTimestampUtc = createdUtc > nowUtc ? createdUtc : nowUtc;
+
         var logDict = new Dictionary<string, object?>
         {
             { "SyncGuid", del.SyncGuid },
@@ -2334,7 +2338,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             { "Operation", "DELETE" },
             { "station_id", settings.StationId },
             { "machine_id", settings.MachineId },
-            { "Timestamp", SyncTimestampHelper.FormatUtcIso(del.CreatedAt) }
+            { "Timestamp", SyncTimestampHelper.FormatUtcIso(pushTimestampUtc) }
         };
         var logJson = JsonConvert.SerializeObject(new[] { logDict });
         var logResponse = await _httpClient.SendRequestAsync(HttpMethod.Post, "SyncChangeLogs", logJson, isUpsert: false);
@@ -2386,7 +2390,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                 bool machineMatches = string.Equals(remoteMachine, settings.MachineId, StringComparison.OrdinalIgnoreCase);
 
                 object? remoteTimestamp = existing.TryGetValue("Timestamp", out var tsVal) ? tsVal : (existing.TryGetValue("CreatedAt", out var caVal) ? caVal : null);
-                bool timestampMatches = AreTimestampsEquivalent(remoteTimestamp, del.CreatedAt);
+                bool timestampMatches = IsRemoteTombstoneTimestampValid(remoteTimestamp, del.CreatedAt);
 
                 if (tableMatches && recordGuidMatches && operationMatches && stationMatches && machineMatches && timestampMatches)
                 {
@@ -2417,6 +2421,50 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
         var error = await logResponse.Content.ReadAsStringAsync();
         _logger.Error("Failed to push DELETE log entry to Supabase SyncChangeLogs (HTTP {StatusCode}): {Error}",
             logResponse.StatusCode, error);
+        return false;
+    }
+
+    private static bool IsRemoteTombstoneTimestampValid(object? remoteVal, DateTime localCreatedAt)
+    {
+        if (AreTimestampsEquivalent(remoteVal, localCreatedAt))
+            return true;
+
+        if (!TryParseRemoteTimestampUtc(remoteVal, out var remoteUtc))
+            return false;
+
+        var localUtc = SyncTimestampHelper.ToUtcDateTime(localCreatedAt, SyncTimestampSemantics.LocalInstant);
+        return remoteUtc >= localUtc.AddSeconds(-1) && remoteUtc <= DateTime.UtcNow.AddMinutes(5);
+    }
+
+    private static bool TryParseRemoteTimestampUtc(object? remoteVal, out DateTime remoteUtc)
+    {
+        remoteUtc = default;
+        if (remoteVal == null) return false;
+
+        if (remoteVal is DateTime dt)
+        {
+            remoteUtc = dt.Kind == DateTimeKind.Unspecified ? DateTime.SpecifyKind(dt, DateTimeKind.Utc) : dt.ToUniversalTime();
+            return true;
+        }
+        if (remoteVal is DateTimeOffset dto)
+        {
+            remoteUtc = dto.UtcDateTime;
+            return true;
+        }
+
+        var str = remoteVal.ToString();
+        if (string.IsNullOrWhiteSpace(str)) return false;
+
+        if (DateTimeOffset.TryParse(str, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedDto))
+        {
+            remoteUtc = parsedDto.UtcDateTime;
+            return true;
+        }
+        if (DateTime.TryParse(str, CultureInfo.InvariantCulture, DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal, out var parsedDt))
+        {
+            remoteUtc = parsedDt.ToUniversalTime();
+            return true;
+        }
         return false;
     }
 
@@ -2484,7 +2532,7 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
             "PhonePeCardMorning", "PhonePeCardDay", "PhonePeCardNight", "PhonePeCard",
             "CreditCardMorning", "CreditCardDay", "CreditCardNight", "CreditCard",
             "PetroCardMorning", "PetroCardDay", "PetroCardNight", "PetroCard",
-            "CashDeposit", "Others"
+            "CashDeposit", "Others", "CollectionReduction"
         };
 
         foreach (var k in numericKeys)
@@ -2494,7 +2542,19 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                 return false;
             }
         }
-        return true;
+
+        // Full-schema modern desktop payloads carrying explicit machine attribution + all canonical slot keys
+        // represent an intentional zeroing/clearing edit rather than an incomplete legacy cloud placeholder.
+        bool hasExplicitFullDesktopSchema =
+            TryGetDictValue(dict, "machine_id", out var machineVal) && machineVal != null && !string.IsNullOrWhiteSpace(machineVal.ToString()) &&
+            TryGetDictValue(dict, "DynamicItemsJson", out _) &&
+            TryGetDictValue(dict, "PhonePeMorning", out _) &&
+            TryGetDictValue(dict, "CreditCardMorning", out _) &&
+            TryGetDictValue(dict, "PetroCardMorning", out _) &&
+            TryGetDictValue(dict, "CashDeposit", out _) &&
+            TryGetDictValue(dict, "Others", out _);
+
+        return !hasExplicitFullDesktopSchema;
     }
 
     private async Task<bool> ApplyPaymentCollectionLegacyFallbackAsync(

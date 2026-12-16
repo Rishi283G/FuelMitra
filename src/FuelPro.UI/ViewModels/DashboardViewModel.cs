@@ -384,7 +384,7 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
                         PhysicalCash = (decimal)cash2,
                         DynamicPayments = (decimal)(entry.PaymentCollection?.DynamicItemsTotal ?? 0)
                     },
-                    DebitEntries = entry.DebitEntries.Select(d => new DebitEntryDto { Amount = (decimal)d.Amount }).ToList(),
+                    DebitEntries = entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)).Select(d => new DebitEntryDto { Amount = (decimal)d.Amount }).ToList(),
                     TestingEntries = entry.TestingEntries.Select(t => new TestingEntryDto
                     {
                         FuelType = t.FuelType,
@@ -404,7 +404,7 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
                 TodayTotalCashInHand += cash2;
                 TodayTotalExpenses += entry.Expenses.Sum(x => x.Amount);
 
-                foreach (var d in entry.DebitEntries)
+                foreach (var d in entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)))
                 {
                     TodayDebtorsList.Add(new DebitRegisterRowDto
                     {
@@ -539,7 +539,7 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
                     PhysicalCash = (decimal)cash2,
                     DynamicPayments = (decimal)(entry.PaymentCollection?.DynamicItemsTotal ?? 0)
                 },
-                DebitEntries = entry.DebitEntries.Select(d => new DebitEntryDto { Amount = (decimal)d.Amount }).ToList(),
+                DebitEntries = entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)).Select(d => new DebitEntryDto { Amount = (decimal)d.Amount }).ToList(),
                 TestingEntries = entry.TestingEntries.Select(t => new TestingEntryDto
                 {
                     FuelType = t.FuelType,

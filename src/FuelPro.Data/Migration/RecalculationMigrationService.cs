@@ -48,17 +48,23 @@ public class RecalculationMigrationService
 {
     private readonly FuelProDbContext _dbContext;
     private readonly IDsmCalculationService _dsmCalculationService;
+    private readonly IDsmPersonalDebtorReconciler? _personalDebtorReconciler;
     private readonly ILogger _logger = Log.ForContext<RecalculationMigrationService>();
 
-    public RecalculationMigrationService(FuelProDbContext dbContext, IDsmCalculationService dsmCalculationService)
+    public RecalculationMigrationService(
+        FuelProDbContext dbContext,
+        IDsmCalculationService dsmCalculationService,
+        IDsmPersonalDebtorReconciler? personalDebtorReconciler = null)
     {
         _dbContext = dbContext;
         _dsmCalculationService = dsmCalculationService;
+        _personalDebtorReconciler = personalDebtorReconciler;
     }
 
     public async Task RunIfNeededAsync()
     {
         await HealCorruptedNozzleReadingsAsync();
+        await RunAutoShortageLedgerReconcileIfNeededAsync();
 
         var done = await _dbContext.AppMeta.FirstOrDefaultAsync(x => x.Key == "RecalcMigrationV2Done");
         if (done?.Value == "true") return;
@@ -90,7 +96,7 @@ public class RecalculationMigrationService
                         PhysicalCash = (decimal)(entry.CashDenominations.Where(x => x.CashType == "Cash1").Sum(x => x.TotalAmount)
                                                 + entry.CashDenominations.Where(x => x.CashType == "Cash2").Sum(x => x.TotalAmount))
                     },
-                    DebitEntries   = entry.DebitEntries.Select(d => new DebitEntryDto { Amount = (decimal)d.Amount }).ToList(),
+                    DebitEntries   = entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)).Select(d => new DebitEntryDto { Amount = (decimal)d.Amount }).ToList(),
                     Expenses       = entry.Expenses.Select(e => new ExpenseDto { Amount = (decimal)e.Amount }).ToList(),
                     TestingEntries = entry.TestingEntries.Select(t => new TestingEntryDto { Amount = (decimal)t.Amount }).ToList()
                 });
@@ -159,6 +165,20 @@ public class RecalculationMigrationService
         {
             var audits = await _dbContext.DsmApprovalAudits.ToListAsync();
             if (!audits.Any()) return;
+
+            var activeStation = (await _dbContext.AppMeta.AsNoTracking()
+                .FirstOrDefaultAsync(m => m.Key == "Sync.StationId"))?.Value?.Trim() ?? string.Empty;
+
+            var stationTombstones = await _dbContext.SyncTombstones.AsNoTracking()
+                .Where(t => (t.TableName == "NozzleReadings" || t.TableName == "DsmEntries")
+                    && (string.IsNullOrEmpty(activeStation)
+                        || string.IsNullOrEmpty(t.StationId)
+                        || t.StationId == activeStation))
+                .ToListAsync();
+
+            static DateTime ToUtcComparable(DateTime dt) => dt.Kind == DateTimeKind.Utc
+                ? dt
+                : DateTime.SpecifyKind(dt, DateTimeKind.Local).ToUniversalTime();
 
             bool anyRepaired = false;
             foreach (var audit in audits)
@@ -282,13 +302,13 @@ public class RecalculationMigrationService
                             && e.ReconciledToPumpId == primaryEntry.DsmEntryId)
                     : null;
 
-                if (audit.ApprovedAt != default)
-                {
-                    static DateTime ToUtcComparable(DateTime dt) => dt.Kind == DateTimeKind.Utc
-                        ? dt
-                        : DateTime.SpecifyKind(dt, DateTimeKind.Local).ToUniversalTime();
+                var refAuditTime = audit.ApprovedAt != default
+                    ? audit.ApprovedAt
+                    : (primaryEntry.CreatedAt != default ? primaryEntry.CreatedAt : (DateTime?)null);
+                var approvedUtc = refAuditTime.HasValue ? ToUtcComparable(refAuditTime.Value) : DateTime.MinValue;
 
-                    var approvedUtc = ToUtcComparable(audit.ApprovedAt);
+                if (refAuditTime.HasValue)
+                {
                     var primaryUpdatedUtc = primaryEntry.UpdatedAt != default
                         ? ToUtcComparable(primaryEntry.UpdatedAt)
                         : DateTime.MinValue;
@@ -298,7 +318,7 @@ public class RecalculationMigrationService
                     if (primaryUpdatedUtc > approvedUtc.AddSeconds(2) || slaveUpdatedUtc > approvedUtc.AddSeconds(2))
                     {
                         _logger.Information(
-                            "Skipping startup nozzle heal for DsmEntry {EntryId}: entry was edited after approval (EntryUpdated={Updated:o}, ApprovedAt={Approved:o}).",
+                            "Skipping startup nozzle heal for DsmEntry {EntryId}: entry was edited after approval/creation (EntryUpdated={Updated:o}, Ref={Ref:o}).",
                             primaryEntry.DsmEntryId, primaryUpdatedUtc, approvedUtc);
                         continue;
                     }
@@ -319,22 +339,54 @@ public class RecalculationMigrationService
                     continue;
                 }
 
-                // Respect any deleted/tombstoned NozzleReadings for nozzles in this audit so startup heal never resurrects deleted foreign/duplicate nozzles.
+                // Respect any deleted/tombstoned DsmEntries or NozzleReadings (both currently mapped AND previously tombstoned rows whose mappings were already deleted)
+                // so startup heal never resurrects deleted foreign/duplicate nozzles or detached/deleted slaves on another PC.
                 var localNrGuids = await _dbContext.SyncIdMappings.AsNoTracking()
                     .Where(m => m.TableName == "NozzleReadings")
                     .ToListAsync();
-                bool hasNozzleTombstoneForEntry = false;
-                if (primaryEntry.NozzleReadings != null)
+                bool hasTombstoneBlockingHeal = false;
+                if (!string.IsNullOrWhiteSpace(approvedEntrySyncGuid))
+                {
+                    hasTombstoneBlockingHeal = stationTombstones.Any(t =>
+                        t.TableName == "DsmEntries" &&
+                        string.Equals(t.RecordGuid, approvedEntrySyncGuid.Trim(), StringComparison.OrdinalIgnoreCase));
+                }
+
+                if (!hasTombstoneBlockingHeal && primaryEntry.NozzleReadings != null)
                 {
                     var nrIds = primaryEntry.NozzleReadings.Select(n => n.NozzleReadingId).ToHashSet();
                     var nrGuids = localNrGuids.Where(m => nrIds.Contains(m.LocalId)).Select(m => m.RemoteGuid).ToHashSet(StringComparer.OrdinalIgnoreCase);
                     if (nrGuids.Count > 0)
                     {
-                        hasNozzleTombstoneForEntry = await _dbContext.SyncTombstones.AsNoTracking()
-                            .AnyAsync(t => t.TableName == "NozzleReadings" && nrGuids.Contains(t.RecordGuid));
+                        hasTombstoneBlockingHeal = stationTombstones.Any(t =>
+                            t.TableName == "NozzleReadings" && nrGuids.Contains(t.RecordGuid));
                     }
                 }
-                if (hasNozzleTombstoneForEntry)
+
+                if (!hasTombstoneBlockingHeal && refAuditTime.HasValue)
+                {
+                    bool missingExpectedSlave = effectiveConnectedPumpId.HasValue && slaveEntry == null;
+                    bool hasPostAuditDsmTombstone = stationTombstones.Any(t =>
+                        t.TableName == "DsmEntries" && t.DeletedAtUtc >= approvedUtc.AddSeconds(-5));
+
+                    var currentNozzleNumbers = (primaryEntry.NozzleReadings ?? Enumerable.Empty<NozzleReading>())
+                        .Select(n => n.NozzleNumber)
+                        .Concat(slaveEntry?.NozzleReadings?.Select(n => n.NozzleNumber) ?? Enumerable.Empty<int>())
+                        .ToHashSet();
+                    bool missingAuditNozzle = expectedReadings.Any(r => !currentNozzleNumbers.Contains(r.NozzleId));
+                    bool hasPostAuditNozzleTombstone = stationTombstones.Any(t =>
+                        t.TableName == "NozzleReadings" && t.DeletedAtUtc >= approvedUtc.AddSeconds(-5));
+
+                    if ((missingExpectedSlave && hasPostAuditDsmTombstone) || (missingAuditNozzle && hasPostAuditNozzleTombstone))
+                    {
+                        hasTombstoneBlockingHeal = true;
+                        _logger.Information(
+                            "Skipping startup nozzle heal for DsmEntry {EntryId}: post-approval delete tombstone detected (missingSlave={MissingSlave}, missingNozzle={MissingNozzle}).",
+                            primaryEntry.DsmEntryId, missingExpectedSlave, missingAuditNozzle);
+                    }
+                }
+
+                if (hasTombstoneBlockingHeal)
                 {
                     continue;
                 }
@@ -650,6 +702,7 @@ public class RecalculationMigrationService
                         primaryEntry.Mismatch = newMismatch;
                         primaryEntry.UpdatedAt = DateTime.Now;
                         _dbContext.Entry(primaryEntry).State = EntityState.Modified;
+                        await FuelPro.Data.Services.DsmPersonalDebtorReconciler.SyncAutoShortageForEntryAsync(_dbContext, primaryEntry);
                         anyRepaired = true;
                     }
                 }
@@ -664,6 +717,48 @@ public class RecalculationMigrationService
         catch (Exception ex)
         {
             _logger.Error(ex, "Failed to auto-heal corrupted approved entries.");
+        }
+    }
+
+    private const string AutoShortageReconcileMetaKey = "DsmAutoShortageReconcileV1Done";
+
+    private async Task RunAutoShortageLedgerReconcileIfNeededAsync()
+    {
+        try
+        {
+            var done = await _dbContext.AppMeta.AsNoTracking()
+                .FirstOrDefaultAsync(x => x.Key == AutoShortageReconcileMetaKey);
+            if (string.Equals(done?.Value, "true", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            bool hasAnyEntries = await _dbContext.DsmEntries.AsNoTracking().AnyAsync();
+            if (!hasAnyEntries)
+            {
+                _dbContext.AppMeta.Add(new Core.Models.AppMeta { Key = AutoShortageReconcileMetaKey, Value = "true" });
+                await _dbContext.SaveChangesAsync();
+                return;
+            }
+
+            var reconciler = _personalDebtorReconciler
+                ?? new FuelPro.Data.Services.DsmPersonalDebtorReconciler(_dbContext, _dsmCalculationService);
+
+            var result = await reconciler.ApplyAsync(selectedItems: null, createBackup: true);
+            if (result.Success)
+            {
+                _dbContext.AppMeta.Add(new Core.Models.AppMeta { Key = AutoShortageReconcileMetaKey, Value = "true" });
+                await _dbContext.SaveChangesAsync();
+                _logger.Information("Startup DSM auto-shortage ledger reconciliation completed: {Message}", result.Data?.SummaryMessage);
+            }
+            else
+            {
+                _logger.Warning("Startup DSM auto-shortage ledger reconciliation failed (will retry next launch): {Error}", result.Error);
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Error(ex, "Non-fatal: startup DSM auto-shortage ledger reconciliation failed");
         }
     }
 }

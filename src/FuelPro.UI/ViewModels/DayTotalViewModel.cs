@@ -4,6 +4,7 @@ using FuelPro.Core.DTOs;
 using FuelPro.Core.Models;
 using FuelPro.Core.Repositories;
 using FuelPro.Core.Services;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.DependencyInjection;
 using System.Collections.ObjectModel;
 using System.Windows;
@@ -28,6 +29,9 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
     private readonly IShiftCycleService _shiftCycleService;
     private readonly ILogger _logger = Log.ForContext<DayTotalViewModel>();
     private List<DsmEntry> _allEntries = new();
+    private List<Expense> _lastLoadedExpenses = new();
+    private List<CreditorRepayment> _lastLoadedRepayments = new();
+    private Setting? _lastLoadedSettings;
 
     [ObservableProperty] private DateTime _selectedDate = DateTime.Today;
     [ObservableProperty] private DateTime _startDate = DateTime.Today;
@@ -409,6 +413,7 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             }
 
             _allEntries = allEntries;
+            _lastLoadedExpenses = allExpenses;
             DsmPrintRows = new List<(string Shift, DsmSummaryRowDto Row)>();
 
             // Load repayments for today + 1 day
@@ -451,8 +456,10 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
                 DebtorRepayments.Add(r);
             }
 
+            _lastLoadedRepayments = repayments;
             var settingsRes = await settingsTask;
             var settings = settingsRes.Success && settingsRes.Data != null ? settingsRes.Data : null;
+            _lastLoadedSettings = settings;
             double defaultHsd = settings != null ? settings.HsdRate : 90.35;
             double defaultMsI = settings != null ? settings.MsIRate : 103.81;
             double defaultMsII = settings != null ? settings.MsIIRate : 103.81;
@@ -879,6 +886,76 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             _logger.Error(ex, "Failed to save tank stocks from day total");
             StatusMessage = $"❌ Error: {ex.Message}";
         }
+    }
+
+    public async Task<DayTotalMdesPrintData?> BuildMdesPrintDataAsync()
+    {
+        if (CurrentReport == null) return null;
+
+        var pumpMappings = new List<PumpMapping>();
+        var tankDefinitions = new List<TankDefinition>();
+        var shiftImports = new List<AgsShiftImport>();
+        var tankers = new List<FuelTanker>();
+        var collectionTypes = new List<CollectionTypeMaster>();
+
+        var rootSp = App.Services;
+        if (rootSp != null)
+        {
+            using var scope = rootSp.CreateScope();
+            var db = scope.ServiceProvider.GetService<DbContext>();
+            if (db != null)
+            {
+                pumpMappings = await db.Set<PumpMapping>()
+                    .AsNoTracking()
+                    .Where(m => m.IsActive)
+                    .OrderBy(m => m.PumpId)
+                    .ThenBy(m => m.NozzleNumber)
+                    .ToListAsync();
+
+                tankDefinitions = await db.Set<TankDefinition>()
+                    .AsNoTracking()
+                    .Where(t => t.IsActive)
+                    .OrderBy(t => t.TankId)
+                    .ToListAsync();
+
+                var impStart = StartDate.Date.AddDays(-1);
+                var impEnd = EndDate.Date;
+                shiftImports = await db.Set<AgsShiftImport>()
+                    .AsNoTracking()
+                    .Include(i => i.TankStocks)
+                    .Where(i => i.ImportDate >= impStart && i.ImportDate <= impEnd)
+                    .ToListAsync();
+
+                tankers = await db.Set<FuelTanker>()
+                    .AsNoTracking()
+                    .Where(t => t.TankerDate >= StartDate.Date && t.TankerDate <= EndDate.Date)
+                    .ToListAsync();
+
+                collectionTypes = await db.Set<CollectionTypeMaster>()
+                    .AsNoTracking()
+                    .ToListAsync();
+            }
+        }
+
+        if (_lastLoadedSettings == null && _settingsRepo != null)
+        {
+            var sr = await _settingsRepo.GetSettingsAsync();
+            if (sr.Success) _lastLoadedSettings = sr.Data;
+        }
+
+        return DayTotalMdesReportBuilder.Build(
+            CurrentReport,
+            StartDate,
+            EndDate,
+            _allEntries,
+            pumpMappings,
+            tankDefinitions,
+            shiftImports,
+            tankers,
+            _lastLoadedExpenses,
+            _lastLoadedRepayments,
+            _lastLoadedSettings,
+            collectionTypes);
     }
 }
 

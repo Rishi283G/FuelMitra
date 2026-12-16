@@ -55,59 +55,54 @@
         </Grid.RowDefinitions>
 
         <!-- TOP BAR -->
-        <materialDesign:Card Grid.Row="0" Margin="16" Padding="16" UniformCornerRadius="8" materialDesign:ElevationAssist.Elevation="Dp2">
-            <Grid>
-                <Grid.ColumnDefinitions>
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="Auto" />
-                    <ColumnDefinition Width="*" />
-                    <ColumnDefinition Width="Auto" />
-                </Grid.ColumnDefinitions>
-
-                <StackPanel Orientation="Horizontal" Grid.Column="0" Margin="0,0,24,0">
-                    <materialDesign:PackIcon Kind="CalendarMonth" Width="24" Height="24" VerticalAlignment="Center" Foreground="{DynamicResource MaterialDesign.Brush.Primary}" Margin="0,0,8,0"/>
-                    <TextBlock Text="Day Total Reconciliation" FontSize="20" FontWeight="Bold" VerticalAlignment="Center" />
+        <materialDesign:Card Grid.Row="0" Margin="16,12,16,8" Padding="14,10" UniformCornerRadius="8" materialDesign:ElevationAssist.Elevation="Dp2">
+            <WrapPanel Orientation="Horizontal" VerticalAlignment="Center">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,4,16,4">
+                    <materialDesign:PackIcon Kind="CalendarMonth" Width="22" Height="22" VerticalAlignment="Center" Foreground="{DynamicResource MaterialDesign.Brush.Primary}" Margin="0,0,8,0"/>
+                    <TextBlock Text="Day Total Reconciliation" FontSize="18" FontWeight="Bold" VerticalAlignment="Center" />
                 </StackPanel>
 
-                <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Margin="0,0,16,0">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,4,12,4">
                     <ComboBox ItemsSource="{Binding Presets}" SelectedItem="{Binding SelectedPreset}"
-                              Width="130" Margin="0,0,8,0" materialDesign:HintAssist.Hint="Range Preset"
+                              Width="115" Margin="0,0,8,0" materialDesign:HintAssist.Hint="Range Preset"
                               Style="{StaticResource MaterialDesignFloatingHintComboBox}"
                               IsEnabled="{Binding IsLoading, Converter={StaticResource InverseBool}}"/>
-                    <DatePicker SelectedDate="{Binding StartDate}" Width="130" Margin="0,0,8,0"
+                    <DatePicker SelectedDate="{Binding StartDate}" Width="118" Margin="0,0,8,0"
                                 materialDesign:HintAssist.Hint="From Date"
                                 Style="{StaticResource MaterialDesignFloatingHintDatePicker}"
                                 IsEnabled="{Binding IsLoading, Converter={StaticResource InverseBool}}"/>
-                    <DatePicker SelectedDate="{Binding EndDate}" Width="130"
+                    <DatePicker SelectedDate="{Binding EndDate}" Width="118" Margin="0,0,8,0"
                                 materialDesign:HintAssist.Hint="To Date"
                                 Style="{StaticResource MaterialDesignFloatingHintDatePicker}"
                                 IsEnabled="{Binding IsLoading, Converter={StaticResource InverseBool}}"/>
+                    <Button Content="Load Day Data" Command="{Binding RefreshCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" VerticalAlignment="Center" />
                 </StackPanel>
 
-                <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Margin="24,0,0,0">
-                    <TextBlock Text="{Binding StatusMessage}" Foreground="{DynamicResource MaterialDesign.Brush.Error}" VerticalAlignment="Center" />
-                </StackPanel>
-
-                <StackPanel Grid.Column="3" Orientation="Horizontal">
-                    <Button Content="Load Day Data" Command="{Binding RefreshCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Margin="0,0,8,0" />
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,4,12,4">
                     <ComboBox ItemsSource="{Binding ManagerOptions}" SelectedItem="{Binding SelectedShift1Manager}" IsEditable="True"
                               materialDesign:HintAssist.Hint="Shift A Manager" Style="{StaticResource MaterialDesignFloatingHintComboBox}"
-                              Width="130" Margin="0,0,8,0" VerticalAlignment="Center" IsEnabled="{Binding HasData}"/>
+                              Width="118" Margin="0,0,8,0" VerticalAlignment="Center" IsEnabled="{Binding HasData}"/>
                     <ComboBox ItemsSource="{Binding ManagerOptions}" SelectedItem="{Binding SelectedShift2Manager}" IsEditable="True"
                               materialDesign:HintAssist.Hint="Shift B Manager" Style="{StaticResource MaterialDesignFloatingHintComboBox}"
-                              Width="130" Margin="0,0,8,0" VerticalAlignment="Center" IsEnabled="{Binding HasData}"/>
+                              Width="118" Margin="0,0,8,0" VerticalAlignment="Center" IsEnabled="{Binding HasData}"/>
                     <ComboBox ItemsSource="{Binding ManagerOptions}" SelectedItem="{Binding SelectedShift3Manager}" IsEditable="True"
                               materialDesign:HintAssist.Hint="Shift C Manager" Style="{StaticResource MaterialDesignFloatingHintComboBox}"
-                              Width="130" Margin="0,0,8,0" VerticalAlignment="Center" IsEnabled="{Binding HasData}"/>
+                              Width="118" Margin="0,0,0,0" VerticalAlignment="Center" IsEnabled="{Binding HasData}"/>
+                </StackPanel>
+
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,4,12,4">
                     <Button Command="{Binding ExportExcelCommand}" Style="{StaticResource MaterialDesignFlatMidBgButton}" Height="36" Padding="12,0" Margin="0,0,8,0" Background="#1B5E20" BorderBrush="#1B5E20" ToolTip="Export Day Total to Excel" IsEnabled="{Binding HasData}">
                         <StackPanel Orientation="Horizontal">
                             <materialDesign:PackIcon Kind="FileExcel" Margin="0,0,6,0" VerticalAlignment="Center"/>
                             <TextBlock Text="Export Excel" VerticalAlignment="Center"/>
                         </StackPanel>
                     </Button>
-                    <Button Content="Print" Click="PrintButton_Click" Style="{StaticResource MaterialDesignOutlinedButton}" IsEnabled="{Binding HasData}" />
+                    <Button Content="Print" Click="PrintButton_Click" Style="{StaticResource MaterialDesignOutlinedButton}" Margin="0,0,8,0" IsEnabled="{Binding HasData}" />
+                    <Button Content="Print MDES" Click="PrintMdesButton_Click" Style="{StaticResource MaterialDesignOutlinedButton}" ToolTip="Print MDES Day Total Format (Landscape)" IsEnabled="{Binding HasData}" />
                 </StackPanel>
-            </Grid>
+
+                <TextBlock Text="{Binding StatusMessage}" Foreground="{DynamicResource MaterialDesign.Brush.Error}" VerticalAlignment="Center" TextWrapping="Wrap" Margin="0,4,0,4" />
+            </WrapPanel>
         </materialDesign:Card>
 
         <!-- MAIN CONTENT -->

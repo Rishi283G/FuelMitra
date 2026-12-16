@@ -4392,12 +4392,12 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             // Populate debits with strict deduplication
             Debits.Clear();
             var allDebits = new List<DebitEntry>();
-            if (entry.DebitEntries != null) allDebits.AddRange(entry.DebitEntries);
+            if (entry.DebitEntries != null) allDebits.AddRange(entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)));
             foreach (var slave in allSlaveEntries)
             {
                 if (slave.DebitEntries != null)
                 {
-                    foreach (var cd in slave.DebitEntries)
+                    foreach (var cd in slave.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)))
                     {
                         if (!allDebits.Any(d => (d.DebitId != 0 && d.DebitId == cd.DebitId)
                             || (string.Equals((d.DebtorName ?? "").Trim(), (cd.DebtorName ?? "").Trim(), StringComparison.OrdinalIgnoreCase)
@@ -6126,7 +6126,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             Shift        = SelectedShift,
             DsmName      = DsmName,
             PumpNo       = SelectedPump?.DisplayText ?? "",
-            PrintedAt    = DateTime.Now.ToString("dd/MM/yyyy HH:mm", System.Globalization.CultureInfo.InvariantCulture),
+            PrintedAt    = DateTime.Now.ToString("dd/MM/yyyy hh:mm tt", System.Globalization.CultureInfo.InvariantCulture),
             StartTime    = printTimings.StartTime,
             EndTime      = printTimings.EndTime,
             NozzleRows   = nozzleRows,
@@ -6203,7 +6203,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             StationName    = stationName,
             Date           = SelectedDate.ToString("dd/MM/yyyy", System.Globalization.CultureInfo.InvariantCulture),
             Shift          = SelectedShift,
-            PrintedAt      = DateTime.Now.ToString("dd/MM/yyyy HH:mm", System.Globalization.CultureInfo.InvariantCulture),
+            PrintedAt      = DateTime.Now.ToString("dd/MM/yyyy hh:mm tt", System.Globalization.CultureInfo.InvariantCulture),
             Rows           = rows,
             CumulativeFuelSales = ShiftFuelTypeSummaries.ToList(),
             TotalSales     = rows.Sum(r => r.GrossSales),

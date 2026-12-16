@@ -1399,7 +1399,7 @@ public class ReportService : IReportService
         double petroTotal = (petroM + petroD + petroN) > 0 ? (petroM + petroD + petroN) : petro;
 
         double dynamicColl = e.PaymentCollection?.DynamicItemsTotal ?? 0;
-        double debits = e.DebitEntries?.Sum(d => d.Amount) ?? 0;
+        double debits = e.DebitEntries?.Where(d => !DebitEntry.IsChequeBounceCharge(d)).Sum(d => d.Amount) ?? 0;
         double expenses = (e.Expenses?.Sum(x => x.Amount) ?? 0) + (e.KhandharePetroleumEntries?.Sum(kp => kp.Amount) ?? 0);
         double reduction = e.PaymentCollection?.CollectionReduction ?? 0;
 
@@ -1762,6 +1762,7 @@ public class ReportService : IReportService
                 : connectedSlaves.SelectMany(s => s.CashDenominations ?? new List<CashDenomination>()).ToList();
             merged.DebitEntries = (primary.DebitEntries ?? new List<DebitEntry>())
                 .Concat(connectedSlaves.SelectMany(s => s.DebitEntries ?? new List<DebitEntry>()))
+                .Where(d => !DebitEntry.IsChequeBounceCharge(d))
                 .GroupBy(d => d.DebitId > 0 ? $"ID_{d.DebitId}" : (!string.IsNullOrWhiteSpace(d.SlipNumber) ? $"SLIP_{d.SlipNumber}" : Guid.NewGuid().ToString()))
                 .Select(g => g.First())
                 .ToList();

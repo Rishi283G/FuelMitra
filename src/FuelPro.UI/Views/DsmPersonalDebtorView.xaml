@@ -161,6 +161,8 @@
                                 <DatePicker Grid.Column="1" SelectedDate="{Binding LedgerEndDate}" materialDesign:HintAssist.Hint="End Date" Style="{StaticResource MaterialDesignOutlinedDatePicker}" Margin="0,0,12,0"/>
 
                                 <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Button Content="This Month" Command="{Binding SetCurrentMonthRangeCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Margin="0,0,6,0" Padding="10,4"/>
+                                    <Button Content="All History" Command="{Binding SetAllHistoryRangeCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Margin="0,0,8,0" Padding="10,4"/>
                                     <Button Content="Show Ledger" Command="{Binding LoadLedgerCommand}" Style="{StaticResource MaterialDesignRaisedButton}" Margin="0,0,8,0"/>
                                     <Button Content="Print Ledger" Command="{Binding PrintLedgerCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" IsEnabled="{Binding DsmLedger.Count}"/>
                                 </StackPanel>
@@ -448,21 +450,27 @@
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="*"/>
                                     <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="1.15*"/>
                                 </Grid.ColumnDefinitions>
 
                                 <StackPanel Grid.Column="0" Orientation="Horizontal" HorizontalAlignment="Center">
-                                    <TextBlock Text="Total Borrowed: " Foreground="White" FontSize="14" Opacity="0.8"/>
-                                    <TextBlock Text="{Binding LedgerTotalDebt, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="15" FontWeight="Bold"/>
+                                    <TextBlock Text="Opening Balance: " Foreground="White" FontSize="13" Opacity="0.85" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding LedgerOpeningBalance, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/>
                                 </StackPanel>
 
                                 <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center">
-                                    <TextBlock Text="Total Repaid: " Foreground="White" FontSize="14" Opacity="0.8"/>
-                                    <TextBlock Text="{Binding LedgerTotalRepayments, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="15" FontWeight="Bold"/>
+                                    <TextBlock Text="Total Borrowed: " Foreground="White" FontSize="13" Opacity="0.85" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding LedgerTotalDebt, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/>
                                 </StackPanel>
 
                                 <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Center">
-                                    <TextBlock Text="Outstanding: " Foreground="White" FontSize="14" Opacity="0.8"/>
-                                    <TextBlock Text="{Binding LedgerOutstandingBalance, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="16" FontWeight="Bold"/>
+                                    <TextBlock Text="Total Repaid: " Foreground="White" FontSize="13" Opacity="0.85" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding LedgerTotalRepayments, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/>
+                                </StackPanel>
+
+                                <StackPanel Grid.Column="3" Orientation="Horizontal" HorizontalAlignment="Center">
+                                    <TextBlock Text="Closing Outstanding: " Foreground="White" FontSize="13" Opacity="0.85" VerticalAlignment="Center"/>
+                                    <TextBlock Text="{Binding LedgerOutstandingBalance, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="16" FontWeight="Bold" VerticalAlignment="Center"/>
                                 </StackPanel>
                             </Grid>
                         </materialDesign:Card>

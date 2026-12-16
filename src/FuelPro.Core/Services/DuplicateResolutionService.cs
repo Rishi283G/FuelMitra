@@ -265,21 +265,19 @@ public class DuplicateResolutionService
             if (toDelete.Count == 0)
                 return Result<string>.Fail("None of the specified DebitEntry IDs were found.");
 
+            var affectedEntryIds = toDelete.Select(d => d.DsmEntryId).Distinct().ToList();
+
             await using var transaction = await db.Database.BeginTransactionAsync();
             try
             {
                 db.Set<DebitEntry>().RemoveRange(toDelete);
                 await db.SaveChangesAsync();
 
-                // Clean up SyncIdMappings in the same transaction
-                var mappingsToDelete = await db.Set<SyncIdMapping>()
-                    .Where(m => m.TableName == "DebitEntries" && duplicateDebitEntryIds.Contains(m.LocalId))
-                    .ToListAsync();
-                if (mappingsToDelete.Count > 0)
-                {
-                    db.Set<SyncIdMapping>().RemoveRange(mappingsToDelete);
-                    await db.SaveChangesAsync();
-                }
+                // Clean up SyncIdMappings scoped to active station after FuelProDbContext has recorded tombstones
+                await CleanupStationScopedMappingsAsync(db, "DebitEntries", duplicateDebitEntryIds);
+
+                // Recompute affected parent DsmEntry TotalCreditors / TotalCollection / Mismatch and bump UpdatedAt so other PCs converge
+                await RecalculateParentDebitsAfterDeleteAsync(db, affectedEntryIds);
 
                 await transaction.CommitAsync();
 
@@ -330,15 +328,8 @@ public class DuplicateResolutionService
                 db.Set<Expense>().RemoveRange(toDelete);
                 await db.SaveChangesAsync();
 
-                // Clean up SyncIdMappings in the same transaction
-                var mappingsToDelete = await db.Set<SyncIdMapping>()
-                    .Where(m => m.TableName == "Expenses" && duplicateExpenseIds.Contains(m.LocalId))
-                    .ToListAsync();
-                if (mappingsToDelete.Count > 0)
-                {
-                    db.Set<SyncIdMapping>().RemoveRange(mappingsToDelete);
-                    await db.SaveChangesAsync();
-                }
+                // Clean up SyncIdMappings scoped to active station in the same transaction
+                await CleanupStationScopedMappingsAsync(db, "Expenses", duplicateExpenseIds);
 
                 await transaction.CommitAsync();
 
@@ -388,14 +379,7 @@ public class DuplicateResolutionService
                 db.Set<CreditorRepayment>().RemoveRange(toDelete);
                 await db.SaveChangesAsync();
 
-                var mappingsToDelete = await db.Set<SyncIdMapping>()
-                    .Where(m => m.TableName == "CreditorRepayments" && duplicateRepaymentIds.Contains(m.LocalId))
-                    .ToListAsync();
-                if (mappingsToDelete.Count > 0)
-                {
-                    db.Set<SyncIdMapping>().RemoveRange(mappingsToDelete);
-                    await db.SaveChangesAsync();
-                }
+                await CleanupStationScopedMappingsAsync(db, "CreditorRepayments", duplicateRepaymentIds);
 
                 await transaction.CommitAsync();
 
@@ -439,14 +423,7 @@ public class DuplicateResolutionService
                 db.Set<CashDenomination>().RemoveRange(toDelete);
                 await db.SaveChangesAsync();
 
-                var mappingsToDelete = await db.Set<SyncIdMapping>()
-                    .Where(m => m.TableName == "CashDenominations" && duplicateCashIds.Contains(m.LocalId))
-                    .ToListAsync();
-                if (mappingsToDelete.Count > 0)
-                {
-                    db.Set<SyncIdMapping>().RemoveRange(mappingsToDelete);
-                    await db.SaveChangesAsync();
-                }
+                await CleanupStationScopedMappingsAsync(db, "CashDenominations", duplicateCashIds);
 
                 await transaction.CommitAsync();
                 var msg = $"Deleted {toDelete.Count} duplicate CashDenomination row(s): IDs [{string.Join(", ", toDelete.Select(c => c.CashDenomId))}].";
@@ -490,14 +467,7 @@ public class DuplicateResolutionService
                 db.Set<PaymentCollection>().RemoveRange(toDelete);
                 await db.SaveChangesAsync();
 
-                var mappingsToDelete = await db.Set<SyncIdMapping>()
-                    .Where(m => m.TableName == "PaymentCollections" && duplicatePaymentIds.Contains(m.LocalId))
-                    .ToListAsync();
-                if (mappingsToDelete.Count > 0)
-                {
-                    db.Set<SyncIdMapping>().RemoveRange(mappingsToDelete);
-                    await db.SaveChangesAsync();
-                }
+                await CleanupStationScopedMappingsAsync(db, "PaymentCollections", duplicatePaymentIds);
 
                 await transaction.CommitAsync();
                 var msg = $"Deleted {toDelete.Count} duplicate PaymentCollection row(s): IDs [{string.Join(", ", toDelete.Select(p => p.PaymentId))}].";
@@ -541,14 +511,7 @@ public class DuplicateResolutionService
                 db.Set<DsmPersonalDebtor>().RemoveRange(toDelete);
                 await db.SaveChangesAsync();
 
-                var mappingsToDelete = await db.Set<SyncIdMapping>()
-                    .Where(m => m.TableName == "DsmPersonalDebtors" && duplicatePersonalDebtorIds.Contains(m.LocalId))
-                    .ToListAsync();
-                if (mappingsToDelete.Count > 0)
-                {
-                    db.Set<SyncIdMapping>().RemoveRange(mappingsToDelete);
-                    await db.SaveChangesAsync();
-                }
+                await CleanupStationScopedMappingsAsync(db, "DsmPersonalDebtors", duplicatePersonalDebtorIds);
 
                 await transaction.CommitAsync();
                 var msg = $"Deleted {toDelete.Count} duplicate DsmPersonalDebtor row(s): IDs [{string.Join(", ", toDelete.Select(p => p.Id))}].";
@@ -914,15 +877,6 @@ public class DuplicateResolutionService
                     }
 
                     db.Set<DsmEntry>().Remove(entry);
-
-                    db.Set<SyncChangeLog>().Add(new SyncChangeLog
-                    {
-                        TableName = "DsmEntries",
-                        RecordId = entry.DsmEntryId,
-                        Operation = "DELETE",
-                        CreatedAt = DateTime.UtcNow,
-                        IsSynced = false
-                    });
                 }
 
                 await db.SaveChangesAsync();
@@ -1062,6 +1016,97 @@ public class DuplicateResolutionService
             _logger.Error(ex, "Failed to repair DsmEntry ids [{Ids}]", string.Join(", ", idList));
             return Result<string>.Fail($"Repair failed: {ex.Message}");
         }
+    }
+
+    private static async Task CleanupStationScopedMappingsAsync(
+        DbContext db,
+        string tableName,
+        IReadOnlyCollection<int> localIds)
+    {
+        if (localIds.Count == 0)
+            return;
+
+        var activeStation = (await db.Set<AppMeta>().AsNoTracking()
+            .FirstOrDefaultAsync(m => m.Key == "Sync.StationId"))?.Value?.Trim() ?? string.Empty;
+
+        var candidates = await db.Set<SyncIdMapping>()
+            .Where(m => m.TableName == tableName && localIds.Contains(m.LocalId))
+            .ToListAsync();
+
+        var toRemove = string.IsNullOrEmpty(activeStation)
+            ? candidates
+            : candidates.Where(m =>
+                string.IsNullOrWhiteSpace(m.StationId) ||
+                string.Equals(m.StationId.Trim(), activeStation, StringComparison.OrdinalIgnoreCase))
+              .ToList();
+
+        if (toRemove.Count > 0)
+        {
+            db.Set<SyncIdMapping>().RemoveRange(toRemove);
+            await db.SaveChangesAsync();
+        }
+    }
+
+    private static async Task RecalculateParentDebitsAfterDeleteAsync(
+        DbContext db,
+        IReadOnlyCollection<int> affectedEntryIds)
+    {
+        if (affectedEntryIds.Count == 0)
+            return;
+
+        var directEntries = await db.Set<DsmEntry>()
+            .Where(e => affectedEntryIds.Contains(e.DsmEntryId))
+            .ToListAsync();
+
+        var rootIds = directEntries
+            .Select(e => e.ReconciledToPumpId ?? e.DsmEntryId)
+            .Distinct()
+            .ToList();
+
+        if (rootIds.Count == 0)
+            return;
+
+        var roots = await db.Set<DsmEntry>()
+            .Where(e => rootIds.Contains(e.DsmEntryId))
+            .ToListAsync();
+
+        if (roots.Count == 0)
+            return;
+
+        var linkedSlaves = await db.Set<DsmEntry>()
+            .AsNoTracking()
+            .Where(e => e.ReconciledToPumpId.HasValue && rootIds.Contains(e.ReconciledToPumpId.Value))
+            .Select(e => new { e.DsmEntryId, ParentId = e.ReconciledToPumpId!.Value })
+            .ToListAsync();
+
+        var allGroupEntryIds = rootIds
+            .Concat(linkedSlaves.Select(s => s.DsmEntryId))
+            .Distinct()
+            .ToList();
+
+        var remainingDebits = await db.Set<DebitEntry>()
+            .AsNoTracking()
+            .Where(d => allGroupEntryIds.Contains(d.DsmEntryId))
+            .Select(d => new { d.DsmEntryId, d.Amount })
+            .ToListAsync();
+
+        var slaveToParent = linkedSlaves.ToDictionary(s => s.DsmEntryId, s => s.ParentId);
+
+        foreach (var root in roots)
+        {
+            decimal newTotalCreditors = remainingDebits
+                .Where(d => d.DsmEntryId == root.DsmEntryId ||
+                            (slaveToParent.TryGetValue(d.DsmEntryId, out var pid) && pid == root.DsmEntryId))
+                .Sum(d => (decimal)d.Amount);
+
+            decimal delta = newTotalCreditors - root.TotalCreditors;
+            root.TotalCreditors = newTotalCreditors;
+            root.TotalCollection += delta;
+            root.Mismatch += delta;
+            root.UpdatedAt = DateTime.Now;
+        }
+
+        await db.SaveChangesAsync();
     }
 }
 

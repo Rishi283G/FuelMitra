@@ -64,14 +64,16 @@ public partial class MismatchLedgerViewModel : ObservableObject
             {
                 var cash1 = entry.CashDenominations.Where(x => x.CashType == "Cash1").Sum(x => x.TotalAmount);
                 var cash2 = entry.CashDenominations.Where(x => x.CashType == "Cash2").Sum(x => x.TotalAmount);
+                var cash3 = entry.CashDenominations.Where(x => x.CashType == "Cash3").Sum(x => x.TotalAmount);
 
                 var cashDeposit = cash1 > 0 ? cash1 : (entry.PaymentCollection?.CashDeposit ?? 0);
-                var cashInHand = cash2;
+                var cashInHand = cash2 + cash3;
 
                 var pc = entry.PaymentCollection;
                 var digital = pc?.TotalDigitalPayments ?? 0;
+                var reduction = pc?.CollectionReduction ?? 0;
 
-                var totalDebit = entry.DebitEntries.Sum(d => d.Amount);
+                var totalDebit = entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)).Sum(d => d.Amount);
                 var totalExpenses = entry.Expenses.Sum(e => e.Amount) + (entry.KhandharePetroleumEntries != null ? entry.KhandharePetroleumEntries.Sum(kp => kp.Amount) : 0);
                 var totalTesting = entry.TestingEntries.Sum(t => t.Amount);
 
@@ -79,7 +81,7 @@ public partial class MismatchLedgerViewModel : ObservableObject
                     ? entry.NozzleReadings.Sum(n => (double)n.Amount)
                     : (double)entry.GrossSales;
 
-                var totalCollection = cashDeposit + cashInHand + digital + totalDebit + totalExpenses + totalTesting;
+                var totalCollection = cashDeposit + cashInHand + digital + totalDebit + totalExpenses + totalTesting - reduction;
                 var mismatch = totalCollection - grossSales;
 
                 var status = "Balanced";

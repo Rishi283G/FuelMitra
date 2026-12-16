@@ -334,11 +334,11 @@ public static class DsmEntryCalculationBuilder
 
         // 7. Debits, Expenses, Khandhare Petroleum across [primary, ...slaves]
         var collectedDebits = CollectDistinct(
-            group.SelectMany(e => e.DebitEntries ?? Enumerable.Empty<DebitEntry>()),
+            group.SelectMany(e => (e.DebitEntries ?? Enumerable.Empty<DebitEntry>()).Where(d => !DebitEntry.IsChequeBounceCharge(d))),
             d => d.DebitId);
         if (collectedDebits.Count == 0 && debitsFallback != null)
         {
-            collectedDebits = debitsFallback;
+            collectedDebits = debitsFallback.Where(d => !DebitEntry.IsChequeBounceCharge(d)).ToList();
         }
 
         var collectedExpenses = CollectDistinct(

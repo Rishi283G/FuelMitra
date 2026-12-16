@@ -1703,6 +1703,7 @@ public partial class App : Application
         services.AddTransient<IDuplicateDataInspectionService, DuplicateDataInspectionService>();
         services.AddTransient<DuplicateResolutionService>();
         services.AddTransient<IDsmHistoricalIntegrityService, DsmHistoricalIntegrityService>();
+        services.AddTransient<IDsmPersonalDebtorReconciler, DsmPersonalDebtorReconciler>();
 
         // Licensing
         services.AddSingleton(new Rashtra.Licensing.LicenseManager("PSC", "PyroSyncMax"));

@@ -175,10 +175,10 @@ public class ShiftAggregationService : IShiftAggregationService
                     cash3 = slaveCashDenoms.Where(c => c.CashType == "Cash3").Sum(c => c.TotalAmount);
                 }
 
-                var debSum = entry.DebitEntries?.Sum(d => d.Amount) ?? 0;
-                if (debSum == 0 && connectedSlaves.Any(s => s.DebitEntries != null && s.DebitEntries.Count > 0))
+                var debSum = entry.DebitEntries?.Where(d => !DebitEntry.IsChequeBounceCharge(d)).Sum(d => d.Amount) ?? 0;
+                if (debSum == 0 && connectedSlaves.Any(s => s.DebitEntries != null && s.DebitEntries.Any(d => !DebitEntry.IsChequeBounceCharge(d))))
                 {
-                    debSum = connectedSlaves.SelectMany(s => s.DebitEntries ?? new List<DebitEntry>()).Sum(d => d.Amount);
+                    debSum = connectedSlaves.SelectMany(s => s.DebitEntries ?? new List<DebitEntry>()).Where(d => !DebitEntry.IsChequeBounceCharge(d)).Sum(d => d.Amount);
                 }
                 var totalDebit = debSum > 0 ? debSum : (double)entry.TotalCreditors;
 
@@ -753,9 +753,10 @@ public class ShiftAggregationService : IShiftAggregationService
             var rows = new List<DebitRegisterRowDto>();
             foreach (var entry in entries)
             {
-                if (entry.DebitEntries != null && entry.DebitEntries.Count > 0)
+                var shiftDebits = entry.DebitEntries?.Where(d => !DebitEntry.IsChequeBounceCharge(d)).ToList();
+                if (shiftDebits != null && shiftDebits.Count > 0)
                 {
-                    foreach (var debit in entry.DebitEntries)
+                    foreach (var debit in shiftDebits)
                     {
                         rows.Add(new DebitRegisterRowDto
                         {

@@ -17,11 +17,13 @@ public static class ChildCollectionReconciler
         IEnumerable<DebitEntry>? incoming,
         CancellationToken ct = default)
     {
-        var existing = await context.Set<DebitEntry>()
+        var existing = (await context.Set<DebitEntry>()
             .Where(d => d.DsmEntryId == dsmEntryId)
             .OrderBy(d => d.DebitId)
             .ToListAsync(ct)
-            .ConfigureAwait(false);
+            .ConfigureAwait(false))
+            .Where(d => !DebitEntry.IsChequeBounceCharge(d))
+            .ToList();
 
         var validIncoming = (incoming ?? Enumerable.Empty<DebitEntry>())
             .Where(d => !string.IsNullOrWhiteSpace(d.DebtorName) && d.Amount > 0)

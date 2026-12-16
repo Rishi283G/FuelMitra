@@ -1,0 +1,466 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>MDES — Manager's Daily Data Entry Sheet</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: 'Segoe UI', Arial, sans-serif;
+    font-size: 10px;
+    color: #111;
+    background: #f5f7fa;
+  }
+
+  #toolbar {
+    position: fixed; top: 0; left: 0; right: 0; z-index: 1000;
+    background: #1565C0; color: #fff; padding: 8px 16px;
+    display: flex; align-items: center; gap: 12px;
+    box-shadow: 0 2px 6px rgba(0,0,0,.35);
+  }
+  #toolbar span { font-size: 13px; font-weight: 600; flex: 1; }
+  #toolbar button {
+    background: #fff; color: #1565C0; border: none; padding: 6px 16px;
+    border-radius: 4px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  #toolbar button:hover { background: #E3F2FD; }
+
+  .page {
+    width: 297mm;
+    min-height: 210mm;
+    margin: 46px auto 18px;
+    padding: 6mm 6mm 5mm;
+    background: #fff;
+    border: 1px solid #ccc;
+  }
+
+  .header-box {
+    border: 1.5px solid #1E293B;
+    padding: 5px 8px;
+    margin-bottom: 5px;
+    background: #fff;
+  }
+  .header-top {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 12px;
+    text-align: center;
+  }
+  .station-name {
+    font-size: 16px;
+    font-weight: 800;
+    color: #0F172A;
+    letter-spacing: 0.6px;
+    text-transform: uppercase;
+  }
+  .station-address {
+    font-size: 9px;
+    color: #475569;
+    margin-top: 1px;
+  }
+  .sheet-bar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+    border-top: 1px solid #CBD5E1;
+    margin-top: 4px;
+    padding-top: 4px;
+    font-size: 10.5px;
+    font-weight: 700;
+  }
+  .sheet-title {
+    color: #1565C0;
+    font-size: 12px;
+    font-weight: 800;
+    letter-spacing: 0.4px;
+  }
+  .rate-strip {
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+    align-items: center;
+  }
+  .rate-pill {
+    background: #EEF2FF;
+    border: 1px solid #C7D2FE;
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 10px;
+  }
+
+  .top-panels {
+    display: grid;
+    grid-template-columns: 1.85fr 0.72fr 0.85fr;
+    gap: 5px;
+    align-items: stretch;
+    margin-bottom: 6px;
+  }
+
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 9.2px;
+  }
+  th, td {
+    border: 1px solid #94A3B8;
+    padding: 2px 3.5px;
+    vertical-align: middle;
+  }
+  th {
+    background: #E2E8F0;
+    color: #0F172A;
+    font-weight: 700;
+    text-align: center;
+    font-size: 8.5px;
+    text-transform: uppercase;
+  }
+  .th-day { background: #DBEAFE !important; color: #1E3A8A !important; }
+  .th-night { background: #EDE9FE !important; color: #4C1D95 !important; }
+  .th-total { background: #DCFCE7 !important; color: #14532D !important; }
+  .th-fin { background: #FEF3C7 !important; color: #78350F !important; }
+  .th-cred { background: #FCE7F3 !important; color: #831843 !important; }
+
+  .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .ctr { text-align: center; }
+  .mpd-cell {
+    font-weight: 700;
+    text-align: center;
+    background: #F8FAFC;
+    color: #1E293B;
+    font-size: 8.8px;
+  }
+  .mpd-divider td { border-top: 1.8px solid #475569; }
+  .total-row td {
+    font-weight: 800;
+    background: #E2E8F0 !important;
+    border-top: 1.5px solid #0F172A;
+  }
+  .diff-row td {
+    font-weight: 800;
+    background: #FEF9C3 !important;
+    font-size: 10px;
+  }
+  .pos { color: #166534; }
+  .neg { color: #B91C1C; }
+
+  .stock-table th { font-size: 8px; padding: 2.5px 3px; }
+  .stock-table td { font-size: 9.5px; padding: 3px 4px; }
+
+  .footer-sigs {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 24px;
+    margin-top: 10px;
+    text-align: center;
+  }
+  .sig-box {
+    border-top: 1px solid #334155;
+    padding-top: 3px;
+    font-size: 9.5px;
+    font-weight: 600;
+  }
+  .print-meta {
+    margin-top: 4px;
+    text-align: right;
+    font-size: 8.5px;
+    color: #64748B;
+  }
+
+  @media print {
+    #toolbar { display: none !important; }
+    body { background: #fff; margin: 0; }
+    .page {
+      width: 100%;
+      min-height: auto;
+      margin: 0;
+      border: none;
+      padding: 4mm 5mm 3mm;
+    }
+    @page { size: A4 landscape; margin: 0; }
+    th, .total-row td, .diff-row td, .mpd-cell, .rate-pill {
+      -webkit-print-color-adjust: exact;
+      print-color-adjust: exact;
+    }
+  }
+</style>
+</head>
+<body>
+
+<div id="toolbar">
+  <span id="toolbarTitle">🖨️ MDES — Manager's Daily Data Entry Sheet</span>
+  <button onclick="window.print()">🖨️ Print / Save PDF (Landscape)</button>
+  <button onclick="window.close()">✖ Close</button>
+</div>
+
+<div class="page">
+  <div class="header-box">
+    <div class="header-top">
+      <img id="logo" style="display:none; height:40px;" src="" alt="logo" />
+      <div>
+        <div class="station-name" id="headerStationName">PETROLEUM</div>
+        <div class="station-address" id="stationAddress"></div>
+      </div>
+    </div>
+    <div class="sheet-bar">
+      <span class="sheet-title">MANAGERS DAILY DATA ENTRY SHEET (MDES)</span>
+      <span>DATE: <span id="metaDate" style="color:#1565C0;"></span></span>
+      <div class="rate-strip" id="rateStrip"></div>
+    </div>
+  </div>
+
+  <!-- TOP THREE PANELS: Nozzle Readings | Financial Summary | Creditors Description -->
+  <div class="top-panels">
+    <!-- Left: Nozzle Meter Sheet (MPD 1..N) -->
+    <div>
+      <table id="nozzleMdesTable">
+        <thead>
+          <tr>
+            <th rowspan="2" style="width:4%;">SR</th>
+            <th rowspan="2" style="width:13%;">MPD No</th>
+            <th rowspan="2" style="width:5%;">NOZ</th>
+            <th rowspan="2" style="width:7%;">PROD</th>
+            <th colspan="4" class="th-day">DAY SALE (SHIFT A)</th>
+            <th colspan="3" class="th-night">NIGHT SALE (SHIFT B / C)</th>
+            <th rowspan="2" class="th-total" style="width:10%;">TOTAL SALE ACC TO MTR READING</th>
+          </tr>
+          <tr>
+            <th class="th-day">CLOSING</th>
+            <th class="th-day">OPENING</th>
+            <th class="th-day">TEST</th>
+            <th class="th-day">TOTAL</th>
+            <th class="th-night">CLOSING</th>
+            <th class="th-night">OPENING</th>
+            <th class="th-night">TOTAL</th>
+          </tr>
+        </thead>
+        <tbody id="nozzleMdesBody"></tbody>
+      </table>
+    </div>
+
+    <!-- Middle: Day vs Night Financial Breakdown -->
+    <div>
+      <table id="finMdesTable">
+        <thead>
+          <tr>
+            <th class="th-fin">DESCRIPTION</th>
+            <th class="th-fin num" style="width:36%;">AMOUNT IN RS</th>
+          </tr>
+        </thead>
+        <tbody id="finMdesBody"></tbody>
+      </table>
+    </div>
+
+    <!-- Right: Creditors Description -->
+    <div>
+      <table id="credMdesTable">
+        <thead>
+          <tr>
+            <th class="th-cred" colspan="3">CREDITORS DESCRIPTION</th>
+          </tr>
+          <tr>
+            <th class="th-cred" style="width:28%;">DSM</th>
+            <th class="th-cred" style="width:46%;">DEBTOR / VEHICLE / SLIP</th>
+            <th class="th-cred num" style="width:26%;">AMOUNT</th>
+          </tr>
+        </thead>
+        <tbody id="credMdesBody"></tbody>
+        <tfoot>
+          <tr class="total-row">
+            <td colspan="2" style="text-align:right;">Total Creditors</td>
+            <td class="num" id="credMdesTotal"></td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  </div>
+
+  <!-- BOTTOM STOCK & DIP TABLE (Columns 1..9 + Rate + Total Amount) -->
+  <table class="stock-table" id="stockMdesTable">
+    <thead>
+      <tr>
+        <th rowspan="2" style="width:6%;">PRODUCT</th>
+        <th rowspan="2" style="width:8%;">TODAY MORNING STOCK ACC TO METER (1)</th>
+        <th colspan="3">MORNING STOCK ACCORDING TO DIP</th>
+        <th rowspan="2" style="width:7%;">TODAYS RECEIPT INV (3)</th>
+        <th rowspan="2" style="width:7%;">DAY SALE ACC TO METER (4)</th>
+        <th rowspan="2" style="width:8%;">NIGHT STOCK METER (5)=(1+3-4)</th>
+        <th colspan="3">NIGHT STOCK ACCORDING TO DIP</th>
+        <th rowspan="2" style="width:7%;">NIGHT SALE ACC TO METER (7)</th>
+        <th rowspan="2" style="width:8%;">NEXT MORNING METER (8)=(5-7)</th>
+        <th rowspan="2" style="width:8%;">TOTAL SALE METER (9)</th>
+        <th rowspan="2" style="width:5%;">RATE</th>
+        <th rowspan="2" style="width:9%;">TOTAL AMOUNT IN RS</th>
+      </tr>
+      <tr>
+        <th>DIP</th>
+        <th>STOCK (2)</th>
+        <th>VARIATION</th>
+        <th>DIP</th>
+        <th>STOCK (6)</th>
+        <th>VARIATION</th>
+      </tr>
+    </thead>
+    <tbody id="stockMdesBody"></tbody>
+    <tfoot>
+      <tr class="total-row">
+        <td colspan="6" style="text-align:right;">Total Sale:</td>
+        <td class="num" id="stockTotalDay"></td>
+        <td colspan="4"></td>
+        <td class="num" id="stockTotalNight"></td>
+        <td></td>
+        <td class="num" id="stockGrandLitres"></td>
+        <td></td>
+        <td class="num" id="stockGrandAmount"></td>
+      </tr>
+    </tfoot>
+  </table>
+
+  <div class="footer-sigs">
+    <div class="sig-box" id="sigShiftA">Day Shift Manager (Shift A)</div>
+    <div class="sig-box" id="sigShiftB">Night Shift Manager (Shift B / C)</div>
+    <div class="sig-box">Owner / Checked By</div>
+  </div>
+  <div class="print-meta" id="printFooter"></div>
+</div>
+
+<script>
+const data = /* INJECT_JSON_HERE */{};
+
+const NUM = (n, d=2) => (+(n || 0)).toLocaleString('en-IN', { minimumFractionDigits: d, maximumFractionDigits: d });
+const INR = (n) => (+(n || 0)).toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+const OPTNUM = (n, d=2) => (n === null || n === undefined) ? '—' : NUM(n, d);
+
+const station = data.stationName || 'PETROLEUM';
+document.title = station + ' — MDES';
+document.getElementById('toolbarTitle').textContent = `🖨️ ${station} — MDES`;
+document.getElementById('headerStationName').textContent = station.toUpperCase();
+
+const addrParts = [];
+if (data.stationSubtitle && data.stationSubtitle.trim()) addrParts.push(data.stationSubtitle.trim());
+if (data.stationAddress && data.stationAddress.trim()) addrParts.push(data.stationAddress.trim());
+if (data.stationContact && data.stationContact.trim()) addrParts.push(data.stationContact.trim());
+document.getElementById('stationAddress').textContent = addrParts.join(' | ');
+
+if (data.logo) {
+  const logoImg = document.getElementById('logo');
+  logoImg.src = data.logo;
+  logoImg.style.display = 'block';
+}
+
+document.getElementById('metaDate').textContent = data.dateString || '';
+
+// Product Rates
+const rateStrip = document.getElementById('rateStrip');
+rateStrip.innerHTML = '<span style="color:#475569;">RATE :</span>';
+(data.productRates || []).forEach(r => {
+  rateStrip.innerHTML += `<span class="rate-pill">${r.product}: ₹${NUM(r.rate, 2)}</span>`;
+});
+
+// Nozzle MDES Rows
+const nb = document.getElementById('nozzleMdesBody');
+nb.innerHTML = '';
+(data.nozzleRows || []).forEach((r, idx) => {
+  const cls = (r.isFirstInMpd && idx > 0) ? 'mpd-divider' : '';
+  const mpdTd = r.isFirstInMpd
+    ? `<td class="mpd-cell" rowspan="${r.mpdRowSpan || 1}">${r.mpdLabel || ''}</td>`
+    : '';
+  nb.innerHTML += `<tr class="${cls}">
+    <td class="ctr">${r.srNo}</td>
+    ${mpdTd}
+    <td class="ctr" style="font-weight:700;">${r.nozzleNumber}</td>
+    <td class="ctr" style="font-weight:600;">${r.product || ''}</td>
+    <td class="num">${NUM(r.dayClosing, 2)}</td>
+    <td class="num">${NUM(r.dayOpening, 2)}</td>
+    <td class="num">${r.dayTesting > 0 ? NUM(r.dayTesting, 2) : '—'}</td>
+    <td class="num" style="font-weight:700;">${NUM(r.daySale, 2)}</td>
+    <td class="num">${NUM(r.nightClosing, 2)}</td>
+    <td class="num">${NUM(r.nightOpening, 2)}</td>
+    <td class="num" style="font-weight:700;">${NUM(r.nightSale, 2)}</td>
+    <td class="num" style="font-weight:800;background:#F0FDF4;">${NUM(r.totalSaleAccToMeter, 2)}</td>
+  </tr>`;
+});
+
+// Financial Rows
+const fb = document.getElementById('finMdesBody');
+fb.innerHTML = '';
+(data.financialRows || []).forEach(f => {
+  fb.innerHTML += `<tr>
+    <td style="font-weight:600;">${f.description || ''}</td>
+    <td class="num" style="font-weight:700;">${INR(f.amount)}</td>
+  </tr>`;
+});
+fb.innerHTML += `<tr class="total-row">
+  <td>TOTAL COLLECTION</td>
+  <td class="num">${INR(data.totalCollection)}</td>
+</tr>`;
+fb.innerHTML += `<tr>
+  <td style="font-weight:600;color:#475569;">EXPECTED COLLECTION</td>
+  <td class="num" style="font-weight:600;">${INR(data.expectedCollection)}</td>
+</tr>`;
+const diff = Number(data.difference || 0);
+const diffCls = Math.abs(diff) < 0.01 ? 'pos' : (diff >= 0 ? 'pos' : 'neg');
+fb.innerHTML += `<tr class="diff-row">
+  <td>DIFFERENCE</td>
+  <td class="num ${diffCls}">${INR(diff)}</td>
+</tr>`;
+
+// Creditor Descriptions
+const cb = document.getElementById('credMdesBody');
+cb.innerHTML = '';
+const creds = data.creditorDescriptions || [];
+if (creds.length === 0) {
+  cb.innerHTML = '<tr><td colspan="3" class="ctr" style="color:#64748B;">No Creditor Entries</td></tr>';
+} else {
+  creds.forEach(c => {
+    cb.innerHTML += `<tr>
+      <td>${c.dsm || ''}</td>
+      <td>${c.description || ''}</td>
+      <td class="num" style="font-weight:600;">${INR(c.amount)}</td>
+    </tr>`;
+  });
+}
+document.getElementById('credMdesTotal').textContent = INR(data.creditorsDescriptionTotal);
+
+// Bottom Product Stock Table
+const sb = document.getElementById('stockMdesBody');
+sb.innerHTML = '';
+(data.productStockRows || []).forEach(s => {
+  const mVarCls = (s.morningVariation || 0) >= 0 ? 'pos' : 'neg';
+  const nVarCls = (s.nightVariation || 0) >= 0 ? 'pos' : 'neg';
+  sb.innerHTML += `<tr>
+    <td style="font-weight:800;">${s.product || ''}</td>
+    <td class="num">${NUM(s.morningMeterStock, 2)}</td>
+    <td class="num">${OPTNUM(s.morningDipMm, 2)}</td>
+    <td class="num">${OPTNUM(s.morningDipStock, 2)}</td>
+    <td class="num ${mVarCls}">${OPTNUM(s.morningVariation, 2)}</td>
+    <td class="num">${NUM(s.todayReceipt, 2)}</td>
+    <td class="num" style="font-weight:700;">${NUM(s.daySaleMeter, 2)}</td>
+    <td class="num">${NUM(s.nightMeterStock, 2)}</td>
+    <td class="num">${OPTNUM(s.nightDipMm, 2)}</td>
+    <td class="num">${OPTNUM(s.nightDipStock, 2)}</td>
+    <td class="num ${nVarCls}">${OPTNUM(s.nightVariation, 2)}</td>
+    <td class="num" style="font-weight:700;">${NUM(s.nightSaleMeter, 2)}</td>
+    <td class="num">${NUM(s.nextMorningMeterStock, 2)}</td>
+    <td class="num" style="font-weight:800;background:#F0FDF4;">${NUM(s.totalSaleMeter, 2)}</td>
+    <td class="num">${NUM(s.rate, 2)}</td>
+    <td class="num" style="font-weight:800;">${INR(s.totalAmount)}</td>
+  </tr>`;
+});
+document.getElementById('stockTotalDay').textContent = NUM(data.totalDaySaleLitres, 2);
+document.getElementById('stockTotalNight').textContent = NUM(data.totalNightSaleLitres, 2);
+document.getElementById('stockGrandLitres').textContent = NUM(data.grandTotalSaleLitres, 2);
+document.getElementById('stockGrandAmount').textContent = '₹' + INR(data.grandTotalFuelAmount);
+
+if (data.shift1Manager) document.getElementById('sigShiftA').textContent = `Day Shift Manager (${data.shift1Manager})`;
+if (data.shift2Manager || data.shift3Manager) {
+  const nMgr = [data.shift2Manager, data.shift3Manager].filter(Boolean).join(' / ');
+  document.getElementById('sigShiftB').textContent = `Night Shift Manager (${nMgr})`;
+}
+document.getElementById('printFooter').textContent = `${station} | MDES | Date: ${data.dateString || ''} | Printed: ${data.printedAt || ''}`;
+</script>
+</body>
+</html>

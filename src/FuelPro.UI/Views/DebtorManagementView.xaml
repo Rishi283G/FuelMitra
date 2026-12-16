@@ -322,6 +322,34 @@
                                     </StackPanel>
                                 </materialDesign:Card>
 
+                                <!-- Panel B2: Cheque Bounce Charges (Manager Only) -->
+                                <materialDesign:Card Style="{StaticResource SectionCard}" Visibility="{Binding IsManagerOnly, Converter={StaticResource BoolToVis}}">
+                                    <StackPanel>
+                                        <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                            <materialDesign:PackIcon Kind="AlertCircleOutline" Width="22" Height="22" VerticalAlignment="Center" Foreground="#D84315" Margin="0,0,8,0"/>
+                                            <TextBlock Text="Cheque Bounce Charges" Style="{StaticResource SectionTitle}" Foreground="#D84315" Margin="0"/>
+                                        </StackPanel>
+
+                                        <ComboBox ItemsSource="{Binding DebtorsList}" SelectedValue="{Binding BounceDebtorName, UpdateSourceTrigger=PropertyChanged}" SelectedValuePath="Name" DisplayMemberPath="Name" IsEditable="True" materialDesign:HintAssist.Hint="Select Debtor" Style="{StaticResource MaterialDesignOutlinedComboBox}" Margin="0,0,0,12"/>
+
+                                        <Grid Margin="0,0,0,12">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*"/>
+                                                <ColumnDefinition Width="12"/>
+                                                <ColumnDefinition Width="*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <TextBox Grid.Column="0" Text="{Binding BounceChequeNumber, UpdateSourceTrigger=PropertyChanged}" materialDesign:HintAssist.Hint="Bounced Cheque No. (Optional)" Style="{StaticResource MaterialDesignOutlinedTextBox}"/>
+                                            <DatePicker Grid.Column="2" SelectedDate="{Binding BounceChargeDate}" materialDesign:HintAssist.Hint="Charge Date" Style="{StaticResource MaterialDesignOutlinedDatePicker}"/>
+                                        </Grid>
+
+                                        <TextBox Text="{Binding BounceChargeAmount, UpdateSourceTrigger=PropertyChanged}" materialDesign:HintAssist.Hint="Bank Charge Amount (₹)" Style="{StaticResource MaterialDesignOutlinedTextBox}" Margin="0,0,0,12"/>
+                                        <TextBox Text="{Binding BounceRemarks, UpdateSourceTrigger=PropertyChanged}" materialDesign:HintAssist.Hint="Remarks (Optional)" Style="{StaticResource MaterialDesignOutlinedTextBox}" Margin="0,0,0,12"/>
+
+                                        <Button Content="Add Cheque Bounce Charges" Command="{Binding AddChequeBounceChargeCommand}" Style="{StaticResource MaterialDesignRaisedButton}"/>
+                                        <TextBlock Text="{Binding BounceStatusMessage}" Margin="0,8,0,0" Foreground="{DynamicResource MaterialDesign.Brush.Primary}"/>
+                                    </StackPanel>
+                                </materialDesign:Card>
+
                                 <!-- Panel C: Manage Vehicles -->
                                 <materialDesign:Card Style="{StaticResource SectionCard}" Visibility="{Binding IsDebtorSelected, Converter={StaticResource BoolToVis}}">
                                     <StackPanel>
@@ -429,20 +457,6 @@
                                 <StackPanel DockPanel.Dock="Top" Orientation="Horizontal" Margin="0,0,0,10">
                                     <TextBlock Text="Statement of Account — " Style="{StaticResource SectionTitle}" Margin="0"/>
                                     <TextBlock Text="{Binding LedgerDebtorName}" Style="{StaticResource SectionTitle}" FontWeight="Bold" Margin="0"/>
-                                    <Border Visibility="{Binding LedgerDebtorName, Converter={StaticResource StringToVis}}"
-                                            Background="{DynamicResource MaterialDesign.Brush.Primary.Light}" CornerRadius="4" Padding="10,4" Margin="16,0,0,0">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="All-Time Outstanding (All Dates): " FontSize="13" Foreground="White" Opacity="0.9"/>
-                                            <TextBlock Text="{Binding SelectedLedgerDebtorAllTimeOutstanding, Converter={StaticResource CurrencyConverter}}" FontSize="14" FontWeight="Bold" Foreground="White"/>
-                                        </StackPanel>
-                                    </Border>
-                                    <Border Visibility="{Binding LedgerDebtorName, Converter={StaticResource StringToVis}}"
-                                            Background="#2E7D32" CornerRadius="4" Padding="10,4" Margin="8,0,0,0">
-                                        <StackPanel Orientation="Horizontal">
-                                            <TextBlock Text="{Binding LedgerEndDate, StringFormat={}Balance as of {0:dd-MMM-yyyy}: }" FontSize="13" Foreground="White" Opacity="0.9"/>
-                                            <TextBlock Text="{Binding LedgerOutstandingBalance, Converter={StaticResource CurrencyConverter}}" FontSize="14" FontWeight="Bold" Foreground="White"/>
-                                        </StackPanel>
-                                    </Border>
                                     <TextBlock Text="{Binding LedgerStatus}" Foreground="Red" FontSize="13" VerticalAlignment="Center" Margin="10,0,0,0"/>
                                 </StackPanel>
 

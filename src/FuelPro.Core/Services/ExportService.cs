@@ -118,7 +118,7 @@ public class ExportService
                             PhysicalCash = 0,
                             DynamicPayments = (decimal)(entry.PaymentCollection?.DynamicItemsTotal ?? 0)
                         },
-                        DebitEntries = entry.DebitEntries.Select(d => new DebitEntryDto { Amount = (decimal)d.Amount }).ToList(),
+                        DebitEntries = entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)).Select(d => new DebitEntryDto { Amount = (decimal)d.Amount }).ToList(),
                         TestingEntries = entry.TestingEntries.Select(t => new TestingEntryDto { FuelType = t.FuelType, Amount = (decimal)t.Amount }).ToList(),
                         Expenses = entry.Expenses.Select(e => new ExpenseDto { Amount = (decimal)e.Amount }).ToList()
                     });

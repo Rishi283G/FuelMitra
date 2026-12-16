@@ -21,23 +21,31 @@ public class OwnerCalculationService : IOwnerCalculationService
         {
             var cash1 = entry.CashDenominations.Where(x => x.CashType == "Cash1").Sum(x => x.TotalAmount);
             var cash2 = entry.CashDenominations.Where(x => x.CashType == "Cash2").Sum(x => x.TotalAmount);
+            var cash3 = entry.CashDenominations.Where(x => x.CashType == "Cash3").Sum(x => x.TotalAmount);
 
             result.CashDeposit += cash1 > 0 ? cash1 : (entry.PaymentCollection?.CashDeposit ?? 0);
-            result.CashInHand += cash2;
-            result.PhonePeDirect += (entry.PaymentCollection?.PhonePeMorning ?? 0)
-                                    + (entry.PaymentCollection?.PhonePeDay ?? 0)
-                                    + (entry.PaymentCollection?.PhonePeNight ?? 0);
+            result.CashInHand += cash2 + cash3;
+
+            var phonePeScalar = (entry.PaymentCollection?.PhonePeMorning ?? 0)
+                                + (entry.PaymentCollection?.PhonePeDay ?? 0)
+                                + (entry.PaymentCollection?.PhonePeNight ?? 0);
+            result.PhonePeDirect += phonePeScalar > 0 ? phonePeScalar : (entry.PaymentCollection?.PhonePe ?? 0);
+
             result.PhonePeCard += (entry.PaymentCollection?.PhonePeCardMorning ?? 0)
                                   + (entry.PaymentCollection?.PhonePeCardDay ?? 0)
                                   + (entry.PaymentCollection?.PhonePeCardNight ?? 0);
-            result.CreditCard += (entry.PaymentCollection?.CreditCardMorning ?? 0)
-                                 + (entry.PaymentCollection?.CreditCardDay ?? 0)
-                                 + (entry.PaymentCollection?.CreditCardNight ?? 0);
-            result.PetroCard += (entry.PaymentCollection?.PetroCardMorning ?? 0)
-                                + (entry.PaymentCollection?.PetroCardDay ?? 0)
-                                + (entry.PaymentCollection?.PetroCardNight ?? 0);
+
+            var ccScalar = (entry.PaymentCollection?.CreditCardMorning ?? 0)
+                           + (entry.PaymentCollection?.CreditCardDay ?? 0)
+                           + (entry.PaymentCollection?.CreditCardNight ?? 0);
+            result.CreditCard += ccScalar > 0 ? ccScalar : (entry.PaymentCollection?.CreditCard ?? 0);
+
+            var pcScalar = (entry.PaymentCollection?.PetroCardMorning ?? 0)
+                           + (entry.PaymentCollection?.PetroCardDay ?? 0)
+                           + (entry.PaymentCollection?.PetroCardNight ?? 0);
+            result.PetroCard += pcScalar > 0 ? pcScalar : (entry.PaymentCollection?.PetroCard ?? 0);
             result.DynamicCollection += entry.PaymentCollection?.DynamicItemsTotal ?? 0;
-            result.Debit += entry.DebitEntries.Sum(d => d.Amount);
+            result.Debit += entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)).Sum(d => d.Amount);
             result.Testing += entry.TestingEntries.Sum(t => t.Amount);
             entryExpenses += entry.Expenses.Sum(e => e.Amount);
 

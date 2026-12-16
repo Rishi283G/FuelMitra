@@ -348,6 +348,7 @@ public partial class DsmPerformanceViewModel : ObservableObject
     [ObservableProperty] private ObservableCollection<DsmPersonalDebtorLedgerRow> _personalLedger = new();
     [ObservableProperty] private DateTime _personalLedgerStartDate = new DateTime(DateTime.Today.Year, DateTime.Today.Month, 1);
     [ObservableProperty] private DateTime _personalLedgerEndDate = DateTime.Today;
+    [ObservableProperty] private double _personalLedgerOpeningBalance;
     [ObservableProperty] private double _personalLedgerTotalDebt;
     [ObservableProperty] private double _personalLedgerTotalRepayments;
     [ObservableProperty] private double _personalLedgerOutstandingBalance;
@@ -360,70 +361,23 @@ public partial class DsmPerformanceViewModel : ObservableObject
 
     public async Task LoadPersonalSummariesAsync()
     {
+        var currentDsmName = SelectedPersonalSummary?.DsmName;
         try
         {
             using var context = App.Services.GetRequiredService<FuelProDbContext>();
-            var allDsms = await context.DsmUsers.Select(u => u.FullName).Distinct().ToListAsync();
-            var debtorsList = await context.DsmPersonalDebtors.ToListAsync();
-            var repaymentsList = await context.DsmPersonalDebtorRepayments.ToListAsync();
-
-            var debtorsGrouped = debtorsList.GroupBy(d => d.DsmName, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.ToList(), StringComparer.OrdinalIgnoreCase);
-
-            var summaryList = new List<DsmPersonalDebtorSummaryRow>();
-            foreach (var dsm in allDsms)
-            {
-                double operationalBorrowed = 0;
-                double openingBalance = 0;
-                double totalRepaid = 0;
-
-                if (debtorsGrouped.TryGetValue(dsm, out var debits))
-                {
-                    operationalBorrowed = debits.Where(d => d.EntryType == "Operational").Sum(d => d.Amount);
-                    openingBalance = debits.Where(d => d.EntryType == "OpeningBalance").Sum(d => d.Amount);
-                    var personalDebtorIds = debits.Where(d => d.EntryType != "DeactivatedOpening").Select(d => d.Id).ToList();
-                    totalRepaid = repaymentsList
-                        .Where(r => personalDebtorIds.Contains(r.DsmPersonalDebtorId))
-                        .Sum(r => r.Amount);
-                }
-
-                summaryList.Add(new DsmPersonalDebtorSummaryRow
-                {
-                    DsmName = dsm,
-                    OpeningBalance = openingBalance,
-                    TotalBorrowed = operationalBorrowed,
-                    TotalRepaid = totalRepaid
-                });
-            }
-
-            // Fallback for any DSM names in personal debtors not present in DsmUsers
-            foreach (var dsm in debtorsGrouped.Keys)
-            {
-                if (!summaryList.Any(s => string.Equals(s.DsmName, dsm, StringComparison.OrdinalIgnoreCase)))
-                {
-                    var debits = debtorsGrouped[dsm];
-                    var operationalBorrowed = debits.Where(d => d.EntryType == "Operational").Sum(d => d.Amount);
-                    var openingBalance = debits.Where(d => d.EntryType == "OpeningBalance").Sum(d => d.Amount);
-                    var personalDebtorIds = debits.Where(d => d.EntryType != "DeactivatedOpening").Select(d => d.Id).ToList();
-                    var totalRepaid = repaymentsList
-                        .Where(r => personalDebtorIds.Contains(r.DsmPersonalDebtorId))
-                        .Sum(r => r.Amount);
-
-                    summaryList.Add(new DsmPersonalDebtorSummaryRow
-                    {
-                        DsmName = dsm,
-                        OpeningBalance = openingBalance,
-                        TotalBorrowed = operationalBorrowed,
-                        TotalRepaid = totalRepaid
-                    });
-                }
-            }
-
-            var summary = summaryList.OrderBy(s => s.DsmName).ToList();
+            var summary = await DsmPersonalLedgerHelper.LoadSummariesAsync(context);
 
             PersonalDsmSummaries.Clear();
             foreach (var s in summary)
             {
                 PersonalDsmSummaries.Add(s);
+            }
+
+            if (!string.IsNullOrEmpty(currentDsmName))
+            {
+                SelectedPersonalSummary = PersonalDsmSummaries.FirstOrDefault(s =>
+                    string.Equals(s.DsmName, DsmPersonalLedgerHelper.NormalizeDsmName(currentDsmName), StringComparison.OrdinalIgnoreCase))
+                    ?? PersonalDsmSummaries.FirstOrDefault();
             }
         }
         catch (Exception ex)
@@ -433,139 +387,53 @@ public partial class DsmPerformanceViewModel : ObservableObject
     }
 
     [RelayCommand]
+    public async Task SetPersonalCurrentMonthRangeAsync()
+    {
+        var today = DateTime.Today;
+        PersonalLedgerStartDate = new DateTime(today.Year, today.Month, 1);
+        PersonalLedgerEndDate = today;
+        await LoadPersonalLedgerAsync();
+    }
+
+    [RelayCommand]
+    public async Task SetPersonalAllHistoryRangeAsync()
+    {
+        using var context = App.Services.GetRequiredService<FuelProDbContext>();
+        var (start, end) = await DsmPersonalLedgerHelper.GetAllHistoryRangeAsync(context, SelectedPersonalSummary?.DsmName);
+        PersonalLedgerStartDate = start;
+        PersonalLedgerEndDate = end;
+        await LoadPersonalLedgerAsync();
+    }
+
+    [RelayCommand]
     public async Task LoadPersonalLedgerAsync()
     {
         PersonalLedger.Clear();
+        PersonalLedgerOpeningBalance = 0;
+        PersonalLedgerTotalDebt = 0;
+        PersonalLedgerTotalRepayments = 0;
+        PersonalLedgerOutstandingBalance = 0;
         if (SelectedPersonalSummary == null) return;
 
         try
         {
             using var context = App.Services.GetRequiredService<FuelProDbContext>();
-            var dsmName = SelectedPersonalSummary.DsmName;
+            var result = await DsmPersonalLedgerHelper.BuildLedgerAsync(
+                context,
+                SelectedPersonalSummary.DsmName,
+                PersonalLedgerStartDate,
+                PersonalLedgerEndDate);
 
-            var debits = await context.DsmPersonalDebtors
-                .Where(d => d.DsmName == dsmName && d.Date.Date >= PersonalLedgerStartDate.Date && d.Date.Date <= PersonalLedgerEndDate.Date)
-                .ToListAsync();
-
-            var repayments = await context.DsmPersonalDebtorRepayments
-                .Include(r => r.DsmPersonalDebtor)
-                .Include(r => r.Shift)
-                .Where(r => r.DsmPersonalDebtor != null && r.DsmPersonalDebtor.DsmName == dsmName && r.Date.Date >= PersonalLedgerStartDate.Date && r.Date.Date <= PersonalLedgerEndDate.Date)
-                .ToListAsync();
-
-            var priorDebits = await context.DsmPersonalDebtors
-                .Where(d => d.DsmName == dsmName && d.Date.Date < PersonalLedgerStartDate.Date && d.EntryType != "DeactivatedOpening")
-                .SumAsync(d => (double?)d.Amount) ?? 0;
-
-            var priorRepayments = await context.DsmPersonalDebtorRepayments
-                .Include(r => r.DsmPersonalDebtor)
-                .Where(r => r.DsmPersonalDebtor != null && r.DsmPersonalDebtor.DsmName == dsmName && r.Date.Date < PersonalLedgerStartDate.Date)
-                .SumAsync(r => (double?)r.Amount) ?? 0;
-
-            double periodOpeningBalance = priorDebits - priorRepayments;
-
-            var list = new List<DsmPersonalDebtorLedgerRow>();
-
-            foreach (var d in debits)
+            foreach (var item in result.Rows)
             {
-                if (d.EntryType == "DeactivatedOpening") continue;
-
-                string description;
-                if (d.EntryType == "OpeningBalance")
-                {
-                    description = "Historical Opening Balance";
-                }
-                else if (!string.IsNullOrWhiteSpace(d.FuelProduct))
-                {
-                    description = $"Advance ({d.FuelProduct})";
-                }
-                else if (!string.IsNullOrWhiteSpace(d.Remarks) && d.Remarks.Contains("Shortage", StringComparison.OrdinalIgnoreCase))
-                {
-                    description = "Shift Shortage (DSM Loss)";
-                }
-                else
-                {
-                    description = "Borrowed / Advance";
-                }
-
-                list.Add(new DsmPersonalDebtorLedgerRow
-                {
-                    TransactionId = d.Id,
-                    TransactionType = d.EntryType == "OpeningBalance" ? "OpeningBalance" : "Borrow",
-                    Date = d.Date,
-                    Description = description,
-                    Debit = d.Amount,
-                    Credit = 0,
-                    FuelProduct = d.FuelProduct,
-                    Remarks = d.Remarks,
-                    PaymentMethod = d.PaymentMethod,
-                    CardTid = d.CardTid,
-                    CardBatch = d.CardBatch,
-                    Amount = d.Amount,
-                    CreatedAt = d.CreatedAt
-                });
-            }
-
-            foreach (var c in repayments)
-            {
-                string tidBatchInfo = "";
-                if (!string.IsNullOrWhiteSpace(c.CardTid) || !string.IsNullOrWhiteSpace(c.CardBatch))
-                {
-                    var details = new List<string>();
-                    if (!string.IsNullOrWhiteSpace(c.CardTid)) details.Add($"TID: {c.CardTid}");
-                    if (!string.IsNullOrWhiteSpace(c.CardBatch)) details.Add($"Batch: {c.CardBatch}");
-                    tidBatchInfo = $" ({string.Join(", ", details)})";
-                }
-
-                list.Add(new DsmPersonalDebtorLedgerRow
-                {
-                    TransactionId = c.Id,
-                    TransactionType = "Repayment",
-                    Date = c.Date,
-                    Shift = c.Shift != null && !string.IsNullOrWhiteSpace(c.Shift.ShiftType) ? c.Shift.ShiftType : "—",
-                    Description = $"Repayment via {c.PaymentMethod}{tidBatchInfo}",
-                    Debit = 0,
-                    Credit = c.Amount,
-                    PaymentMethod = c.PaymentMethod,
-                    CardTid = c.CardTid,
-                    CardBatch = c.CardBatch,
-                    Amount = c.Amount,
-                    Remarks = c.DsmPersonalDebtor?.Remarks,
-                    CreatedAt = c.CreatedAt
-                });
-            }
-
-            var sorted = list.OrderBy(x => x.Date).ThenBy(x => x.TransactionType == "OpeningBalance" ? 0 : (x.TransactionType == "Borrow" ? 1 : 2)).ToList();
-
-            double running = periodOpeningBalance;
-            if (periodOpeningBalance != 0 || priorDebits > 0 || priorRepayments > 0)
-            {
-                PersonalLedger.Add(new DsmPersonalDebtorLedgerRow
-                {
-                    TransactionId = 0,
-                    TransactionType = "OpeningBalance",
-                    Date = PersonalLedgerStartDate.Date,
-                    Shift = "—",
-                    Description = "Opening Balance",
-                    Debit = 0,
-                    Credit = 0,
-                    RunningBalance = periodOpeningBalance,
-                    CanEdit = false
-                });
-            }
-
-            foreach (var item in sorted)
-            {
-                running += (item.Debit - item.Credit);
-                item.RunningBalance = running;
                 PersonalLedger.Add(item);
             }
 
-            PersonalLedgerTotalDebt = sorted.Where(x => x.TransactionType == "Borrow").Sum(x => x.Debit);
-            PersonalLedgerTotalRepayments = sorted.Where(x => x.TransactionType == "Repayment").Sum(x => x.Credit);
-            PersonalLedgerOutstandingBalance = running;
-
-            PersonalLedgerStatus = sorted.Count > 0 ? $"Loaded {sorted.Count} transactions." : "No transactions found in date range.";
+            PersonalLedgerOpeningBalance = result.OpeningBalance;
+            PersonalLedgerTotalDebt = result.TotalBorrowed;
+            PersonalLedgerTotalRepayments = result.TotalRepaid;
+            PersonalLedgerOutstandingBalance = result.ClosingOutstanding;
+            PersonalLedgerStatus = result.StatusMessage;
         }
         catch (Exception ex)
         {
@@ -600,7 +468,7 @@ public partial class DsmPerformanceViewModel : ObservableObject
                 DebtorPhone = "N/A",
                 StartDate = PersonalLedgerStartDate.ToString("dd-MMM-yyyy"),
                 EndDate = PersonalLedgerEndDate.ToString("dd-MMM-yyyy"),
-                OpeningBalance = PersonalLedger.FirstOrDefault()?.TransactionType == "OpeningBalance" ? PersonalLedger.FirstOrDefault()!.RunningBalance : 0,
+                OpeningBalance = PersonalLedgerOpeningBalance,
                 TotalDebt = PersonalLedgerTotalDebt,
                 TotalRepayments = PersonalLedgerTotalRepayments,
                 ClosingBalance = PersonalLedgerOutstandingBalance,

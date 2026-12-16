@@ -79,7 +79,7 @@ public class ShiftCalculationService
             // TABLE C — Debit Register
             foreach (var entry in entries)
             {
-                foreach (var debit in entry.DebitEntries)
+                foreach (var debit in entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)))
                 {
                     dto.DebitRegisterRows.Add(new DebitRegisterRowDto
                     {

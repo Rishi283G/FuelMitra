@@ -271,6 +271,8 @@
                             <DatePicker Grid.Column="1" SelectedDate="{Binding PersonalLedgerEndDate}" materialDesign:HintAssist.Hint="End Date" Style="{StaticResource MaterialDesignOutlinedDatePicker}" Margin="0,0,12,0"/>
 
                             <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+                                <Button Content="This Month" Command="{Binding SetPersonalCurrentMonthRangeCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Margin="0,0,6,0" Padding="10,4"/>
+                                <Button Content="All History" Command="{Binding SetPersonalAllHistoryRangeCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" Margin="0,0,8,0" Padding="10,4"/>
                                 <Button Content="Show Ledger" Command="{Binding LoadPersonalLedgerCommand}" Style="{StaticResource MaterialDesignRaisedButton}" Margin="0,0,8,0"/>
                                 <Button Content="Print Ledger" Command="{Binding PrintPersonalLedgerCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" IsEnabled="{Binding PersonalLedger.Count}"/>
                             </StackPanel>
@@ -293,6 +295,16 @@
                                 <DataGrid.Columns>
                                     <!-- Date -->
                                     <DataGridTextColumn Header="Date" Binding="{Binding Date, StringFormat={}{0:dd-MMM-yyyy}}" Width="95" MinWidth="90">
+                                        <DataGridTextColumn.ElementStyle>
+                                            <Style TargetType="TextBlock">
+                                                <Setter Property="HorizontalAlignment" Value="Center" />
+                                                <Setter Property="VerticalAlignment" Value="Center" />
+                                            </Style>
+                                        </DataGridTextColumn.ElementStyle>
+                                    </DataGridTextColumn>
+
+                                    <!-- Shift -->
+                                    <DataGridTextColumn Header="Shift" Binding="{Binding Shift}" Width="55" MinWidth="50">
                                         <DataGridTextColumn.ElementStyle>
                                             <Style TargetType="TextBlock">
                                                 <Setter Property="HorizontalAlignment" Value="Center" />
@@ -360,21 +372,27 @@
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="*"/>
                                 <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="1.15*"/>
                             </Grid.ColumnDefinitions>
 
                             <StackPanel Grid.Column="0" Orientation="Horizontal" HorizontalAlignment="Center">
-                                <TextBlock Text="Total Borrowed: " Foreground="White" FontSize="14" Opacity="0.8"/>
-                                <TextBlock Text="{Binding PersonalLedgerTotalDebt, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="15" FontWeight="Bold"/>
+                                <TextBlock Text="Opening Balance: " Foreground="White" FontSize="13" Opacity="0.85" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding PersonalLedgerOpeningBalance, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/>
                             </StackPanel>
 
                             <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Center">
-                                <TextBlock Text="Total Repaid: " Foreground="White" FontSize="14" Opacity="0.8"/>
-                                <TextBlock Text="{Binding PersonalLedgerTotalRepayments, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="15" FontWeight="Bold"/>
+                                <TextBlock Text="Total Borrowed: " Foreground="White" FontSize="13" Opacity="0.85" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding PersonalLedgerTotalDebt, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/>
                             </StackPanel>
 
                             <StackPanel Grid.Column="2" Orientation="Horizontal" HorizontalAlignment="Center">
-                                <TextBlock Text="Outstanding: " Foreground="White" FontSize="14" Opacity="0.8"/>
-                                <TextBlock Text="{Binding PersonalLedgerOutstandingBalance, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="16" FontWeight="Bold"/>
+                                <TextBlock Text="Total Repaid: " Foreground="White" FontSize="13" Opacity="0.85" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding PersonalLedgerTotalRepayments, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/>
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="3" Orientation="Horizontal" HorizontalAlignment="Center">
+                                <TextBlock Text="Closing Outstanding: " Foreground="White" FontSize="13" Opacity="0.85" VerticalAlignment="Center"/>
+                                <TextBlock Text="{Binding PersonalLedgerOutstandingBalance, Converter={StaticResource CurrencyConverter}}" Foreground="White" FontSize="16" FontWeight="Bold" VerticalAlignment="Center"/>
                             </StackPanel>
                         </Grid>
                     </materialDesign:Card>

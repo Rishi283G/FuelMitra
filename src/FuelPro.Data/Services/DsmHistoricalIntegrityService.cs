@@ -499,6 +499,27 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
 
                 await db.SaveChangesAsync(cancellationToken);
 
+                // Synchronize Auto Shift Shortage rows with tracked ChangeLogs/Tombstones for every mutated entry
+                if (appliedItems.Count > 0)
+                {
+                    FuelProDbContext.BypassTracking = previousBypass;
+                    bool syncedAnyShortage = false;
+                    foreach (var repairedId in appliedItems.Select(i => i.DsmEntryId).Distinct())
+                    {
+                        if (entriesById.TryGetValue(repairedId, out var repairedEntry))
+                        {
+                            syncedAnyShortage |= await DsmPersonalDebtorReconciler.SyncAutoShortageForEntryAsync(
+                                db, repairedEntry, cancellationToken);
+                        }
+                    }
+
+                    if (syncedAnyShortage)
+                    {
+                        await db.SaveChangesAsync(cancellationToken);
+                    }
+                    FuelProDbContext.BypassTracking = true;
+                }
+
                 if (simulateFailureBeforeCommit)
                 {
                     throw new InvalidOperationException("Simulated failure before commit (rollback verification).");
@@ -2413,7 +2434,7 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
                 var (detMut, detUpdate) = await ExecuteDetachPump2Async(
                     db, entry, syncMappings, liveCtx, utcNow, execItem, ct);
                 mutated |= detMut;
-                queueDsmUpdate |= detUpdate;
+                queueDsmUpdate |= detUpdate || detMut;
                 execItem.Summary = finding.ProposedChanges;
             }
             else
@@ -2421,8 +2442,12 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
                 // Automatic safe repair path (unchanged semantics + never mutates TotalCollection)
                 if (finding.TargetNozzleReadingIdsToDelete.Count > 0)
                 {
-                    mutated |= await DeleteNozzleReadingsWithTombstonesAsync(
-                        db, entry, finding.TargetNozzleReadingIdsToDelete, syncMappings, stationId, machineId, utcNow, execItem, ct);
+                    if (await DeleteNozzleReadingsWithTombstonesAsync(
+                        db, entry, finding.TargetNozzleReadingIdsToDelete, syncMappings, stationId, machineId, utcNow, execItem, ct))
+                    {
+                        mutated = true;
+                        queueDsmUpdate = true;
+                    }
                 }
 
                 if (finding.ShouldUpdateConnectedPumpMetadata)
@@ -2478,8 +2503,12 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
                 case HistoricalRepairAction.DeleteForeignNozzleReadingsAndClearStaleConnectedPump:
                 case HistoricalRepairAction.DeduplicateIdenticalNozzleRows:
                 {
-                    mutated |= await DeleteNozzleReadingsWithTombstonesAsync(
-                        db, entry, ov.VerifiedNozzleReadingIdsToDelete, syncMappings, stationId, machineId, utcNow, execItem, ct);
+                    if (await DeleteNozzleReadingsWithTombstonesAsync(
+                        db, entry, ov.VerifiedNozzleReadingIdsToDelete, syncMappings, stationId, machineId, utcNow, execItem, ct))
+                    {
+                        mutated = true;
+                        queueDsmUpdate = true;
+                    }
 
                     if ((ov.ApprovedAction == HistoricalRepairAction.DeleteForeignNozzleReadingsAndClearStaleConnectedPump || ov.UpdateConnectedPumpMetadata) &&
                         (entry.ConnectedPumpId != ov.VerifiedConnectedPumpId || entry.ConnectedPumpIdsJson != ov.VerifiedConnectedPumpIdsJson))
@@ -2588,7 +2617,7 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
                                 TableName = "DsmEntries",
                                 RecordId = entry.DsmEntryId,
                                 Operation = "DELETE",
-                                CreatedAt = utcNow,
+                                CreatedAt = DateTime.Now,
                                 IsSynced = false,
                                 StationId = stationId,
                                 MachineId = machineId,
@@ -2638,7 +2667,7 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
                             TableName = "NozzleReadings",
                             RecordId = nr.NozzleReadingId,
                             Operation = "UPDATE",
-                            CreatedAt = utcNow,
+                            CreatedAt = DateTime.Now,
                             IsSynced = false,
                             StationId = stationId,
                             MachineId = machineId,
@@ -2647,6 +2676,7 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
                         });
                         execItem.ModifiedNozzleReadingIds.Add(nr.NozzleReadingId);
                         mutated = true;
+                        queueDsmUpdate = true;
                     }
 
                     if (mutated && ov.SecondaryFinancialConfirmation)
@@ -2706,7 +2736,7 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
                     var (detMut, detUpdate) = await ExecuteDetachPump2Async(
                         db, entry, syncMappings, liveCtx, utcNow, execItem, ct);
                     mutated |= detMut;
-                    queueDsmUpdate |= detUpdate;
+                    queueDsmUpdate |= detUpdate || detMut;
                     break;
                 }
             }
@@ -2723,14 +2753,14 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
         if (db.Entry(entry).State == EntityState.Unchanged)
             db.Entry(entry).State = EntityState.Modified;
 
-        if (queueDsmUpdate)
+        if (queueDsmUpdate || mutated)
         {
             db.Set<SyncChangeLog>().Add(new SyncChangeLog
             {
                 TableName = "DsmEntries",
                 RecordId = entry.DsmEntryId,
                 Operation = "UPDATE",
-                CreatedAt = utcNow,
+                CreatedAt = DateTime.Now,
                 IsSynced = false,
                 StationId = stationId,
                 MachineId = machineId,
@@ -2857,7 +2887,7 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
                             TableName = "DsmEntries",
                             RecordId = slave.DsmEntryId,
                             Operation = "DELETE",
-                            CreatedAt = utcNow,
+                            CreatedAt = DateTime.Now,
                             IsSynced = false,
                             StationId = stationId,
                             MachineId = machineId,
@@ -2886,7 +2916,7 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
                     TableName = "DsmEntries",
                     RecordId = slave.DsmEntryId,
                     Operation = "UPDATE",
-                    CreatedAt = utcNow,
+                    CreatedAt = DateTime.Now,
                     IsSynced = false,
                     StationId = stationId,
                     MachineId = machineId,
@@ -3017,7 +3047,7 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
                         TableName = "NozzleReadings",
                         RecordId = nr.NozzleReadingId,
                         Operation = "DELETE",
-                        CreatedAt = utcNow,
+                        CreatedAt = DateTime.Now,
                         IsSynced = false,
                         StationId = stationId,
                         MachineId = machineId,
@@ -3063,7 +3093,7 @@ public class DsmHistoricalIntegrityService : IDsmHistoricalIntegrityService
                     TableName = tableName,
                     RecordId = localId,
                     Operation = "DELETE",
-                    CreatedAt = utcNow,
+                    CreatedAt = DateTime.Now,
                     IsSynced = false,
                     StationId = stationId,
                     MachineId = machineId,

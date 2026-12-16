@@ -92,9 +92,10 @@ public partial class FinancialSummaryViewModel : ObservableObject
                                         + (entry.PaymentCollection?.DynamicItemsTotal ?? 0);
 
                 TotalExpenses += entry.Expenses.Sum(e => e.Amount);
-                TotalDebitorsOutstanding += entry.DebitEntries.Sum(d => d.Amount);
+                var shiftDebits = entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)).ToList();
+                TotalDebitorsOutstanding += shiftDebits.Sum(d => d.Amount);
 
-                foreach (var d in entry.DebitEntries)
+                foreach (var d in shiftDebits)
                 {
                     DebtorLogs.Add(new DebtorLogEntryDto
                     {

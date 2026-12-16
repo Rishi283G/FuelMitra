@@ -37,9 +37,17 @@ public class DebitEntry
     [MaxLength(50)]
     public string? EntryTime { get; set; }
 
+    public const string ChequeBouncePaymentMethod = "ChequeBounce";
+
     [Required]
     [MaxLength(50)]
-    public string PaymentMethod { get; set; } = "Credit"; // Credit, Cash, Card
+    public string PaymentMethod { get; set; } = "Credit"; // Credit, Cash, Card, ChequeBounce
+
+    /// <summary>
+    /// Returns true when the debit entry represents bank cheque bounce charges billed to a debtor.
+    /// </summary>
+    public static bool IsChequeBounceCharge(DebitEntry? entry)
+        => entry != null && string.Equals(entry.PaymentMethod?.Trim(), ChequeBouncePaymentMethod, StringComparison.OrdinalIgnoreCase);
 
     [MaxLength(100)]
     public string? CardTid { get; set; }

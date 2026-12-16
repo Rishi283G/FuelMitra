@@ -161,7 +161,58 @@ public class ShiftCycleService : IShiftCycleService
 
         var resolvedStart = string.IsNullOrWhiteSpace(storedStartTime) ? defaultStart : storedStartTime.Trim();
         var resolvedEnd = string.IsNullOrWhiteSpace(storedEndTime) ? defaultEnd : storedEndTime.Trim();
-        return (resolvedStart, resolvedEnd);
+        return (
+            NormalizeShiftDisplayTime(resolvedStart, norm, isStart: true),
+            NormalizeShiftDisplayTime(resolvedEnd, norm, isStart: false));
+    }
+
+    private static string NormalizeShiftDisplayTime(string rawTime, string normalizedShift, bool isStart)
+    {
+        if (string.IsNullOrWhiteSpace(rawTime))
+            return rawTime;
+
+        var trimmed = rawTime.Trim();
+        bool hasNextDaySuffix = trimmed.IndexOf("(Next Day)", StringComparison.OrdinalIgnoreCase) >= 0;
+        var core = System.Text.RegularExpressions.Regex
+            .Replace(trimmed, @"\s*\(Next Day\)", string.Empty, System.Text.RegularExpressions.RegexOptions.IgnoreCase)
+            .Trim();
+
+        bool hasExplicitMeridiem =
+            System.Text.RegularExpressions.Regex.IsMatch(core, @"\b(AM|PM)\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+
+        if (hasExplicitMeridiem && DateTime.TryParseExact(
+            core,
+            new[] { "h:mm tt", "hh:mm tt", "h:m tt", "h tt", "hh tt" },
+            System.Globalization.CultureInfo.InvariantCulture,
+            System.Globalization.DateTimeStyles.None,
+            out var explicitParsed))
+        {
+            var formatted = explicitParsed.ToString("hh:mm tt", System.Globalization.CultureInfo.InvariantCulture);
+            return hasNextDaySuffix ? $"{formatted} (Next Day)" : formatted;
+        }
+
+        // Handle 24-hour inputs (e.g. "08:00", "14:00", "20:00", "22:00") or ambiguous 12-hour strings lacking AM/PM.
+        if (TimeSpan.TryParse(core, System.Globalization.CultureInfo.InvariantCulture, out var ts))
+        {
+            int hour = ts.Hours;
+            int min = ts.Minutes;
+            if (!hasExplicitMeridiem && hour >= 1 && hour <= 11)
+            {
+                // Morning shift (A): start = AM, day/evening end = PM.
+                // Night shifts (B/C): start = PM, morning end = AM.
+                bool shouldBePm = normalizedShift == "A" ? !isStart : isStart;
+                if (shouldBePm)
+                    hour += 12;
+            }
+
+            var dt = DateTime.Today.AddHours(hour).AddMinutes(min);
+            var formatted = dt.ToString("hh:mm tt", System.Globalization.CultureInfo.InvariantCulture);
+            if (!hasNextDaySuffix && normalizedShift != "A" && !isStart && hour < 12)
+                hasNextDaySuffix = true;
+            return hasNextDaySuffix ? $"{formatted} (Next Day)" : formatted;
+        }
+
+        return trimmed;
     }
 
     private static (string StartTime, string EndTime) ResolveConfiguredOrFallbackTimings(

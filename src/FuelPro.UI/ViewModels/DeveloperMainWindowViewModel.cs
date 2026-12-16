@@ -31,6 +31,7 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
     private readonly IDuplicateDataInspectionService _inspectionService;
     private readonly DuplicateResolutionService _resolutionService;
     private readonly IDsmHistoricalIntegrityService? _historicalIntegrityService;
+    private readonly IDsmPersonalDebtorReconciler? _personalDebtorReconciler;
     private readonly IFeatureToggleService _featureToggleService;
     private readonly ICollectionTypeService _collectionTypeService;
     private readonly IStationConfigurationService _stationConfigService;
@@ -441,6 +442,7 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
         _inspectionService = _serviceProvider.GetRequiredService<IDuplicateDataInspectionService>();
         _resolutionService = _serviceProvider.GetRequiredService<DuplicateResolutionService>();
         _historicalIntegrityService = _serviceProvider.GetService<IDsmHistoricalIntegrityService>();
+        _personalDebtorReconciler = _serviceProvider.GetService<IDsmPersonalDebtorReconciler>();
 
         _featureToggleService = _serviceProvider.GetRequiredService<IFeatureToggleService>();
         _collectionTypeService = _serviceProvider.GetRequiredService<ICollectionTypeService>();
@@ -1888,6 +1890,141 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
         SelectedManualRepairsCount = _allHistoricalFindings.Count(f => f.IsSelected && !f.IsSafeForAutoRepair && f.CanSelectForRepair);
         SelectedHistoricalRepairsCount = SelectedAutoRepairsCount + SelectedManualRepairsCount;
         OnPropertyChanged(nameof(HistoricalApplyButtonText));
+    }
+
+    // ── DSM Loss / Auto Shift Shortage Reconciler Commands ───────────────
+
+    public ObservableCollection<DsmShortageReconcileItem> ShortageReconcileItems { get; } = new();
+    [ObservableProperty] private bool _isRunningShortageReconcile;
+    [ObservableProperty] private string _shortageReconcileStatusMessage = "Click 'Scan Stale Shortages' to inspect Auto Shift Shortage rows against canonical shift calculations.";
+    [ObservableProperty] private int _shortageReconcileSafeCount;
+    [ObservableProperty] private int _shortageReconcileManualCount;
+    [ObservableProperty] private string _lastShortageReconcileBackupPath = "";
+
+    [RelayCommand]
+    public async Task ScanShortageReconcileAsync()
+    {
+        if (IsRunningShortageReconcile) return;
+        IsRunningShortageReconcile = true;
+        ShortageReconcileItems.Clear();
+        ShortageReconcileStatusMessage = "⏳ Scanning DsmPersonalDebtors Auto Shift Shortage rows against canonical shift calculations...";
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            var reconciler = scope.ServiceProvider.GetService<IDsmPersonalDebtorReconciler>() ?? _personalDebtorReconciler;
+            if (reconciler == null)
+            {
+                ShortageReconcileStatusMessage = "❌ Shortage reconciler service is unavailable.";
+                return;
+            }
+
+            var res = await reconciler.ScanAsync();
+            if (!res.Success || res.Data == null)
+            {
+                ShortageReconcileStatusMessage = $"❌ Scan failed: {res.Error}";
+                return;
+            }
+
+            foreach (var item in res.Data.Items)
+            {
+                ShortageReconcileItems.Add(item);
+            }
+
+            ShortageReconcileSafeCount = res.Data.SafeAutoCount;
+            ShortageReconcileManualCount = res.Data.ManualReviewCount;
+            ShortageReconcileStatusMessage = $"[DRY-RUN] {res.Data.StatusMessage}";
+        }
+        catch (Exception ex)
+        {
+            Log.ForContext<DeveloperMainWindowViewModel>().Error(ex, "ScanShortageReconcileAsync failed");
+            ShortageReconcileStatusMessage = $"❌ Scan error: {ex.Message}";
+        }
+        finally
+        {
+            IsRunningShortageReconcile = false;
+        }
+    }
+
+    [RelayCommand]
+    public void SelectAllSafeShortageRepairs()
+    {
+        foreach (var item in ShortageReconcileItems)
+        {
+            item.IsSelected = item.CanAutoRepair;
+        }
+        var copy = ShortageReconcileItems.ToList();
+        ShortageReconcileItems.Clear();
+        foreach (var item in copy) ShortageReconcileItems.Add(item);
+    }
+
+    [RelayCommand]
+    public void ClearShortageReconcileSelection()
+    {
+        foreach (var item in ShortageReconcileItems)
+        {
+            item.IsSelected = false;
+        }
+        var copy = ShortageReconcileItems.ToList();
+        ShortageReconcileItems.Clear();
+        foreach (var item in copy) ShortageReconcileItems.Add(item);
+    }
+
+    [RelayCommand]
+    public async Task ApplyShortageReconcileAsync()
+    {
+        var selected = ShortageReconcileItems.Where(i => i.CanAutoRepair && i.IsSelected).ToList();
+        if (selected.Count == 0)
+        {
+            MessageBox.Show("Select at least one safe auto-fixable shortage issue first.", "Nothing Selected", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+
+        var confirm = MessageBox.Show(
+            $"Reconcile {selected.Count} Auto Shift Shortage ledger item(s)?\n\n" +
+            "• Automatic SQLite backup will be created before changes.\n" +
+            "• Stale/excess/duplicate shortage rows are removed with SyncTombstones & ChangeLogs.\n" +
+            "• Rows with child repayments are protected and never deleted.",
+            "Confirm DSM Shortage Ledger Repair",
+            MessageBoxButton.YesNo,
+            MessageBoxImage.Warning);
+
+        if (confirm != MessageBoxResult.Yes) return;
+
+        IsRunningShortageReconcile = true;
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            var reconciler = scope.ServiceProvider.GetService<IDsmPersonalDebtorReconciler>() ?? _personalDebtorReconciler;
+            if (reconciler == null) return;
+
+            var res = await reconciler.ApplyAsync(selected, createBackup: true);
+            if (!res.Success || res.Data == null)
+            {
+                MessageBox.Show($"Shortage reconcile failed:\n{res.Error}", "Repair Error", MessageBoxButton.OK, MessageBoxImage.Error);
+                return;
+            }
+
+            LastShortageReconcileBackupPath = res.Data.BackupFilePath ?? "";
+            ShortageReconcileStatusMessage = $"✅ {res.Data.SummaryMessage}";
+            DsmEntryService.RaiseDsmEntryChanged();
+
+            MessageBox.Show(
+                $"{res.Data.SummaryMessage}\n\nBackup: {res.Data.BackupFilePath}",
+                "DSM Shortage Reconcile Complete",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+
+            await ScanShortageReconcileAsync();
+        }
+        catch (Exception ex)
+        {
+            Log.ForContext<DeveloperMainWindowViewModel>().Error(ex, "ApplyShortageReconcileAsync failed");
+            MessageBox.Show($"Repair error: {ex.Message}", "Error", MessageBoxButton.OK, MessageBoxImage.Error);
+        }
+        finally
+        {
+            IsRunningShortageReconcile = false;
+        }
     }
 
     [RelayCommand]

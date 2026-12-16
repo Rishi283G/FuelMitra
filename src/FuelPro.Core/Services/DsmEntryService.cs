@@ -432,18 +432,30 @@ public class DsmEntryService
                 // Automatic DSM Loss (Personal Debtor) handling based on shortage (no tolerance)
                 try
                 {
-                    double totalShortage = savedEntry.Mismatch < 0 ? (double)Math.Abs(savedEntry.Mismatch) : 0;
+                    double totalShortage = savedEntry.Mismatch < -0.005m ? (double)Math.Abs(savedEntry.Mismatch) : 0;
                     double dsmLossAmount = totalShortage;
                     var currentPDsRes = await _personalDebtorRepo.GetByDsmEntryIdAsync(savedEntry.DsmEntryId);
                     var pdList = currentPDsRes.Success && currentPDsRes.Data != null ? currentPDsRes.Data : new List<DsmPersonalDebtor>();
                     bool pdChanged = false;
 
-                    var existingShortage = pdList.FirstOrDefault(p => p.Remarks != null && p.Remarks.Contains("Shortage"));
-                    if (dsmLossAmount > 0)
+                    var shortageRows = pdList
+                        .Where(p => p.Remarks != null && p.Remarks.Contains("Shortage", StringComparison.OrdinalIgnoreCase))
+                        .OrderBy(p => p.Id)
+                        .ToList();
+                    var existingShortage = shortageRows.FirstOrDefault();
+
+                    // Remove any duplicate auto-shortage rows on the same entry
+                    foreach (var extra in shortageRows.Skip(1))
+                    {
+                        pdList.Remove(extra);
+                        pdChanged = true;
+                    }
+
+                    if (dsmLossAmount > 0.005)
                     {
                         if (existingShortage != null)
                         {
-                            if (Math.Abs(existingShortage.Amount - dsmLossAmount) > 0.01)
+                            if (Math.Abs(existingShortage.Amount - dsmLossAmount) > 0.005)
                             {
                                 existingShortage.Amount = dsmLossAmount;
                                 pdChanged = true;
@@ -556,7 +568,17 @@ public class DsmEntryService
                     var dbContext = scope.ServiceProvider.GetRequiredService<DbContext>();
                     foreach (var orphan in orphanedSlaves)
                     {
-                        var entryToDelete = await dbContext.Set<DsmEntry>().FindAsync(orphan.DsmEntryId);
+                        var entryToDelete = await dbContext.Set<DsmEntry>()
+                            .Include(e => e.NozzleReadings)
+                            .Include(e => e.PaymentCollection)
+                            .Include(e => e.DebitEntries)
+                            .Include(e => e.TestingEntries)
+                            .Include(e => e.Expenses)
+                            .Include(e => e.CashDenominations)
+                            .Include(e => e.PersonalDebtors)
+                            .Include(e => e.KhandharePetroleumEntries)
+                            .Include(e => e.QrPayments)
+                            .FirstOrDefaultAsync(e => e.DsmEntryId == orphan.DsmEntryId);
                         if (entryToDelete != null)
                         {
                             dbContext.Set<DsmEntry>().Remove(entryToDelete);
@@ -1589,7 +1611,9 @@ public class DsmEntryService
                 var groupTesting = ((fullEntry?.TestingEntries ?? testingEntries)?.Sum(t => (decimal)t.Amount) ?? 0m) + slaveTesting;
 
                 var effectivePayment = fullEntry?.PaymentCollection ?? payment;
-                var effectiveDebits = (fullEntry?.DebitEntries != null && fullEntry.DebitEntries.Count > 0) ? fullEntry.DebitEntries : debits;
+                var effectiveDebits = (fullEntry?.DebitEntries != null && fullEntry.DebitEntries.Count > 0 ? fullEntry.DebitEntries : debits)
+                    ?.Where(d => !DebitEntry.IsChequeBounceCharge(d))
+                    .ToList();
                 var effectiveExpenses = (fullEntry?.Expenses != null && fullEntry.Expenses.Count > 0) ? fullEntry.Expenses : expenses;
                 var effectiveCash = (fullEntry?.CashDenominations != null && fullEntry.CashDenominations.Count > 0) ? fullEntry.CashDenominations : cashDenominations;
                 var effectiveQr = (fullEntry?.QrPayments != null && fullEntry.QrPayments.Count > 0) ? fullEntry.QrPayments : qrPayments;
@@ -1633,13 +1657,31 @@ public class DsmEntryService
                 entry.UpdatedAt = DateTime.Now;
 
                 // Automatic DSM Loss (Personal Debtor) handling based on shortage (no tolerance)
-                double totalShortage = entry.Mismatch < 0 ? (double)Math.Abs(entry.Mismatch) : 0;
+                double totalShortage = entry.Mismatch < -0.005m ? (double)Math.Abs(entry.Mismatch) : 0;
                 double dsmLossAmount = totalShortage;
-                var existingAutoLoss = context.Set<DsmPersonalDebtor>().Local
-                    .FirstOrDefault(p => p.DsmEntryId == savedEntryId && p.Remarks != null && p.Remarks.Contains("Shortage"))
-                    ?? await context.Set<DsmPersonalDebtor>()
-                        .FirstOrDefaultAsync(p => p.DsmEntryId == savedEntryId && p.Remarks != null && p.Remarks.Contains("Shortage"));
-                if (dsmLossAmount > 0)
+                var allTrackedAutoLosses = context.Set<DsmPersonalDebtor>().Local
+                    .Where(p => p.DsmEntryId == savedEntryId && p.Remarks != null && p.Remarks.Contains("Shortage", StringComparison.OrdinalIgnoreCase))
+                    .Union(await context.Set<DsmPersonalDebtor>()
+                        .Where(p => p.DsmEntryId == savedEntryId && p.Remarks != null && p.Remarks.Contains("Shortage"))
+                        .ToListAsync())
+                    .GroupBy(p => p.Id)
+                    .Select(g => g.First())
+                    .OrderBy(p => p.Id)
+                    .ToList();
+
+                var existingAutoLoss = allTrackedAutoLosses.FirstOrDefault();
+                foreach (var extraLoss in allTrackedAutoLosses.Skip(1))
+                {
+                    bool extraHasRepayments = extraLoss.Id > 0 && await context.Set<DsmPersonalDebtorRepayment>()
+                        .AsNoTracking()
+                        .AnyAsync(r => r.DsmPersonalDebtorId == extraLoss.Id);
+                    if (!extraHasRepayments)
+                    {
+                        context.Set<DsmPersonalDebtor>().Remove(extraLoss);
+                    }
+                }
+
+                if (dsmLossAmount > 0.005)
                 {
                     if (existingAutoLoss == null)
                     {
@@ -1663,7 +1705,13 @@ public class DsmEntryService
                 }
                 else if (existingAutoLoss != null)
                 {
-                    context.Set<DsmPersonalDebtor>().Remove(existingAutoLoss);
+                    bool hasRepayments = existingAutoLoss.Id > 0 && await context.Set<DsmPersonalDebtorRepayment>()
+                        .AsNoTracking()
+                        .AnyAsync(r => r.DsmPersonalDebtorId == existingAutoLoss.Id);
+                    if (!hasRepayments)
+                    {
+                        context.Set<DsmPersonalDebtor>().Remove(existingAutoLoss);
+                    }
                 }
 
                 context.Entry(entry).State = EntityState.Modified;
@@ -1675,6 +1723,12 @@ public class DsmEntryService
                 .Include(e => e.DebitEntries)
                 .Include(e => e.Expenses)
                 .Include(e => e.NozzleReadings)
+                .Include(e => e.PaymentCollection)
+                .Include(e => e.TestingEntries)
+                .Include(e => e.CashDenominations)
+                .Include(e => e.PersonalDebtors)
+                .Include(e => e.KhandharePetroleumEntries)
+                .Include(e => e.QrPayments)
                 .Where(e => e.ShiftId == shift.ShiftId)
                 .ToListAsync();
             var activeSlaveEntryIds = new HashSet<int>();
@@ -1729,7 +1783,9 @@ public class DsmEntryService
                     context.Set<PaymentCollection>().Add(new PaymentCollection { DsmEntryId = savedConnEntryId });
                 }
                 
-                var existingConnDebits = await context.Set<DebitEntry>().Where(d => d.DsmEntryId == savedConnEntryId).ToListAsync();
+                var existingConnDebits = (await context.Set<DebitEntry>().Where(d => d.DsmEntryId == savedConnEntryId).ToListAsync())
+                    .Where(d => !DebitEntry.IsChequeBounceCharge(d))
+                    .ToList();
                 context.Set<DebitEntry>().RemoveRange(existingConnDebits);
                 await ReconcileTestingEntriesAsync(context, savedConnEntryId, new List<TestingEntry>());
                 var existingConnExpenses = await context.Set<Expense>().Where(e => e.DsmEntryId == savedConnEntryId).ToListAsync();
