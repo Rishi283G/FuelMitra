@@ -10,6 +10,13 @@ public class DsmEntryDuplicateGroup
     public List<DsmEntry> DuplicateRecords { get; set; } = new();
     public int DuplicateCount => DuplicateRecords.Count;
     public string Reason { get; set; } = string.Empty;
+    public bool IsAmbiguousConflict { get; set; }
+    public string AmbiguityReason { get; set; } = string.Empty;
+    public bool OriginalHasNonEmptyPayment { get; set; }
+    public decimal OriginalTotalCollection { get; set; }
+    public int OriginalNozzleCount { get; set; }
+    public bool DuplicateHasNonEmptyPayment { get; set; }
+    public decimal DuplicateTotalCollection { get; set; }
     public string BusinessKey => $"Shift {OriginalRecord.ShiftId} | DSM: {OriginalRecord.DsmName} | Pump: {OriginalRecord.PumpId}";
 }
 

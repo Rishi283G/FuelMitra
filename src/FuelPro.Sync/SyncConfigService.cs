@@ -6,6 +6,7 @@ using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.EntityFrameworkCore;
 using FuelPro.Data;
+using FuelPro.Core.Common;
 using FuelPro.Core.Models;
 using FuelPro.Core.Services;
 using FuelPro.Sync.Security;
@@ -31,7 +32,7 @@ public class SyncConfigService
     public IInstallationIdentityProvider IdentityProvider => _identityProvider;
     public IOperatorSessionService? OperatorSessionService { get; set; }
     private readonly object _settingsCacheLock = new();
-    private (long Epoch, string Fingerprint, SyncSettings Settings)? _cachedSettings;
+    private (long Epoch, string Fingerprint, bool IsDeveloper, SyncSettings Settings)? _cachedSettings;
 
     public event Action<SyncSettings>? SettingsChanged;
 
@@ -235,6 +236,7 @@ public class SyncConfigService
 
         var currentEpoch = FuelProDbContext.CurrentSyncMetadataEpoch;
         var fingerprint = fpBuilder.ToString();
+        bool isDeveloper = _serviceProvider.GetService<AuthService>()?.IsDeveloper == true;
 
         if (metaDict.TryGetValue("Sync.StationId", out var cachedStation) && !string.IsNullOrEmpty(cachedStation))
         {
@@ -242,6 +244,7 @@ public class SyncConfigService
             {
                 if (_cachedSettings is { } cached
                     && cached.Epoch == currentEpoch
+                    && cached.IsDeveloper == isDeveloper
                     && string.Equals(cached.Fingerprint, fingerprint, StringComparison.Ordinal))
                 {
                     return cached.Settings.Clone();
@@ -279,23 +282,48 @@ public class SyncConfigService
 
         bool hasEncryptedApiKey = apiKeyRaw.StartsWith("dpapi:", StringComparison.OrdinalIgnoreCase);
         bool dpapiDecryptionSucceeded = !hasEncryptedApiKey || !string.IsNullOrEmpty(apiKey);
+        var portableBundleRaw = GetFromDict("Sync.SupabaseClientKeyBundle", "");
+        var portableRecoveredApiKey = string.Empty;
+        if (!dpapiDecryptionSucceeded && !string.IsNullOrWhiteSpace(stationId))
+        {
+            portableRecoveredApiKey = Security.WindowsDpapiProtection.UnprotectStationPortableSecret(stationId, portableBundleRaw);
+            if (isDeveloper && !string.IsNullOrWhiteSpace(portableRecoveredApiKey))
+            {
+                apiKey = portableRecoveredApiKey;
+            }
+        }
+        else if (dpapiDecryptionSucceeded && !string.IsNullOrWhiteSpace(apiKey) &&
+                 !string.IsNullOrWhiteSpace(stationId) && string.IsNullOrWhiteSpace(portableBundleRaw) &&
+                 !Security.PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(apiKey))
+        {
+            // Backfill portable bundle on original machine so future DB copies can auto-register on licensed PCs
+            var bundle = Security.WindowsDpapiProtection.ProtectStationPortableSecret(stationId, apiKey);
+            if (!string.IsNullOrEmpty(bundle))
+            {
+                await SetMetaValueAsync(context, "Sync.SupabaseClientKeyBundle", bundle).ConfigureAwait(false);
+                metaDict["Sync.SupabaseClientKeyBundle"] = bundle;
+                metaUpdated = true;
+            }
+        }
 
         if (string.IsNullOrEmpty(stationId))
         {
             // Auto-generate a unique StationId if not configured yet
-            stationId = "pump-" + Guid.NewGuid().ToString("n").Substring(0, 12);
+            stationId = StationIdNormalizer.Normalize("pump-" + Guid.NewGuid().ToString("n").Substring(0, 12));
             await SetMetaValueAsync(context, "Sync.StationId", stationId).ConfigureAwait(false);
             await context.SaveChangesAsync().ConfigureAwait(false);
             metaDict["Sync.StationId"] = stationId;
             metaUpdated = true;
         }
 
+        // Disable the DPAPI failure restriction when Developer is logged in locally
+        bool effectiveDpapiSucceeded = dpapiDecryptionSucceeded || isDeveloper;
         var identityResolution = _identityProvider.ResolveOrBindIdentity(
             machineId,
             dbInstallId,
             dbBinding,
             hasEncryptedApiKey,
-            dpapiDecryptionSucceeded);
+            effectiveDpapiSucceeded);
 
         var originalDbMachineId = machineId;
         machineId = identityResolution.EffectiveMachineId;
@@ -360,6 +388,7 @@ public class SyncConfigService
         }
 
         bool.TryParse(isEnabledStr, out var isEnabled);
+        bool wasSyncEnabledInDb = isEnabled;
         bool.TryParse(multiComputerStr, out var multiComputerEnabled);
         bool.TryParse(isRevokedStr, out var isRevoked);
         bool.TryParse(requiresReRegStr, out var requiresReRegistration);
@@ -402,7 +431,8 @@ public class SyncConfigService
         }
 
         // Fail safely: if identity is ambiguous or cloned/undecryptable, require controlled verification before syncing
-        if (identityResolution.RequiresReRegistration || (hasEncryptedApiKey && !dpapiDecryptionSucceeded))
+        // (bypass the DPAPI-only gate when Developer is logged in locally).
+        if (identityResolution.RequiresReRegistration || (!isDeveloper && hasEncryptedApiKey && !dpapiDecryptionSucceeded))
         {
             requiresReRegistration = true;
             isEnabled = false;
@@ -416,12 +446,14 @@ public class SyncConfigService
         {
             SupabaseUrl = url,
             SupabaseApiKey = apiKey,
+            PortableRecoveredApiKey = portableRecoveredApiKey,
             SupabaseServiceRoleKey = serviceRoleKey,
             StationId = stationId,
             MachineId = machineId,
             InstallationId = identityResolution.InstallationId,
             ComputerRole = effectiveComputerRole,
             SyncEnabled = isEnabled,
+            WasSyncEnabledInDb = wasSyncEnabledInDb,
             MultiComputerEnabled = multiComputerEnabled,
             IsDeviceRevoked = isRevoked,
             DeviceRevocationReason = string.IsNullOrWhiteSpace(revocationReason) ? null : revocationReason,
@@ -435,7 +467,7 @@ public class SyncConfigService
 
         lock (_settingsCacheLock)
         {
-            _cachedSettings = (currentEpoch, fingerprint, resolved.Clone());
+            _cachedSettings = (currentEpoch, fingerprint, isDeveloper, resolved.Clone());
         }
 
         return resolved;
@@ -468,6 +500,44 @@ public class SyncConfigService
         SettingsChanged?.Invoke(updated);
     }
 
+    public async Task CompleteAutoRegistrationAsync(string recoveredApiKey, string assignedRole, bool enableSync)
+    {
+        if (string.IsNullOrWhiteSpace(recoveredApiKey) ||
+            Security.PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(recoveredApiKey))
+        {
+            throw new InvalidOperationException("Valid non-privileged Supabase client API key is required.");
+        }
+
+        using var context = CreateDbContext();
+        var stationId = StationIdNormalizer.Normalize(await GetMetaValueAsync(context, "Sync.StationId", "").ConfigureAwait(false));
+        var protectedApiKey = Security.WindowsDpapiProtection.Protect(recoveredApiKey.Trim());
+        var normalizedRole = ComputerRoleExtensions.TryParse(assignedRole, out var parsedRole)
+            ? parsedRole.ToRoleString()
+            : "Secondary";
+
+        await SetMetaValueAsync(context, "Sync.SupabaseApiKey", protectedApiKey).ConfigureAwait(false);
+        if (!string.IsNullOrWhiteSpace(stationId))
+        {
+            var bundle = Security.WindowsDpapiProtection.ProtectStationPortableSecret(stationId, recoveredApiKey.Trim());
+            await SetMetaValueAsync(context, "Sync.SupabaseClientKeyBundle", bundle).ConfigureAwait(false);
+        }
+        await SetMetaValueAsync(context, "Sync.RequiresReRegistration", "false").ConfigureAwait(false);
+        await SetMetaValueAsync(context, "Sync.IsDeviceRevoked", "false").ConfigureAwait(false);
+        await SetMetaValueAsync(context, "Sync.DeviceRevocationReason", "").ConfigureAwait(false);
+        await SetMetaValueAsync(context, "Sync.ComputerRole", normalizedRole).ConfigureAwait(false);
+        await SetMetaValueAsync(context, "Sync.MultiComputerEnabled", "true").ConfigureAwait(false);
+        if (enableSync)
+        {
+            await SetMetaValueAsync(context, "Sync.IsEnabled", "True").ConfigureAwait(false);
+        }
+
+        await context.SaveChangesAsync().ConfigureAwait(false);
+        FuelProDbContext.InvalidateSyncMetadataCache();
+        InvalidateCache();
+        var updated = await GetSettingsAsync().ConfigureAwait(false);
+        SettingsChanged?.Invoke(updated);
+    }
+
     public static void ApplyAdminSyncSettings(
         SyncSettings existing,
         string supabaseUrl,
@@ -481,7 +551,7 @@ public class SyncConfigService
         ArgumentNullException.ThrowIfNull(existing);
         existing.SupabaseUrl = (supabaseUrl ?? string.Empty).Trim();
         existing.SupabaseApiKey = (supabaseApiKey ?? string.Empty).Trim();
-        existing.StationId = (stationId ?? string.Empty).Trim().ToUpperInvariant();
+        existing.StationId = StationIdNormalizer.Normalize(stationId);
         existing.MachineId = (machineId ?? string.Empty).Trim();
         existing.SyncEnabled = syncEnabled;
         existing.MultiComputerEnabled = multiComputerEnabled;
@@ -508,7 +578,7 @@ public class SyncConfigService
         existing.SupabaseApiKey = (supabaseApiKey ?? string.Empty).Trim();
         // Service role keys are prohibited on desktop clients (DSM auth runs via Edge Function).
         existing.SupabaseServiceRoleKey = string.Empty;
-        existing.StationId = (stationId ?? string.Empty).Trim().ToUpperInvariant();
+        existing.StationId = StationIdNormalizer.Normalize(stationId);
         existing.MachineId = (machineId ?? string.Empty).Trim();
         existing.SyncEnabled = syncEnabled;
         existing.RequiresReRegistration = false;
@@ -554,9 +624,16 @@ public class SyncConfigService
         settings.ComputerRole = normalizedRole;
         settings.InstallationId = refreshedBinding.InstallationId;
 
-        settings.StationId = (settings.StationId ?? string.Empty).Trim().ToUpperInvariant();
+        settings.StationId = StationIdNormalizer.Normalize(settings.StationId);
         await SetMetaValueAsync(context, "Sync.SupabaseUrl", settings.SupabaseUrl);
         await SetMetaValueAsync(context, "Sync.SupabaseApiKey", protectedApiKey);
+        if (!string.IsNullOrWhiteSpace(settings.SupabaseApiKey) &&
+            !string.IsNullOrWhiteSpace(settings.StationId) &&
+            !Security.PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(settings.SupabaseApiKey))
+        {
+            var portableBundle = Security.WindowsDpapiProtection.ProtectStationPortableSecret(settings.StationId, settings.SupabaseApiKey);
+            await SetMetaValueAsync(context, "Sync.SupabaseClientKeyBundle", portableBundle);
+        }
         await SetMetaValueAsync(context, "Sync.SupabaseServiceRoleKey", string.Empty);
         await SetMetaValueAsync(context, "Sync.StationId", settings.StationId);
         await SetMetaValueAsync(context, "Sync.MachineId", resolvedMachineId);
@@ -741,12 +818,14 @@ public class SyncSettings
 {
     public string SupabaseUrl { get; set; } = string.Empty;
     public string SupabaseApiKey { get; set; } = string.Empty;
+    public string PortableRecoveredApiKey { get; set; } = string.Empty;
     public string SupabaseServiceRoleKey { get; set; } = string.Empty;
     public string StationId { get; set; } = string.Empty;
     public string MachineId { get; set; } = string.Empty;
     public string InstallationId { get; set; } = string.Empty;
     public string ComputerRole { get; set; } = "Primary";
     public bool SyncEnabled { get; set; }
+    public bool WasSyncEnabledInDb { get; set; }
     public bool MultiComputerEnabled { get; set; }
     public bool IsDeviceRevoked { get; set; }
     public string? DeviceRevocationReason { get; set; }

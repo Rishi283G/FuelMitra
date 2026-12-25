@@ -45,6 +45,15 @@ public class DsmEntry
     public decimal TotalCreditors { get; set; }
     public decimal TotalCollection { get; set; }
     public decimal Mismatch { get; set; }
+    public decimal OilSale { get; set; } = 0m;
+    public decimal DefSale { get; set; } = 0m;
+
+    /// <summary>
+    /// Transient report-time marker indicating whether this entry's persisted TotalCollection
+    /// added settled DSM debtor repayments separately on top of child payment collections.
+    /// </summary>
+    [NotMapped]
+    public bool IsRepaymentAddedSeparately { get; set; }
 
     /// <summary>
     /// Whether all creditor/debit entries in this DSM have been reconciled (returned).

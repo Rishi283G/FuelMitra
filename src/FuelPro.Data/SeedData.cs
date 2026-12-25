@@ -61,6 +61,34 @@ public static class SeedData
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE Settings ADD COLUMN OilCompany TEXT NULL;"); } catch { }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE Settings ADD COLUMN CustomLogoPath TEXT NULL;"); } catch { }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE PaymentCollections ADD COLUMN DynamicItemsJson TEXT NULL;"); } catch { }
+        if (context.Database.IsRelational())
+        {
+            var conn = context.Database.GetDbConnection();
+            var closeConn = conn.State != System.Data.ConnectionState.Open;
+            if (closeConn) await conn.OpenAsync();
+            try
+            {
+                if (TableExists(conn, "PaymentCollections"))
+                {
+                    if (!ColumnExists(conn, "PaymentCollections", "CollectionReduction"))
+                    {
+                        await context.Database.ExecuteSqlRawAsync("ALTER TABLE PaymentCollections ADD COLUMN CollectionReduction REAL NOT NULL DEFAULT 0.0;");
+                    }
+                    if (!ColumnExists(conn, "PaymentCollections", "CollectionReductionRemark"))
+                    {
+                        await context.Database.ExecuteSqlRawAsync("ALTER TABLE PaymentCollections ADD COLUMN CollectionReductionRemark TEXT NULL;");
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                if (closeConn && conn.State == System.Data.ConnectionState.Open)
+                {
+                    await conn.CloseAsync();
+                }
+            }
+        }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE PaymentCollectionItems ADD COLUMN Otp TEXT NULL;"); } catch { }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE PaymentCollectionItems ADD COLUMN TransactionId TEXT NULL;"); } catch { }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE CollectionTypes ADD COLUMN EnableMorning INTEGER NOT NULL DEFAULT 1;"); } catch { }
@@ -87,6 +115,8 @@ public static class SeedData
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE DsmPumpAssignments ADD COLUMN ConnectedPumpId INTEGER NULL;"); } catch { }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE DsmPumpAssignments ADD COLUMN CompletedDate TEXT NULL;"); } catch { }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE DsmEntries ADD COLUMN ConnectedPumpIdsJson TEXT NULL;"); } catch { }
+        try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE DsmEntries ADD COLUMN OilSale TEXT NOT NULL DEFAULT '0';"); } catch { }
+        try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE DsmEntries ADD COLUMN DefSale TEXT NOT NULL DEFAULT '0';"); } catch { }
         try { await context.Database.ExecuteSqlRawAsync("ALTER TABLE DsmPumpAssignments ADD COLUMN ConnectedPumpIdsJson TEXT NULL;"); } catch { }
 
         // Dynamically execute SQLite schema updates for ProductMaster
@@ -801,18 +831,34 @@ public static class SeedData
                 Log.Information("Added {Count} missing canonical features to existing database", missing.Count);
             }
 
-            // Ensure Settings.AppFeatureSettingsJson is populated if currently null
+            // Ensure Settings.AppFeatureSettingsJson is populated and includes any newly backfilled canonical keys
             try
             {
                 var setting = await context.Settings.FirstOrDefaultAsync();
-                if (setting != null && string.IsNullOrWhiteSpace(setting.AppFeatureSettingsJson))
+                if (setting != null)
                 {
-                    var allFeatures = await context.AppFeatureSettings.ToListAsync();
-                    if (allFeatures.Count > 0)
+                    if (string.IsNullOrWhiteSpace(setting.AppFeatureSettingsJson))
                     {
-                        setting.AppFeatureSettingsJson = JsonSerializer.Serialize(allFeatures);
-                        setting.LastUpdated = featureSeedTimestamp;
-                        await context.SaveChangesAsync();
+                        var allFeatures = await context.AppFeatureSettings.ToListAsync();
+                        if (allFeatures.Count > 0)
+                        {
+                            setting.AppFeatureSettingsJson = JsonSerializer.Serialize(allFeatures);
+                            setting.LastUpdated = featureSeedTimestamp;
+                            await context.SaveChangesAsync();
+                        }
+                    }
+                    else if (missing.Count > 0)
+                    {
+                        var jsonFeatures = JsonSerializer.Deserialize<List<AppFeatureSetting>>(setting.AppFeatureSettingsJson) ?? new List<AppFeatureSetting>();
+                        var jsonKeys = jsonFeatures.Select(f => f.FeatureKey).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                        var toAppend = missing.Where(m => !jsonKeys.Contains(m.FeatureKey)).ToList();
+                        if (toAppend.Count > 0)
+                        {
+                            jsonFeatures.AddRange(toAppend);
+                            setting.AppFeatureSettingsJson = JsonSerializer.Serialize(jsonFeatures);
+                            setting.LastUpdated = featureSeedTimestamp;
+                            await context.SaveChangesAsync();
+                        }
                     }
                 }
             }
@@ -1267,8 +1313,60 @@ public static class SeedData
             var m when m.EndsWith("_AddOpeningBalancesTable") => TableExists(connection, "OpeningBalances") && ColumnExists(connection, "DsmPersonalDebtors", "EntryType"),
             var m when m.EndsWith("_AddOilDefDailyLogShift") => ColumnExists(connection, "OilDefDailyLogs", "ShiftId"),
             var m when m.EndsWith("_AddStationIdToSyncIdMappings") => ColumnExists(connection, "SyncIdMappings", "StationId"),
+            var m when m.EndsWith("_AddOilDefSaleToDsmEntry") => ColumnExists(connection, "DsmEntries", "OilSale") && ColumnExists(connection, "DsmEntries", "DefSale"),
+            var m when m.EndsWith("_ReconcileRuntimeSchemaAndIndexes") => IsReconcileRuntimeSchemaAndIndexesPresent(connection),
             _ => false // For any new/unrecognized future migration, return false so MigrateAsync() executes it!
         };
+    }
+
+    private static bool IsReconcileRuntimeSchemaAndIndexesPresent(DbConnection connection)
+    {
+        return TableExists(connection, "SyncTombstones")
+            && ColumnExists(connection, "SyncTombstones", "StationId")
+            && ColumnExists(connection, "SyncTombstones", "TableName")
+            && ColumnExists(connection, "SyncTombstones", "RecordGuid")
+            && ColumnExists(connection, "SyncTombstones", "LocalRecordId")
+            && ColumnExists(connection, "SyncTombstones", "SourceMachineId")
+            && ColumnExists(connection, "SyncTombstones", "DeletedAtUtc")
+            && ColumnExists(connection, "SyncChangeLogs", "NeedsReview")
+            && ColumnExists(connection, "SyncChangeLogs", "ReviewReason")
+            && ColumnExists(connection, "DsmUsers", "LocalPasswordHash")
+            && ColumnExists(connection, "DsmUsers", "PendingSyncPasswordProtected")
+            && ColumnExists(connection, "DsmUsers", "IsCloudAuthSynced")
+            && ColumnExists(connection, "Settings", "StationSubtitle")
+            && ColumnExists(connection, "Settings", "StationAddress")
+            && ColumnExists(connection, "Settings", "StationContact")
+            && ColumnExists(connection, "Settings", "OilCompany")
+            && ColumnExists(connection, "Settings", "CustomLogoPath")
+            && ColumnExists(connection, "PaymentCollections", "CollectionReduction")
+            && ColumnExists(connection, "PaymentCollections", "CollectionReductionRemark")
+            && ColumnExists(connection, "PaymentCollectionItems", "Otp")
+            && ColumnExists(connection, "PaymentCollectionItems", "TransactionId")
+            && ColumnExists(connection, "CollectionTypes", "EnableMorning")
+            && ColumnExists(connection, "CollectionTypes", "EnableDay")
+            && ColumnExists(connection, "CollectionTypes", "EnableNight")
+            && ColumnExists(connection, "CollectionTypes", "HasOtp")
+            && ColumnExists(connection, "AgsTankStocks", "HasPhysicalDip")
+            && ColumnExists(connection, "AgsTankStocks", "DipSource")
+            && HasNonUniqueIndex(connection, "PumpExpenses", "IX_PumpExpenses_ExpenseDate");
+    }
+
+    private static bool HasNonUniqueIndex(DbConnection connection, string tableName, string indexName)
+    {
+        if (!TableExists(connection, tableName)) return false;
+        using var cmd = connection.CreateCommand();
+        cmd.CommandText = $"PRAGMA index_list(\"{tableName}\");";
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            var name = reader["name"]?.ToString();
+            if (string.Equals(name, indexName, StringComparison.OrdinalIgnoreCase))
+            {
+                var uniqueVal = Convert.ToInt32(reader["unique"]);
+                return uniqueVal == 0;
+            }
+        }
+        return false;
     }
 
     private static bool TableExists(DbConnection connection, string tableName)

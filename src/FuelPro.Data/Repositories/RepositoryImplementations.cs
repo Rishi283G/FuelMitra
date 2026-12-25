@@ -2407,9 +2407,9 @@ public class TankDailyStockRepository : ITankDailyStockRepository
                 foreach (var t in entry.TestingEntries)
                 {
                     var cat = PumpConfiguration.GetTestingTankCategory(t.FuelType, entry.PumpId, date.Date);
-                    if (cat == "MS") msITesting += t.Litres;
-                    else if (cat == "HSD") hsdTesting += t.Litres;
-                    else if (cat == "HSD-II") msIITesting += t.Litres;
+                    if (cat == "MS" || cat == "MS-I" || cat.Contains("MS - 20KL", StringComparison.OrdinalIgnoreCase)) msITesting += t.Litres;
+                    else if (cat == "HSD-II" || cat == "MS-II" || cat.Contains("20KL II", StringComparison.OrdinalIgnoreCase) || cat.Contains("SPEED", StringComparison.OrdinalIgnoreCase)) msIITesting += t.Litres;
+                    else if (cat == "HSD" || cat.Contains("HSD", StringComparison.OrdinalIgnoreCase)) hsdTesting += t.Litres;
                 }
             }
 
@@ -2822,9 +2822,9 @@ public class TankDailyStockRepository : ITankDailyStockRepository
                                 foreach (var t in entry.TestingEntries ?? new List<TestingEntry>())
                                 {
                                     var cat = PumpConfiguration.GetTestingTankCategory(t.FuelType, entry.PumpId, dt);
-                                    if ((cat == "HSD" && fuel == "HSD") ||
-                                        (cat == "MS" && fuel == "MS-I") ||
-                                        ((cat == "HSD-II" || cat == "SPEED") && (fuel == "MS-II" || fuel == "SPEED")))
+                                    if (((cat == "HSD" || (cat.Contains("HSD", StringComparison.OrdinalIgnoreCase) && !cat.Contains("20KL II", StringComparison.OrdinalIgnoreCase))) && fuel == "HSD") ||
+                                        ((cat == "MS" || cat == "MS-I" || cat.Contains("MS - 20KL", StringComparison.OrdinalIgnoreCase)) && (fuel == "MS-I" || fuel == "MS")) ||
+                                        ((cat == "HSD-II" || cat == "MS-II" || cat.Contains("20KL II", StringComparison.OrdinalIgnoreCase) || cat.Contains("SPEED", StringComparison.OrdinalIgnoreCase)) && (fuel == "MS-II" || fuel == "SPEED")))
                                     {
                                         testing += t.Litres;
                                     }

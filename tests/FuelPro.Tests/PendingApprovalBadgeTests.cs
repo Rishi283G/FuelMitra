@@ -1215,6 +1215,81 @@ public class PendingApprovalBadgeTests : IDisposable
         Assert.True(await db.DsmEntries.AnyAsync(e => e.DsmName == "Offline DSM"));
     }
 
+    [Theory]
+    [InlineData("INVALID_API_KEY", "Invalid API credentials.")]
+    [InlineData("DEVICE_SIGNATURE_INVALID", "Invalid workstation cryptographic signature.")]
+    public async Task W2_2_ApproveCommand_AuthOrApiKeyRejection_BlocksLocalSqliteCommitEvenInSinglePcMode(
+        string rejectionCode,
+        string rejectionError)
+    {
+        var subId = Guid.NewGuid();
+        bool anyPatchCalled = false;
+
+        var handler = new TestHandler(req =>
+        {
+            var url = req.RequestUri!.PathAndQuery;
+            if (url.Contains("functions/v1/dsm-submission-admin"))
+                return JsonResponse(HttpStatusCode.Unauthorized, JsonConvert.SerializeObject(new
+                {
+                    success = false,
+                    code = rejectionCode,
+                    error = rejectionError
+                }));
+            if (req.Method == HttpMethod.Patch)
+                anyPatchCalled = true;
+            if (req.Method == HttpMethod.Get && url.Contains("DsmSubmissionReadings"))
+                return JsonResponse(HttpStatusCode.OK, JsonConvert.SerializeObject(new[]
+                {
+                    new { NozzleId = 1, PumpId = 1, FuelType = "MS-I", OpeningReading = 100.0, ClosingReading = 120.0, Rate = 103.81 }
+                }));
+            if (req.Method == HttpMethod.Get && url.Contains("DsmSubmissionCollections"))
+                return JsonResponse(HttpStatusCode.OK, JsonConvert.SerializeObject(new[]
+                {
+                    new { Cash = 2076.20, UPI = 0.0, Card = 0.0, PetroCard = 0.0, CashDeposit = 0.0, Others = 0.0, Credit = 0.0, Expense = 0.0, ExpenseNotes = "", Short = 0.0, Excess = 0.0 }
+                }));
+            return JsonResponse(HttpStatusCode.OK, "[]");
+        });
+
+        using var sp = CreateFullApprovalTestServices(new HttpClient(handler));
+        var vm = new DsmApprovalQueueViewModel(sp);
+        await vm.RefreshQueueAsync();
+
+        var pendingItem = new DsmPendingSubmission
+        {
+            Id = subId,
+            DsmName = "Auth Rejected DSM",
+            PumpId = 1,
+            ShiftDate = new DateTime(2026, 11, 24),
+            ShiftType = "A",
+            SubmittedAt = DateTime.UtcNow
+        };
+        vm.PendingSubmissions.Add(pendingItem);
+        vm.SelectedSubmission = pendingItem;
+        for (int i = 0; i < 40 && vm.IsLoadingDetails; i++) await Task.Delay(25);
+
+        vm.NozzleReadings.Clear();
+        vm.NozzleReadings.Add(new DsmNozzleRow
+        {
+            PumpId = 1,
+            NozzleId = 1,
+            FuelType = "MS-I",
+            OpeningReading = 100,
+            ClosingReading = 120,
+            Rate = 103.81,
+            SubmittedRate = 103.81
+        });
+        vm.CashAmount = 2076.20;
+        typeof(DsmApprovalQueueViewModel).GetMethod("RecalculateTotals", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)?.Invoke(vm, null);
+        Assert.True(vm.IsSubmissionComplete, vm.SubmissionIncompleteReason);
+
+        await vm.ApproveCommand.ExecuteAsync(null);
+
+        using var db = new FuelProDbContext(_options);
+        Assert.False(await db.DsmApprovalAudits.AnyAsync(a => a.SubmissionId == subId));
+        Assert.False(await db.DsmEntries.AnyAsync(e => e.DsmName == "Auth Rejected DSM"));
+        Assert.False(anyPatchCalled);
+    }
+
     private ServiceProvider CreateFullApprovalTestServices(HttpClient httpClient)
     {
         var services = new ServiceCollection();

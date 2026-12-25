@@ -64,6 +64,15 @@ internal static class SqliteLegacySchemaEnsurer
             if (!syncLogsCols.Contains("ReviewReason"))
                 ExecuteNonQuery(connection, "ALTER TABLE SyncChangeLogs ADD COLUMN ReviewReason TEXT NULL;");
 
+            var dsmEntryCols = GetTableColumns(connection, "DsmEntries");
+            if (dsmEntryCols.Count > 0)
+            {
+                if (!dsmEntryCols.Contains("OilSale"))
+                    ExecuteNonQuery(connection, "ALTER TABLE DsmEntries ADD COLUMN OilSale TEXT NOT NULL DEFAULT '0';");
+                if (!dsmEntryCols.Contains("DefSale"))
+                    ExecuteNonQuery(connection, "ALTER TABLE DsmEntries ADD COLUMN DefSale TEXT NOT NULL DEFAULT '0';");
+            }
+
             var dsmUserCols = GetTableColumns(connection, "DsmUsers");
             if (dsmUserCols.Count > 0)
             {
@@ -73,6 +82,15 @@ internal static class SqliteLegacySchemaEnsurer
                     ExecuteNonQuery(connection, "ALTER TABLE DsmUsers ADD COLUMN PendingSyncPasswordProtected TEXT NULL;");
                 if (!dsmUserCols.Contains("IsCloudAuthSynced"))
                     ExecuteNonQuery(connection, "ALTER TABLE DsmUsers ADD COLUMN IsCloudAuthSynced INTEGER NOT NULL DEFAULT 1;");
+            }
+
+            var paymentCollectionCols = GetTableColumns(connection, "PaymentCollections");
+            if (paymentCollectionCols.Count > 0)
+            {
+                if (!paymentCollectionCols.Contains("CollectionReduction"))
+                    ExecuteNonQuery(connection, "ALTER TABLE PaymentCollections ADD COLUMN CollectionReduction REAL NOT NULL DEFAULT 0.0;");
+                if (!paymentCollectionCols.Contains("CollectionReductionRemark"))
+                    ExecuteNonQuery(connection, "ALTER TABLE PaymentCollections ADD COLUMN CollectionReductionRemark TEXT NULL;");
             }
 
             ExecuteNonQuery(connection, @"

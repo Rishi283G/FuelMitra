@@ -819,7 +819,13 @@ public static class DayTotalMdesReportBuilder
         => AgsInventoryService.FuelMatches(a, b)
            || string.Equals(CanonicalProductLabel(a), CanonicalProductLabel(b), StringComparison.OrdinalIgnoreCase);
 
-    private static string NormalizeShift(string? shiftType) => (shiftType ?? string.Empty).Trim().ToUpperInvariant();
+    private static string NormalizeShift(string? shiftType) => (shiftType ?? string.Empty).Trim().ToUpperInvariant() switch
+    {
+        "I" or "SHIFT I" => "A",
+        "II" or "SHIFT II" => "B",
+        "III" or "SHIFT III" => "C",
+        var other => other
+    };
 
     private static int GetShiftOrder(string? shiftType) => NormalizeShift(shiftType) switch
     {

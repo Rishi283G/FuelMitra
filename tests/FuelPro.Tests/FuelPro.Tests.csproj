@@ -26,6 +26,7 @@
   <ItemGroup>
     <ProjectReference Include="..\..\src\FuelPro.Core\FuelPro.Core.csproj" />
     <ProjectReference Include="..\..\src\FuelPro.Data\FuelPro.Data.csproj" />
+    <ProjectReference Include="..\..\src\FuelPro.Maintenance\FuelPro.Maintenance.csproj" />
     <ProjectReference Include="..\..\src\FuelPro.Sync\FuelPro.Sync.csproj" />
     <ProjectReference Include="..\..\src\FuelPro.UI\FuelPro.UI.csproj" />
     <ProjectReference Include="..\..\src\Rashtra.Licensing\Rashtra.Licensing.csproj" />

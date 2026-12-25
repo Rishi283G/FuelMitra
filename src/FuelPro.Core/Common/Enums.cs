@@ -23,15 +23,17 @@ public enum CashType
 
 public enum UserRole
 {
-    Manager,
-    Owner,
-    Developer
+    Unknown = 0,
+    Manager = 1,
+    Owner = 2,
+    Developer = 3
 }
 
 public static class UserRoleExtensions
 {
     public static string ToDisplayName(this UserRole role) => role switch
     {
+        UserRole.Unknown => "Unknown",
         UserRole.Manager => "Manager",
         UserRole.Owner => "Owner",
         UserRole.Developer => "Developer",
@@ -39,21 +41,46 @@ public static class UserRoleExtensions
     };
 
     /// <summary>
-    /// Checks if the role string matches a known role (case-insensitive).
-    /// Handles legacy "Admin" and "Operator" role by mapping them to Manager.
+    /// Attempts to parse a stored or user-supplied role string into a known <see cref="UserRole"/>.
+    /// Legacy "Admin" and "Operator" values map to <see cref="UserRole.Manager"/>.
+    /// Null, empty, whitespace, or unrecognized values fail closed with <see cref="UserRole.Unknown"/>.
     /// </summary>
-    public static UserRole ParseRole(string role)
+    public static bool TryParseRole(string? role, out UserRole parsedRole)
     {
-        if (string.Equals(role, "Admin", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(role, "Manager", StringComparison.OrdinalIgnoreCase) ||
-            string.Equals(role, "Operator", StringComparison.OrdinalIgnoreCase))
-            return UserRole.Manager;
+        parsedRole = UserRole.Unknown;
+        if (string.IsNullOrWhiteSpace(role))
+            return false;
 
-        if (string.Equals(role, "Owner", StringComparison.OrdinalIgnoreCase))
-            return UserRole.Owner;
+        var trimmed = role.Trim();
+        if (string.Equals(trimmed, "Admin", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "Manager", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(trimmed, "Operator", StringComparison.OrdinalIgnoreCase))
+        {
+            parsedRole = UserRole.Manager;
+            return true;
+        }
 
-        return UserRole.Developer;
+        if (string.Equals(trimmed, "Owner", StringComparison.OrdinalIgnoreCase))
+        {
+            parsedRole = UserRole.Owner;
+            return true;
+        }
+
+        if (string.Equals(trimmed, "Developer", StringComparison.OrdinalIgnoreCase))
+        {
+            parsedRole = UserRole.Developer;
+            return true;
+        }
+
+        return false;
     }
+
+    /// <summary>
+    /// Parses a role string into a <see cref="UserRole"/>, failing closed to <see cref="UserRole.Unknown"/>
+    /// for null, empty, or unrecognized values.
+    /// </summary>
+    public static UserRole ParseRole(string? role) =>
+        TryParseRole(role, out var parsedRole) ? parsedRole : UserRole.Unknown;
 }
 
 public static class ShiftTypeExtensions

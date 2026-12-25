@@ -35,93 +35,38 @@ public class DuplicateResolutionService
         if (duplicateEntryId <= 0 || survivingEntryId <= 0)
             return Result<string>.Fail("Invalid entry IDs provided.");
 
+        var capabilityCheck = _serviceProvider.GetService<IComputerCapabilityService>()
+            ?.EnsureCanModifyOperationalData("Delete duplicate DSM entry");
+        if (capabilityCheck != null && !capabilityCheck.Success)
+            return Result<string>.Fail(capabilityCheck.Error);
+
+        IAsyncDisposable? saveScope = null;
         try
         {
+            var coordinator = _serviceProvider.GetService<ISyncSaveCoordinator>();
+            if (coordinator != null)
+                saveScope = await coordinator.BeginSaveScopeAsync(default, preemptInFlightSyncHttp: true);
+
             using var scope = _serviceProvider.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<DbContext>();
 
-            // Validate both entries exist
-            var duplicate = await db.Set<DsmEntry>()
-                .Include(e => e.NozzleReadings)
-                .Include(e => e.PaymentCollection)
-                .Include(e => e.DebitEntries)
-                .Include(e => e.TestingEntries)
-                .Include(e => e.Expenses)
-                .Include(e => e.CashDenominations)
-                .Include(e => e.PersonalDebtors)
-                .FirstOrDefaultAsync(e => e.DsmEntryId == duplicateEntryId);
-
-            if (duplicate == null)
+            var loaded = await LoadDsmEntriesWithAllChildrenAsync(db, new[] { duplicateEntryId, survivingEntryId });
+            if (!loaded.TryGetValue(duplicateEntryId, out var duplicate))
                 return Result<string>.Fail($"DsmEntry {duplicateEntryId} not found.");
-
-            var surviving = await db.Set<DsmEntry>()
-                .FirstOrDefaultAsync(e => e.DsmEntryId == survivingEntryId);
-
-            if (surviving == null)
+            if (!loaded.TryGetValue(survivingEntryId, out var surviving))
                 return Result<string>.Fail($"Surviving DsmEntry {survivingEntryId} not found.");
 
-            // Safety: surviving must be older (or equal age — allow same timestamp edge case)
-            if (surviving.CreatedAt > duplicate.CreatedAt.AddSeconds(1))
-            {
-                return Result<string>.Fail(
-                    $"Safety violation: surviving entry {survivingEntryId} (created {surviving.CreatedAt:g}) " +
-                    $"is newer than duplicate entry {duplicateEntryId} (created {duplicate.CreatedAt:g}). " +
-                    "Swap the arguments or verify which is the original.");
-            }
+            var validationError = await ValidateDuplicateDsmPairSafetyAsync(
+                db, new[] { (duplicate, surviving) }, new HashSet<int> { duplicateEntryId });
+            if (validationError != null)
+                return Result<string>.Fail(validationError);
 
             await using var transaction = await db.Database.BeginTransactionAsync();
-
             try
             {
-                int childCount = 0;
-
-                // Delete child records of the duplicate
-                if (duplicate.NozzleReadings?.Count > 0)
-                {
-                    db.Set<NozzleReading>().RemoveRange(duplicate.NozzleReadings);
-                    childCount += duplicate.NozzleReadings.Count;
-                }
-
-                if (duplicate.DebitEntries?.Count > 0)
-                {
-                    db.Set<DebitEntry>().RemoveRange(duplicate.DebitEntries);
-                    childCount += duplicate.DebitEntries.Count;
-                }
-
-                if (duplicate.TestingEntries?.Count > 0)
-                {
-                    db.Set<TestingEntry>().RemoveRange(duplicate.TestingEntries);
-                    childCount += duplicate.TestingEntries.Count;
-                }
-
-                if (duplicate.Expenses?.Count > 0)
-                {
-                    db.Set<Expense>().RemoveRange(duplicate.Expenses);
-                    childCount += duplicate.Expenses.Count;
-                }
-
-                if (duplicate.CashDenominations?.Count > 0)
-                {
-                    db.Set<CashDenomination>().RemoveRange(duplicate.CashDenominations);
-                    childCount += duplicate.CashDenominations.Count;
-                }
-
-                if (duplicate.PersonalDebtors?.Count > 0)
-                {
-                    db.Set<DsmPersonalDebtor>().RemoveRange(duplicate.PersonalDebtors);
-                    childCount += duplicate.PersonalDebtors.Count;
-                }
-
-                if (duplicate.PaymentCollection != null)
-                {
-                    db.Set<PaymentCollection>().Remove(duplicate.PaymentCollection);
-                    childCount++;
-                }
-
-                // Delete the duplicate parent
-                db.Set<DsmEntry>().Remove(duplicate);
-
+                int childCount = RemoveDsmEntryAndChildren(db, duplicate);
                 await db.SaveChangesAsync();
+                await CleanupDsmDeletedMappingsAsync(db, new[] { duplicate });
                 await transaction.CommitAsync();
 
                 var msg = $"Successfully deleted duplicate DsmEntry {duplicateEntryId} " +
@@ -143,38 +88,62 @@ public class DuplicateResolutionService
             _logger.Error(ex, "Failed to delete duplicate DsmEntry {DuplicateId}", duplicateEntryId);
             return Result<string>.Fail($"Delete failed: {ex.Message}");
         }
+        finally
+        {
+            if (saveScope != null)
+                await saveScope.DisposeAsync();
+        }
     }
 
     /// <summary>
     /// Permanently deletes multiple duplicate DsmEntries and all their child rows in a single transaction.
-    /// The surviving entries are never touched.
+    /// Every pair is validated for completeness and dependent records before anything is deleted.
     /// </summary>
     public async Task<Result<string>> DeleteMultipleDuplicateDsmEntriesAsync(IEnumerable<(int DuplicateEntryId, int SurvivingEntryId)> pairs)
     {
-        var pairList = pairs?.ToList() ?? new List<(int, int)>();
+        var pairList = pairs?.Distinct().ToList() ?? new List<(int, int)>();
         if (pairList.Count == 0)
             return Result<string>.Fail("No duplicate DsmEntry pairs provided.");
 
-        var duplicateIds = pairList.Select(p => p.DuplicateEntryId).Distinct().ToList();
+        if (pairList.Any(p => p.DuplicateEntryId <= 0 || p.SurvivingEntryId <= 0 || p.DuplicateEntryId == p.SurvivingEntryId))
+            return Result<string>.Fail("Invalid duplicate/surviving DsmEntry pair provided.");
 
+        var capabilityCheck = _serviceProvider.GetService<IComputerCapabilityService>()
+            ?.EnsureCanModifyOperationalData("Batch delete duplicate DSM entries");
+        if (capabilityCheck != null && !capabilityCheck.Success)
+            return Result<string>.Fail(capabilityCheck.Error);
+
+        var duplicateIds = pairList.Select(p => p.DuplicateEntryId).Distinct().ToHashSet();
+        var allIds = duplicateIds.Concat(pairList.Select(p => p.SurvivingEntryId)).Distinct().ToList();
+
+        IAsyncDisposable? saveScope = null;
         try
         {
+            var coordinator = _serviceProvider.GetService<ISyncSaveCoordinator>();
+            if (coordinator != null)
+                saveScope = await coordinator.BeginSaveScopeAsync(default, preemptInFlightSyncHttp: true);
+
             using var scope = _serviceProvider.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<DbContext>();
 
-            var duplicates = await db.Set<DsmEntry>()
-                .Include(e => e.NozzleReadings)
-                .Include(e => e.PaymentCollection)
-                .Include(e => e.DebitEntries)
-                .Include(e => e.TestingEntries)
-                .Include(e => e.Expenses)
-                .Include(e => e.CashDenominations)
-                .Include(e => e.PersonalDebtors)
-                .Where(e => duplicateIds.Contains(e.DsmEntryId))
-                .ToListAsync();
-
+            var loaded = await LoadDsmEntriesWithAllChildrenAsync(db, allIds);
+            var duplicates = duplicateIds.Where(loaded.ContainsKey).Select(id => loaded[id]).ToList();
             if (duplicates.Count == 0)
                 return Result<string>.Fail("None of the specified duplicate DsmEntries were found.");
+
+            var resolvedPairs = new List<(DsmEntry Duplicate, DsmEntry Surviving)>();
+            foreach (var pair in pairList)
+            {
+                if (!loaded.TryGetValue(pair.DuplicateEntryId, out var dup))
+                    return Result<string>.Fail($"DsmEntry {pair.DuplicateEntryId} not found.");
+                if (!loaded.TryGetValue(pair.SurvivingEntryId, out var surv))
+                    return Result<string>.Fail($"Surviving DsmEntry {pair.SurvivingEntryId} not found.");
+                resolvedPairs.Add((dup, surv));
+            }
+
+            var validationError = await ValidateDuplicateDsmPairSafetyAsync(db, resolvedPairs, duplicateIds);
+            if (validationError != null)
+                return Result<string>.Fail(validationError);
 
             await using var transaction = await db.Database.BeginTransactionAsync();
             try
@@ -182,45 +151,11 @@ public class DuplicateResolutionService
                 int childCount = 0;
                 foreach (var duplicate in duplicates)
                 {
-                    if (duplicate.NozzleReadings?.Count > 0)
-                    {
-                        db.Set<NozzleReading>().RemoveRange(duplicate.NozzleReadings);
-                        childCount += duplicate.NozzleReadings.Count;
-                    }
-                    if (duplicate.DebitEntries?.Count > 0)
-                    {
-                        db.Set<DebitEntry>().RemoveRange(duplicate.DebitEntries);
-                        childCount += duplicate.DebitEntries.Count;
-                    }
-                    if (duplicate.TestingEntries?.Count > 0)
-                    {
-                        db.Set<TestingEntry>().RemoveRange(duplicate.TestingEntries);
-                        childCount += duplicate.TestingEntries.Count;
-                    }
-                    if (duplicate.Expenses?.Count > 0)
-                    {
-                        db.Set<Expense>().RemoveRange(duplicate.Expenses);
-                        childCount += duplicate.Expenses.Count;
-                    }
-                    if (duplicate.CashDenominations?.Count > 0)
-                    {
-                        db.Set<CashDenomination>().RemoveRange(duplicate.CashDenominations);
-                        childCount += duplicate.CashDenominations.Count;
-                    }
-                    if (duplicate.PersonalDebtors?.Count > 0)
-                    {
-                        db.Set<DsmPersonalDebtor>().RemoveRange(duplicate.PersonalDebtors);
-                        childCount += duplicate.PersonalDebtors.Count;
-                    }
-                    if (duplicate.PaymentCollection != null)
-                    {
-                        db.Set<PaymentCollection>().Remove(duplicate.PaymentCollection);
-                        childCount++;
-                    }
-                    db.Set<DsmEntry>().Remove(duplicate);
+                    childCount += RemoveDsmEntryAndChildren(db, duplicate);
                 }
 
                 await db.SaveChangesAsync();
+                await CleanupDsmDeletedMappingsAsync(db, duplicates);
                 await transaction.CommitAsync();
 
                 var msg = $"Successfully deleted {duplicates.Count} duplicate DsmEntries and {childCount} child rows.";
@@ -238,6 +173,11 @@ public class DuplicateResolutionService
         {
             _logger.Error(ex, "Failed to batch delete duplicate DsmEntries");
             return Result<string>.Fail($"Batch delete failed: {ex.Message}");
+        }
+        finally
+        {
+            if (saveScope != null)
+                await saveScope.DisposeAsync();
         }
     }
 
@@ -800,22 +740,23 @@ public class DuplicateResolutionService
         if (idList.Count == 0)
             return Result<string>.Fail("No valid DSM Entry IDs provided.");
 
+        var capabilityCheck = _serviceProvider.GetService<IComputerCapabilityService>()
+            ?.EnsureCanModifyOperationalData("Delete DSM entry");
+        if (capabilityCheck != null && !capabilityCheck.Success)
+            return Result<string>.Fail(capabilityCheck.Error);
+
+        IAsyncDisposable? saveScope = null;
         try
         {
+            var coordinator = _serviceProvider.GetService<ISyncSaveCoordinator>();
+            if (coordinator != null)
+                saveScope = await coordinator.BeginSaveScopeAsync(default, preemptInFlightSyncHttp: true);
+
             using var scope = _serviceProvider.CreateScope();
             var db = scope.ServiceProvider.GetRequiredService<DbContext>();
 
-            var entries = await db.Set<DsmEntry>()
-                .Include(e => e.NozzleReadings)
-                .Include(e => e.PaymentCollection)
-                .Include(e => e.DebitEntries)
-                .Include(e => e.TestingEntries)
-                .Include(e => e.Expenses)
-                .Include(e => e.CashDenominations)
-                .Include(e => e.PersonalDebtors)
-                .Include(e => e.KhandharePetroleumEntries)
-                .Where(e => idList.Contains(e.DsmEntryId))
-                .ToListAsync();
+            var loaded = await LoadDsmEntriesWithAllChildrenAsync(db, idList);
+            var entries = idList.Where(loaded.ContainsKey).Select(id => loaded[id]).ToList();
 
             if (entries.Count == 0)
                 return Result<string>.Fail($"DsmEntry record(s) [{string.Join(", ", idList)}] not found in database.");
@@ -828,58 +769,11 @@ public class DuplicateResolutionService
 
                 foreach (var entry in entries)
                 {
-                    if (entry.NozzleReadings?.Count > 0)
-                    {
-                        db.Set<NozzleReading>().RemoveRange(entry.NozzleReadings);
-                        childCount += entry.NozzleReadings.Count;
-                    }
-
-                    if (entry.DebitEntries?.Count > 0)
-                    {
-                        db.Set<DebitEntry>().RemoveRange(entry.DebitEntries);
-                        childCount += entry.DebitEntries.Count;
-                    }
-
-                    if (entry.TestingEntries?.Count > 0)
-                    {
-                        db.Set<TestingEntry>().RemoveRange(entry.TestingEntries);
-                        childCount += entry.TestingEntries.Count;
-                    }
-
-                    if (entry.Expenses?.Count > 0)
-                    {
-                        db.Set<Expense>().RemoveRange(entry.Expenses);
-                        childCount += entry.Expenses.Count;
-                    }
-
-                    if (entry.CashDenominations?.Count > 0)
-                    {
-                        db.Set<CashDenomination>().RemoveRange(entry.CashDenominations);
-                        childCount += entry.CashDenominations.Count;
-                    }
-
-                    if (entry.PersonalDebtors?.Count > 0)
-                    {
-                        db.Set<DsmPersonalDebtor>().RemoveRange(entry.PersonalDebtors);
-                        childCount += entry.PersonalDebtors.Count;
-                    }
-
-                    if (entry.KhandharePetroleumEntries?.Count > 0)
-                    {
-                        db.Set<KhandharePetroleumEntry>().RemoveRange(entry.KhandharePetroleumEntries);
-                        childCount += entry.KhandharePetroleumEntries.Count;
-                    }
-
-                    if (entry.PaymentCollection != null)
-                    {
-                        db.Set<PaymentCollection>().Remove(entry.PaymentCollection);
-                        childCount++;
-                    }
-
-                    db.Set<DsmEntry>().Remove(entry);
+                    childCount += RemoveDsmEntryAndChildren(db, entry);
                 }
 
                 await db.SaveChangesAsync();
+                await CleanupDsmDeletedMappingsAsync(db, entries);
                 await transaction.CommitAsync();
 
                 var first = entries.First();
@@ -898,6 +792,11 @@ public class DuplicateResolutionService
         {
             _logger.Error(ex, "Failed to delete DsmEntry ids [{Ids}]", string.Join(", ", idList));
             return Result<string>.Fail($"Delete failed: {ex.Message}");
+        }
+        finally
+        {
+            if (saveScope != null)
+                await saveScope.DisposeAsync();
         }
     }
 
@@ -1016,6 +915,190 @@ public class DuplicateResolutionService
             _logger.Error(ex, "Failed to repair DsmEntry ids [{Ids}]", string.Join(", ", idList));
             return Result<string>.Fail($"Repair failed: {ex.Message}");
         }
+    }
+
+    private static async Task<Dictionary<int, DsmEntry>> LoadDsmEntriesWithAllChildrenAsync(
+        DbContext db,
+        IReadOnlyCollection<int> ids)
+    {
+        var entries = await db.Set<DsmEntry>()
+            .Include(e => e.Shift)
+            .Include(e => e.NozzleReadings)
+            .Include(e => e.PaymentCollection)
+                .ThenInclude(p => p!.Items)
+            .Include(e => e.DebitEntries)
+            .Include(e => e.TestingEntries)
+            .Include(e => e.Expenses)
+            .Include(e => e.CashDenominations)
+            .Include(e => e.PersonalDebtors)
+            .Include(e => e.KhandharePetroleumEntries)
+            .Include(e => e.QrPayments)
+            .Where(e => ids.Contains(e.DsmEntryId))
+            .ToListAsync();
+
+        return entries.ToDictionary(e => e.DsmEntryId);
+    }
+
+    private static async Task<string?> ValidateDuplicateDsmPairSafetyAsync(
+        DbContext db,
+        IReadOnlyCollection<(DsmEntry Duplicate, DsmEntry Surviving)> pairs,
+        IReadOnlySet<int> deletingIds)
+    {
+        var auditedEntryIds = await DuplicateDataInspectionService.LoadAuditedDsmEntryIdsAsync(db);
+        var duplicateIds = deletingIds.ToList();
+
+        var externalSlaves = await db.Set<DsmEntry>()
+            .AsNoTracking()
+            .Where(e => e.ReconciledToPumpId.HasValue
+                && duplicateIds.Contains(e.ReconciledToPumpId.Value)
+                && !deletingIds.Contains(e.DsmEntryId))
+            .Select(e => new { e.DsmEntryId, e.ReconciledToPumpId })
+            .ToListAsync();
+        if (externalSlaves.Count > 0)
+        {
+            var firstSlave = externalSlaves[0];
+            return $"Safety violation: DsmEntry #{firstSlave.ReconciledToPumpId} has linked slave DsmEntry #{firstSlave.DsmEntryId}. Resolve or re-link the slave entry before deleting.";
+        }
+
+        var lockedDates = await db.Set<DayLock>()
+            .AsNoTracking()
+            .Where(l => l.IsLocked)
+            .Select(l => l.LockDate.Date)
+            .ToListAsync();
+        var lockedDateSet = lockedDates.ToHashSet();
+
+        foreach (var (duplicate, surviving) in pairs)
+        {
+            if (duplicate.Shift?.IsLocked == true ||
+                (duplicate.Shift != null && lockedDateSet.Contains(duplicate.Shift.ShiftDate.Date)))
+            {
+                return $"Safety violation: DsmEntry #{duplicate.DsmEntryId} belongs to a locked shift/day and cannot be deleted.";
+            }
+
+            if (!duplicate.ReconciledToPumpId.HasValue && surviving.ReconciledToPumpId.HasValue)
+            {
+                return $"Safety violation: cannot delete primary entry #{duplicate.DsmEntryId} in favor of connected slave entry #{surviving.DsmEntryId}.";
+            }
+
+            if (auditedEntryIds.Contains(duplicate.DsmEntryId))
+            {
+                return $"Safety violation: DsmEntry #{duplicate.DsmEntryId} is linked to an approval audit record and cannot be auto-deleted.";
+            }
+
+            var dupPersonalDebtorIds = duplicate.PersonalDebtors?.Select(pd => pd.Id).ToList() ?? new List<int>();
+            if (dupPersonalDebtorIds.Count > 0 &&
+                await db.Set<DsmPersonalDebtorRepayment>().AsNoTracking().AnyAsync(r => dupPersonalDebtorIds.Contains(r.DsmPersonalDebtorId)))
+            {
+                return $"Safety violation: DsmEntry #{duplicate.DsmEntryId} has personal debtor repayment records and requires manual review.";
+            }
+
+            var entryTag = $"[Entry:{duplicate.DsmEntryId}:";
+            var baseTag = $"[Entry:{duplicate.DsmEntryId}]";
+            bool hasCreditorRepayment = await db.Set<CreditorRepayment>()
+                .AsNoTracking()
+                .AnyAsync(r => r.ChequeNo != null && (r.ChequeNo.Contains(entryTag) || r.ChequeNo.Contains(baseTag)));
+            if (hasCreditorRepayment)
+            {
+                return $"Safety violation: DsmEntry #{duplicate.DsmEntryId} is referenced by creditor repayment records and requires manual review.";
+            }
+
+            bool dupHasPayment = DuplicateDataInspectionService.HasNonEmptyPayment(duplicate);
+            bool survHasPayment = DuplicateDataInspectionService.HasNonEmptyPayment(surviving);
+            if (dupHasPayment && !survHasPayment)
+            {
+                return $"Safety violation: entry #{duplicate.DsmEntryId} contains collection/payment data (₹{duplicate.TotalCollection:N2}) while surviving entry #{surviving.DsmEntryId} does not.";
+            }
+
+            int dupNozzles = duplicate.NozzleReadings?.Count ?? 0;
+            int survNozzles = surviving.NozzleReadings?.Count ?? 0;
+            if (dupNozzles > 0 && survNozzles == 0)
+            {
+                return $"Safety violation: entry #{duplicate.DsmEntryId} contains {dupNozzles} nozzle reading(s) while surviving entry #{surviving.DsmEntryId} has none.";
+            }
+
+            if (dupHasPayment && survHasPayment && dupNozzles > 0 && survNozzles > 0 &&
+                !DuplicateDataInspectionService.IsIdenticalNozzleReadings(new List<DsmEntry> { surviving, duplicate }))
+            {
+                return $"Safety violation: both #{surviving.DsmEntryId} and #{duplicate.DsmEntryId} have non-empty collections and distinct nozzle readings. Manual review is required.";
+            }
+        }
+
+        return null;
+    }
+
+    private static int RemoveDsmEntryAndChildren(DbContext db, DsmEntry entry)
+    {
+        int childCount = 0;
+
+        if (entry.NozzleReadings?.Count > 0)
+        {
+            db.Set<NozzleReading>().RemoveRange(entry.NozzleReadings);
+            childCount += entry.NozzleReadings.Count;
+        }
+        if (entry.DebitEntries?.Count > 0)
+        {
+            db.Set<DebitEntry>().RemoveRange(entry.DebitEntries);
+            childCount += entry.DebitEntries.Count;
+        }
+        if (entry.TestingEntries?.Count > 0)
+        {
+            db.Set<TestingEntry>().RemoveRange(entry.TestingEntries);
+            childCount += entry.TestingEntries.Count;
+        }
+        if (entry.Expenses?.Count > 0)
+        {
+            db.Set<Expense>().RemoveRange(entry.Expenses);
+            childCount += entry.Expenses.Count;
+        }
+        if (entry.CashDenominations?.Count > 0)
+        {
+            db.Set<CashDenomination>().RemoveRange(entry.CashDenominations);
+            childCount += entry.CashDenominations.Count;
+        }
+        if (entry.PersonalDebtors?.Count > 0)
+        {
+            db.Set<DsmPersonalDebtor>().RemoveRange(entry.PersonalDebtors);
+            childCount += entry.PersonalDebtors.Count;
+        }
+        if (entry.KhandharePetroleumEntries?.Count > 0)
+        {
+            db.Set<KhandharePetroleumEntry>().RemoveRange(entry.KhandharePetroleumEntries);
+            childCount += entry.KhandharePetroleumEntries.Count;
+        }
+        if (entry.QrPayments?.Count > 0)
+        {
+            db.Set<DsmQrPaymentEntry>().RemoveRange(entry.QrPayments);
+            childCount += entry.QrPayments.Count;
+        }
+        if (entry.PaymentCollection != null)
+        {
+            if (entry.PaymentCollection.Items?.Count > 0)
+            {
+                db.Set<PaymentCollectionItem>().RemoveRange(entry.PaymentCollection.Items);
+                childCount += entry.PaymentCollection.Items.Count;
+            }
+            db.Set<PaymentCollection>().Remove(entry.PaymentCollection);
+            childCount++;
+        }
+
+        db.Set<DsmEntry>().Remove(entry);
+        return childCount;
+    }
+
+    private static async Task CleanupDsmDeletedMappingsAsync(DbContext db, IReadOnlyCollection<DsmEntry> entries)
+    {
+        if (entries.Count == 0)
+            return;
+
+        await CleanupStationScopedMappingsAsync(db, "DsmEntries", entries.Select(e => e.DsmEntryId).ToList());
+        await CleanupStationScopedMappingsAsync(db, "NozzleReadings", entries.SelectMany(e => e.NozzleReadings ?? Enumerable.Empty<NozzleReading>()).Select(x => x.NozzleReadingId).ToList());
+        await CleanupStationScopedMappingsAsync(db, "PaymentCollections", entries.Where(e => e.PaymentCollection != null).Select(e => e.PaymentCollection!.PaymentId).ToList());
+        await CleanupStationScopedMappingsAsync(db, "DebitEntries", entries.SelectMany(e => e.DebitEntries ?? Enumerable.Empty<DebitEntry>()).Select(x => x.DebitId).ToList());
+        await CleanupStationScopedMappingsAsync(db, "TestingEntries", entries.SelectMany(e => e.TestingEntries ?? Enumerable.Empty<TestingEntry>()).Select(x => x.TestingId).ToList());
+        await CleanupStationScopedMappingsAsync(db, "Expenses", entries.SelectMany(e => e.Expenses ?? Enumerable.Empty<Expense>()).Select(x => x.ExpenseId).ToList());
+        await CleanupStationScopedMappingsAsync(db, "CashDenominations", entries.SelectMany(e => e.CashDenominations ?? Enumerable.Empty<CashDenomination>()).Select(x => x.CashDenomId).ToList());
+        await CleanupStationScopedMappingsAsync(db, "DsmPersonalDebtors", entries.SelectMany(e => e.PersonalDebtors ?? Enumerable.Empty<DsmPersonalDebtor>()).Select(x => x.Id).ToList());
+        await CleanupStationScopedMappingsAsync(db, "KhandharePetroleumEntries", entries.SelectMany(e => e.KhandharePetroleumEntries ?? Enumerable.Empty<KhandharePetroleumEntry>()).Select(x => x.Id).ToList());
     }
 
     private static async Task CleanupStationScopedMappingsAsync(

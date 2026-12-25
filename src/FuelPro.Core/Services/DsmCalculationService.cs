@@ -23,12 +23,18 @@ public class DsmCalculationService : IDsmCalculationService
             var totalExpenses = dsm.Expenses.Sum(x => x.Amount);
             var reduction = dsm.PaymentCollection.CollectionReduction;
 
-            // Canonical Option B: Testing is excluded from TotalCollection.
+            // Canonical Option B (Legacy): Testing is excluded from TotalCollection.
             // CollectionReduction is deducted exactly once from the canonical total collections.
             // SettledDebtorRepayments are DSM-collected debtor repayments whose funds already reside inside payment collections
-            // (so they must neither reduce the payment-method amount nor be added again to TotalCollection).
-            var totalCollection = totalInDirect + totalCreditors + totalExpenses - reduction;
-            var salesLiability = netGrossSales + dsm.ProductSales;
+            // in legacy mode, whereas in Unified DSM mode they are added directly to TotalCollection once.
+            var baseCollection = totalInDirect + totalCreditors + totalExpenses - reduction;
+            var manualOilDef = dsm.IncludeSettledDebtorRepaymentsInCollection
+                ? (dsm.OilSale + dsm.DefSale)
+                : 0m;
+            var totalCollection = dsm.IncludeSettledDebtorRepaymentsInCollection
+                ? baseCollection + dsm.SettledDebtorRepayments + manualOilDef
+                : baseCollection;
+            var salesLiability = netGrossSales + dsm.ProductSales + manualOilDef;
             var mismatch = totalCollection - (salesLiability + dsm.SettledDebtorRepayments);
 
             return new DsmCalculationResult
@@ -37,6 +43,8 @@ public class DsmCalculationService : IDsmCalculationService
                 TotalTesting = totalTesting,
                 NetGrossSales = netGrossSales,
                 ProductSales = dsm.ProductSales,
+                OilSale = dsm.OilSale,
+                DefSale = dsm.DefSale,
                 SalesLiability = salesLiability,
                 TotalInDirect = totalInDirect,
                 TotalCreditors = totalCreditors,

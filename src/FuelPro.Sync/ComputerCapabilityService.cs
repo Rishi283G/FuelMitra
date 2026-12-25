@@ -119,26 +119,30 @@ public sealed class ComputerCapabilityService : IComputerCapabilityService, IDis
         }
     }
 
+    private bool HasUnrecognizedUserRole =>
+        _authService?.CurrentUser != null && _authService.CurrentUser.ParsedRole == UserRole.Unknown;
+
     public bool IsReadOnlyWorkstation => !IsAuthorizedDevice || IsTertiaryComputer;
 
     public bool CanModifyOperationalData =>
-        !IsReadOnlyWorkstation && !(_authService?.IsOwner ?? false);
+        !IsReadOnlyWorkstation && !HasUnrecognizedUserRole && !(_authService?.IsOwner ?? false);
 
     public bool CanApproveDsmSubmissions =>
-        !IsReadOnlyWorkstation && !(_authService?.IsOwner ?? false);
+        !IsReadOnlyWorkstation && !HasUnrecognizedUserRole && !(_authService?.IsOwner ?? false);
 
     public bool CanManageDsmAccounts =>
         !IsReadOnlyWorkstation &&
         (_authService?.CurrentUser == null || _authService.IsManager || _authService.IsOwner || _authService.IsDeveloper);
 
     public bool CanPushCloudSync =>
-        !IsReadOnlyWorkstation && !(_authService?.IsOwner ?? false);
+        !IsReadOnlyWorkstation && !HasUnrecognizedUserRole && !(_authService?.IsOwner ?? false);
 
     public bool CanManagePairing =>
-        IsAuthorizedDevice && IsPrimaryComputer && !(_authService?.IsOwner ?? false);
+        IsAuthorizedDevice && IsPrimaryComputer && !HasUnrecognizedUserRole && !(_authService?.IsOwner ?? false);
 
     public bool CanManageStationDevices =>
-        IsAuthorizedDevice && ((_authService?.IsDeveloper ?? false) || (IsPrimaryComputer && !(_authService?.IsOwner ?? false)));
+        IsAuthorizedDevice && !HasUnrecognizedUserRole &&
+        ((_authService?.IsDeveloper ?? false) || (IsPrimaryComputer && !(_authService?.IsOwner ?? false)));
 
     public string CapabilityBannerMessage
     {

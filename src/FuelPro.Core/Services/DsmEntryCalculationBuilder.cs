@@ -59,7 +59,10 @@ public sealed class DsmCalculationInputs
     public string? CollectionReductionRemark { get; init; }
 
     public decimal ProductSales { get; init; }
+    public decimal OilSale { get; init; }
+    public decimal DefSale { get; init; }
     public decimal SettledDebtorRepayments { get; init; }
+    public bool IncludeSettledDebtorRepaymentsInCollection { get; init; }
 }
 
 public static class DsmEntryCalculationBuilder
@@ -108,7 +111,10 @@ public static class DsmEntryCalculationBuilder
             Expenses = input.Expenses,
             TestingEntries = input.TestingEntries,
             ProductSales = input.ProductSales,
-            SettledDebtorRepayments = input.SettledDebtorRepayments
+            OilSale = input.OilSale,
+            DefSale = input.DefSale,
+            SettledDebtorRepayments = input.SettledDebtorRepayments,
+            IncludeSettledDebtorRepaymentsInCollection = input.IncludeSettledDebtorRepaymentsInCollection
         };
     }
 
@@ -205,7 +211,10 @@ public static class DsmEntryCalculationBuilder
         List<DsmQrPaymentEntry>? qrFallback = null,
         decimal productSales = 0m,
         decimal settledDebtorRepayments = 0m,
-        IReadOnlyDictionary<int, int>? dbNozzleToPump = null)
+        IReadOnlyDictionary<int, int>? dbNozzleToPump = null,
+        decimal? oilSale = null,
+        decimal? defSale = null,
+        bool includeSettledDebtorRepaymentsInCollection = false)
     {
         var primary = group.First();
 
@@ -398,10 +407,43 @@ public static class DsmEntryCalculationBuilder
             CollectionReduction = (decimal)(effectivePayment?.CollectionReduction ?? 0),
             CollectionReductionRemark = effectivePayment?.CollectionReductionRemark,
             ProductSales = productSales,
-            SettledDebtorRepayments = settledDebtorRepayments
+            OilSale = oilSale ?? primary.OilSale,
+            DefSale = defSale ?? primary.DefSale,
+            SettledDebtorRepayments = settledDebtorRepayments,
+            IncludeSettledDebtorRepaymentsInCollection = includeSettledDebtorRepaymentsInCollection
         };
 
         return BuildDto(inputs);
+    }
+
+    /// <summary>
+    /// Resolves whether a DSM entry or submission uses Unified daily calculation rules
+    /// (adding settled debtor repayments and manual Oil/DEF totals into TotalCollection).
+    /// Historical single-pump entries remain legacy-scoped even when the global toggle is enabled.
+    /// </summary>
+    public static bool ResolveIsUnifiedCalculation(
+        bool unifiedToggleEnabled,
+        string? dsmName,
+        int primaryPumpId,
+        IReadOnlyCollection<int>? connectedPumpIds,
+        DateTime? shiftDate)
+    {
+        if (!unifiedToggleEnabled)
+            return false;
+
+        if (string.Equals((dsmName ?? string.Empty).Trim(), "Unified", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        var configuredPumps = PumpConfiguration.GetPumpDisplayItems(shiftDate ?? DateTime.Today)
+            .Select(p => p.PumpId)
+            .Distinct()
+            .ToList();
+        if (configuredPumps.Count == 0)
+            return false;
+
+        var entryPumps = new HashSet<int>(connectedPumpIds ?? Array.Empty<int>());
+        if (primaryPumpId > 0) entryPumps.Add(primaryPumpId);
+        return configuredPumps.All(id => entryPumps.Contains(id));
     }
 
     private static List<T> CollectDistinct<T>(IEnumerable<T> source, Func<T, int> idSelector)

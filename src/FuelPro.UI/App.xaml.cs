@@ -684,6 +684,8 @@ public partial class App : Application
         // Phase 3 additions: DsmEntry Start/End times
         EnsureColumnExists(connection, "DsmEntries", "StartTime", "ALTER TABLE DsmEntries ADD COLUMN StartTime TEXT NULL;");
         EnsureColumnExists(connection, "DsmEntries", "EndTime", "ALTER TABLE DsmEntries ADD COLUMN EndTime TEXT NULL;");
+        EnsureColumnExists(connection, "DsmEntries", "OilSale", "ALTER TABLE DsmEntries ADD COLUMN OilSale TEXT NOT NULL DEFAULT '0';");
+        EnsureColumnExists(connection, "DsmEntries", "DefSale", "ALTER TABLE DsmEntries ADD COLUMN DefSale TEXT NOT NULL DEFAULT '0';");
 
         // DsmProfiles Pending Advance tracking columns
         EnsureColumnExists(connection, "DsmProfiles", "PendingAdvance", "ALTER TABLE DsmProfiles ADD COLUMN PendingAdvance REAL NOT NULL DEFAULT 0.0;");
@@ -1646,6 +1648,8 @@ public partial class App : Application
             return cfg;
         });
         services.AddSingleton<IComputerCapabilityService, FuelPro.Sync.ComputerCapabilityService>();
+        services.AddSingleton<FuelPro.Sync.IStationLicenseProofProvider>(sp =>
+            new AppStationLicenseProofProvider(sp.GetRequiredService<Rashtra.Licensing.LicenseManager>()));
         services.AddSingleton<FuelPro.Sync.StationPairingService>();
         services.AddSingleton<FuelPro.Sync.SyncEngine>();
         services.AddSingleton<ISyncSaveCoordinator>(sp => sp.GetRequiredService<FuelPro.Sync.SyncEngine>());
@@ -1708,6 +1712,36 @@ public partial class App : Application
         // Licensing
         services.AddSingleton(new Rashtra.Licensing.LicenseManager("PSC", "PyroSyncMax"));
         services.AddTransient<ActivationViewModel>();
+    }
+
+    private sealed class AppStationLicenseProofProvider : FuelPro.Sync.IStationLicenseProofProvider
+    {
+        private readonly Rashtra.Licensing.LicenseManager _licenseManager;
+
+        public AppStationLicenseProofProvider(Rashtra.Licensing.LicenseManager licenseManager)
+        {
+            _licenseManager = licenseManager;
+        }
+
+        public FuelPro.Sync.StationLicenseProof? GetValidLicenseProof()
+        {
+            try
+            {
+                var res = _licenseManager.ValidateLicense();
+                if (!res.IsValid || res.License == null || string.IsNullOrWhiteSpace(res.License.LicenseKey))
+                    return null;
+
+                return new FuelPro.Sync.StationLicenseProof(
+                    res.License.CustomerName ?? string.Empty,
+                    res.License.DeviceId ?? string.Empty,
+                    res.License.LicenseKey,
+                    _licenseManager.ProductCode ?? "PSC");
+            }
+            catch
+            {
+                return null;
+            }
+        }
     }
 
     protected override void OnExit(ExitEventArgs e)

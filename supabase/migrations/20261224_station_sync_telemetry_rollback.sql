@@ -1,0 +1,9 @@
+-- Rollback script for 20261224_station_sync_telemetry.sql
+-- STATUS: MANUAL ROLLBACK ONLY — DO NOT EXECUTE WITHOUT APPROVAL.
+
+DROP FUNCTION IF EXISTS public.get_station_sync_telemetry_summary(TEXT, INT, INT);
+DROP FUNCTION IF EXISTS public.upsert_station_sync_telemetry(
+    TEXT, TEXT, TEXT, TEXT, TIMESTAMPTZ, TIMESTAMPTZ, TIMESTAMPTZ, TIMESTAMPTZ, INT, INT, TEXT, TEXT, TIMESTAMPTZ
+);
+DROP FUNCTION IF EXISTS public.compute_station_sync_status(TIMESTAMPTZ, TIMESTAMPTZ, TIMESTAMPTZ, TIMESTAMPTZ, INT, INT);
+DROP TABLE IF EXISTS public.station_sync_telemetry;

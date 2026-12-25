@@ -11,6 +11,7 @@
         <converters:BoolToVisibilityConverter x:Key="BoolVisConv"/>
         <converters:DenomAmountConverter x:Key="DenomAmountConv"/>
         <converters:StringToVisibilityConverter x:Key="StringToVis"/>
+        <converters:BindingProxy x:Key="VmProxy" Data="{Binding}"/>
     </UserControl.Resources>
 
     <ScrollViewer VerticalScrollBarVisibility="Auto" Padding="32,24">
@@ -38,21 +39,25 @@
                                 materialDesign:HintAssist.Hint="Date" materialDesign:HintAssist.IsFloating="True"
                                 Style="{StaticResource MaterialDesignOutlinedDatePicker}"/>
                     <ComboBox Grid.Row="0" Grid.Column="1" ItemsSource="{Binding ShiftOptions}" SelectedItem="{Binding SelectedShift}"
+                              Visibility="{Binding IsShiftSelectorVisible, Converter={StaticResource BoolVisConv}}"
                               Margin="0,0,12,0"
                               materialDesign:HintAssist.Hint="Shift" materialDesign:HintAssist.IsFloating="True"
                               Style="{StaticResource MaterialDesignOutlinedComboBox}"/>
                     <ComboBox Grid.Row="0" Grid.Column="2" ItemsSource="{Binding DsmOptions}" IsEditable="True" Text="{Binding DsmName, UpdateSourceTrigger=PropertyChanged}" Margin="0,0,12,0"
+                              Visibility="{Binding IsPumpSelectorVisible, Converter={StaticResource BoolVisConv}}"
                               DropDownOpened="DsmComboBox_DropDownOpened"
                               materialDesign:HintAssist.Hint="DSM Name" materialDesign:HintAssist.IsFloating="True"
                               Style="{StaticResource MaterialDesignOutlinedComboBox}"/>
                     <ComboBox Grid.Row="0" Grid.Column="3" ItemsSource="{Binding PumpOptions}" SelectedItem="{Binding SelectedPump}"
                               DisplayMemberPath="DisplayText"
+                              Visibility="{Binding IsPumpSelectorVisible, Converter={StaticResource BoolVisConv}}"
                               Margin="0,0,12,0"
                               materialDesign:HintAssist.Hint="Pump" materialDesign:HintAssist.IsFloating="True"
                               Style="{StaticResource MaterialDesignOutlinedComboBox}" MinWidth="200"/>
                     <ComboBox x:Name="ConnectPumpComboBox" Grid.Row="0" Grid.Column="4"
                               ItemsSource="{Binding ConnectablePumpOptions}" SelectedItem="{Binding SelectedConnectedPump}"
                               DisplayMemberPath="DisplayText"
+                              Visibility="{Binding IsPumpSelectorVisible, Converter={StaticResource BoolVisConv}}"
                               materialDesign:HintAssist.Hint="Connect Pump (Optional — click again to detach)" materialDesign:HintAssist.IsFloating="True"
                               Style="{StaticResource MaterialDesignOutlinedComboBox}" MinWidth="220">
                         <ComboBox.ItemContainerStyle>
@@ -61,6 +66,14 @@
                             </Style>
                         </ComboBox.ItemContainerStyle>
                     </ComboBox>
+                    <Border Grid.Row="0" Grid.Column="1" Grid.ColumnSpan="4"
+                            Visibility="{Binding IsUnifiedModeActive, Converter={StaticResource BoolVisConv}}"
+                            Background="#E8F5E9" BorderBrush="#81C784" BorderThickness="1" CornerRadius="8" Padding="14,8" VerticalAlignment="Center">
+                        <StackPanel>
+                            <TextBlock Text="All Pumps (Unified Mode)" FontSize="13" FontWeight="Bold" Foreground="#1B5E20"/>
+                            <TextBlock Text="{Binding UnifiedPumpsSummaryText}" FontSize="12" Foreground="#2E7D32" Margin="0,2,0,0"/>
+                        </StackPanel>
+                    </Border>
                 </Grid>
             </materialDesign:Card>
 
@@ -99,12 +112,13 @@
                               ItemsSource="{Binding NozzleReadings}" AutoGenerateColumns="False"
                               CanUserAddRows="False" CanUserDeleteRows="False"
                               HeadersVisibility="Column" GridLinesVisibility="Horizontal"
+                              HorizontalScrollBarVisibility="Disabled"
                               KeyboardNavigation.TabNavigation="Continue"
                               PreviewMouseWheel="DataGrid_PreviewMouseWheel"
                               PreviewKeyDown="NozzleReadingsDataGrid_PreviewKeyDown"
                               PreviewMouseLeftButtonDown="NozzleReadingsDataGrid_PreviewMouseLeftButtonDown"
-                              materialDesign:DataGridAssist.CellPadding="12 8"
-                              materialDesign:DataGridAssist.ColumnHeaderPadding="12 8">
+                              materialDesign:DataGridAssist.CellPadding="8 8"
+                              materialDesign:DataGridAssist.ColumnHeaderPadding="8 8">
                         <DataGrid.CellStyle>
                             <Style TargetType="DataGridCell" BasedOn="{StaticResource {x:Type DataGridCell}}">
                                 <Setter Property="IsTabStop" Value="False"/>
@@ -112,13 +126,15 @@
                             </Style>
                         </DataGrid.CellStyle>
                         <DataGrid.Columns>
-                            <DataGridTextColumn Header="Pump" Binding="{Binding PumpLabel}" IsReadOnly="True" Width="85"/>
-                            <DataGridTextColumn Header="Nozzle" Binding="{Binding NozzleNumber}" IsReadOnly="True" Width="80"/>
-                            <DataGridTextColumn Header="Fuel Type" Binding="{Binding FuelType}" IsReadOnly="True" Width="90"/>
-                            <DataGridTemplateColumn Header="Opening Reading" Width="210">
+                            <DataGridTextColumn Header="Pump" Binding="{Binding PumpLabel}" IsReadOnly="True" Width="70"/>
+                            <DataGridTextColumn Header="Nozzle" Binding="{Binding NozzleNumber}" IsReadOnly="True" Width="60"/>
+                            <DataGridTextColumn Header="Fuel Type" Binding="{Binding FuelType}" IsReadOnly="True" Width="75"/>
+                            <DataGridTextColumn Header="Meter" Binding="{Binding MeterLabel}" IsReadOnly="True" Width="75"
+                                                Visibility="{Binding Data.IsUnifiedModeActive, Source={StaticResource VmProxy}, Converter={StaticResource BoolVisConv}}"/>
+                            <DataGridTemplateColumn Header="Opening Reading" Width="1.2*" MinWidth="115">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
-                                        <TextBox Width="140" Text="{Binding OpeningReading, UpdateSourceTrigger=LostFocus, StringFormat=0.00}"
+                                        <TextBox HorizontalAlignment="Stretch" Text="{Binding OpeningReading, UpdateSourceTrigger=LostFocus, StringFormat=0.00}"
                                                  IsReadOnly="{Binding DataContext.IsOpeningReadingReadOnly, RelativeSource={RelativeSource AncestorType=UserControl}}"
                                                  PreviewTextInput="DecimalTextBox_PreviewTextInput"
                                                  DataObject.Pasting="DecimalTextBox_Pasting"
@@ -139,7 +155,7 @@
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
-                            <DataGridTemplateColumn Header="Closing Reading" Width="140">
+                            <DataGridTemplateColumn Header="Closing Reading" Width="1.2*" MinWidth="110">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
                                         <TextBox Text="{Binding ClosingReading, UpdateSourceTrigger=LostFocus, StringFormat=0.00}"
@@ -163,8 +179,33 @@
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
-                            <DataGridTextColumn Header="Sale (L)" Binding="{Binding SaleLitres, StringFormat=F2}" IsReadOnly="True" Width="120"/>
-                            <DataGridTemplateColumn Header="Rate (₹)" Width="100">
+                            <DataGridTemplateColumn Header="Testing (L)" Width="0.85*" MinWidth="80"
+                                                    Visibility="{Binding Data.IsUnifiedModeActive, Source={StaticResource VmProxy}, Converter={StaticResource BoolVisConv}}">
+                                <DataGridTemplateColumn.CellTemplate>
+                                    <DataTemplate>
+                                        <TextBox Text="{Binding TestingLitres, UpdateSourceTrigger=LostFocus, StringFormat=0.00}"
+                                                 IsEnabled="{Binding IsTestingEnabled}"
+                                                 PreviewTextInput="DecimalTextBox_PreviewTextInput"
+                                                 DataObject.Pasting="DecimalTextBox_Pasting"
+                                                 GotKeyboardFocus="DecimalTextBox_GotKeyboardFocus"
+                                                 LostKeyboardFocus="DecimalTextBox_LostKeyboardFocus">
+                                            <TextBox.Style>
+                                                <Style TargetType="TextBox" BasedOn="{StaticResource {x:Type TextBox}}">
+                                                    <Style.Triggers>
+                                                        <DataTrigger Binding="{Binding IsTestingEnabled}" Value="False">
+                                                            <Setter Property="Background" Value="#F5F5F5"/>
+                                                            <Setter Property="Foreground" Value="#9E9E9E"/>
+                                                            <Setter Property="ToolTip" Value="Testing is disabled for this tank."/>
+                                                        </DataTrigger>
+                                                    </Style.Triggers>
+                                                </Style>
+                                            </TextBox.Style>
+                                        </TextBox>
+                                    </DataTemplate>
+                                </DataGridTemplateColumn.CellTemplate>
+                            </DataGridTemplateColumn>
+                            <DataGridTextColumn Header="Sale (L)" Binding="{Binding SaleLitres, StringFormat=F2}" IsReadOnly="True" Width="0.9*" MinWidth="80"/>
+                            <DataGridTemplateColumn Header="Rate (₹)" Width="0.75*" MinWidth="70">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
                                         <TextBox Text="{Binding Rate, Mode=OneWay, StringFormat=F2}"
@@ -177,7 +218,7 @@
                                     </DataTemplate>
                                 </DataGridTemplateColumn.CellTemplate>
                             </DataGridTemplateColumn>
-                            <DataGridTextColumn Header="Amount (₹)" Binding="{Binding Amount, StringFormat=N2}" IsReadOnly="True" Width="140"/>
+                            <DataGridTextColumn Header="Amount (₹)" Binding="{Binding Amount, StringFormat=N2}" IsReadOnly="True" Width="1.1*" MinWidth="95"/>
                         </DataGrid.Columns>
                     </DataGrid>
 
@@ -749,12 +790,15 @@
                                          Visibility="{Binding IsDebtorRepaymentEnabled, Converter={StaticResource BooleanToVisibilityConverter}}">
                         <StackPanel>
                             <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
-                                <TextBlock Text="🤝 Debtor Repayments (Direct to DSM)" FontSize="16" FontWeight="SemiBold"
+                                <TextBlock Text="{Binding DebtorRepaymentSectionTitle}" FontSize="16" FontWeight="SemiBold"
                                            Foreground="{DynamicResource MaterialDesign.Brush.Primary.Light}"/>
                                 <Button Content="+ Add" Margin="16,0,0,0"
                                         Style="{StaticResource MaterialDesignOutlinedButton}"
                                         Command="{Binding AddDebtorRepaymentCommand}" Height="28" FontSize="12"/>
                             </StackPanel>
+                            <TextBlock Text="Enter debtor repayments separately — do not include these amounts in Cash, PhonePe, or Card fields."
+                                       FontSize="11" Foreground="#E65100" Margin="0,0,0,8" TextWrapping="Wrap"
+                                       Visibility="{Binding IsUnifiedModeActive, Converter={StaticResource BoolVisConv}}"/>
                             <ItemsControl ItemsSource="{Binding DebtorRepayments}">
                                 <ItemsControl.ItemTemplate>
                                     <DataTemplate>
@@ -810,7 +854,7 @@
                     <!-- Testing Section -->
                     <materialDesign:Card Padding="20" UniformCornerRadius="12" Margin="0,0,0,12"
                                          materialDesign:ElevationAssist.Elevation="Dp3"
-                                         Visibility="{Binding ShowTesting, Converter={StaticResource BoolVisConv}}">
+                                         Visibility="{Binding ShowBottomTestingSection, Converter={StaticResource BoolVisConv}}">
                         <StackPanel>
                             <TextBlock Text="🧪 Testing" FontSize="16" FontWeight="SemiBold"
                                        Foreground="{DynamicResource MaterialDesign.Brush.Primary.Light}" Margin="0,0,0,8"/>
@@ -1305,12 +1349,105 @@
                             </ItemsControl>
                         </StackPanel>
                     </materialDesign:Card>
+
+                    <!-- Oil Sale & DEF Sale Section (Unified Mode Informational Fields) -->
+                    <materialDesign:Card Padding="20" UniformCornerRadius="12" Margin="0,16,0,0"
+                                         materialDesign:ElevationAssist.Elevation="Dp3"
+                                         Visibility="{Binding IsUnifiedModeActive, Converter={StaticResource BoolVisConv}}">
+                        <StackPanel>
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,12">
+                                <TextBlock Text="🛢️ Oil Sale &amp; DEF Sale" FontSize="16" FontWeight="SemiBold"
+                                           Foreground="{DynamicResource MaterialDesign.Brush.Primary.Light}"/>
+                                <TextBlock Text="  (Included in Consolidated Total &amp; Reconciliation — do not also enter in Cash / PhonePe / Card)"
+                                           FontSize="11" Opacity="0.7" VerticalAlignment="Center" TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <Grid>
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="*"/>
+                                    <ColumnDefinition Width="16"/>
+                                    <ColumnDefinition Width="*"/>
+                                </Grid.ColumnDefinitions>
+                                <TextBox Grid.Column="0"
+                                         Text="{Binding ManualOilSale, UpdateSourceTrigger=LostFocus, TargetNullValue='', StringFormat=F2}"
+                                         materialDesign:HintAssist.Hint="Oil Sale (₹)"
+                                         materialDesign:HintAssist.IsFloating="True"
+                                         Style="{StaticResource MaterialDesignOutlinedTextBox}"
+                                         PreviewTextInput="DecimalTextBox_PreviewTextInput"
+                                         DataObject.Pasting="DecimalTextBox_Pasting"
+                                         GotKeyboardFocus="DecimalTextBox_GotKeyboardFocus"
+                                         LostKeyboardFocus="DecimalTextBox_LostKeyboardFocus"/>
+                                <TextBox Grid.Column="2"
+                                         Text="{Binding ManualDefSale, UpdateSourceTrigger=LostFocus, TargetNullValue='', StringFormat=F2}"
+                                         materialDesign:HintAssist.Hint="DEF Sale (₹)"
+                                         materialDesign:HintAssist.IsFloating="True"
+                                         Style="{StaticResource MaterialDesignOutlinedTextBox}"
+                                         PreviewTextInput="DecimalTextBox_PreviewTextInput"
+                                         DataObject.Pasting="DecimalTextBox_Pasting"
+                                         GotKeyboardFocus="DecimalTextBox_GotKeyboardFocus"
+                                         LostKeyboardFocus="DecimalTextBox_LostKeyboardFocus"/>
+                            </Grid>
+                        </StackPanel>
+                    </materialDesign:Card>
                 </StackPanel>
             </Grid>
 
+            <!-- CONSOLIDATED COLLECTION & RECONCILIATION SUMMARY (Unified Mode) -->
+            <materialDesign:Card Padding="22" UniformCornerRadius="12" Margin="0,0,0,20"
+                                 materialDesign:ElevationAssist.Elevation="Dp3"
+                                 Visibility="{Binding IsUnifiedModeActive, Converter={StaticResource BoolVisConv}}"
+                                 Background="#F1F8E9">
+                <StackPanel>
+                    <StackPanel Orientation="Horizontal" Margin="0,0,0,14">
+                        <TextBlock Text="Consolidated Daily Collections &amp; Reconciliation" FontSize="16" FontWeight="Bold" Foreground="#1B5E20"/>
+                        <TextBlock Text="  —  All pumps and collection channels combined" FontSize="12" Foreground="#388E3C" VerticalAlignment="Center"/>
+                    </StackPanel>
+                    <UniformGrid Columns="6">
+                        <StackPanel HorizontalAlignment="Center">
+                            <TextBlock Text="Net Sales" FontSize="11" Opacity="0.7" HorizontalAlignment="Center"/>
+                            <TextBlock Text="{Binding NetGrossSales, StringFormat='₹{0:N2}'}" FontSize="17" FontWeight="Bold" HorizontalAlignment="Center"/>
+                            <TextBlock Text="{Binding MeterGrossSalesSubtitle}" FontSize="10" Opacity="0.85" HorizontalAlignment="Center"
+                                       Foreground="{DynamicResource MaterialDesign.Brush.Primary.Light}"
+                                       Visibility="{Binding HasTesting, Converter={StaticResource BoolVisConv}}" Margin="0,2,0,0"/>
+                            <TextBlock Text="{Binding EffectiveOilSaleDisplay, StringFormat='Oil Sale: ₹{0:N2}'}" FontSize="10" FontWeight="SemiBold"
+                                       Foreground="#00796B" HorizontalAlignment="Center"
+                                       Visibility="{Binding HasOilSales, Converter={StaticResource BoolVisConv}}" Margin="0,2,0,0"/>
+                            <TextBlock Text="{Binding EffectiveDefSaleDisplay, StringFormat='DEF Sale: ₹{0:N2}'}" FontSize="10" FontWeight="SemiBold"
+                                       Foreground="#00796B" HorizontalAlignment="Center"
+                                       Visibility="{Binding HasDefSales, Converter={StaticResource BoolVisConv}}" Margin="0,1,0,0"/>
+                        </StackPanel>
+                        <StackPanel HorizontalAlignment="Center">
+                            <TextBlock Text="Direct + Cash" FontSize="11" Opacity="0.7" HorizontalAlignment="Center"/>
+                            <TextBlock Text="{Binding TotalPaymentIn, StringFormat='₹{0:N2}'}" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                        </StackPanel>
+                        <StackPanel HorizontalAlignment="Center">
+                            <TextBlock Text="Debtors" FontSize="11" Opacity="0.7" HorizontalAlignment="Center"/>
+                            <TextBlock Text="{Binding TotalDebtors, StringFormat='₹{0:N2}'}" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                        </StackPanel>
+                        <StackPanel HorizontalAlignment="Center">
+                            <TextBlock Text="Expenses &amp; Drawings" FontSize="11" Opacity="0.7" HorizontalAlignment="Center"/>
+                            <TextBlock Text="{Binding TotalExpensesDisplay, StringFormat='₹{0:N2}'}" FontSize="17" FontWeight="SemiBold" HorizontalAlignment="Center"/>
+                        </StackPanel>
+                        <StackPanel HorizontalAlignment="Center">
+                            <TextBlock Text="Consolidated Total" FontSize="11" FontWeight="SemiBold" Foreground="#1B5E20" HorizontalAlignment="Center"/>
+                            <TextBlock Text="{Binding FinalAdjusted, StringFormat='₹{0:N2}'}" FontSize="19" FontWeight="Bold" Foreground="#1B5E20" HorizontalAlignment="Center"/>
+                            <TextBlock Text="{Binding SettledDebtorRepaymentsTotal, StringFormat='Incl. Debtor Repayment: ₹{0:N2}'}" FontSize="10" FontWeight="SemiBold"
+                                       Foreground="#2E7D32" HorizontalAlignment="Center"
+                                       Visibility="{Binding HasSettledDebtorRepayments, Converter={StaticResource BoolVisConv}}" Margin="0,2,0,0"/>
+                        </StackPanel>
+                        <StackPanel HorizontalAlignment="Center">
+                            <TextBlock Text="Mismatch" FontSize="11" Opacity="0.7" HorizontalAlignment="Center"/>
+                            <TextBlock Text="{Binding Difference, StringFormat='₹{0:N2}'}" FontSize="20" FontWeight="Bold"
+                                       Foreground="{Binding Difference, Converter={StaticResource DiffColorConv}}" HorizontalAlignment="Center"
+                                       ToolTip="Mismatch = Consolidated Total - (Net Sales + Oil Sale + DEF Sale + Settled Debtor Repayment)."/>
+                        </StackPanel>
+                    </UniformGrid>
+                </StackPanel>
+            </materialDesign:Card>
+
             <!-- RECONCILIATION -->
             <materialDesign:Card Padding="24" UniformCornerRadius="12" Margin="0,0,0,20"
-                                 materialDesign:ElevationAssist.Elevation="Dp4">
+                                 materialDesign:ElevationAssist.Elevation="Dp4"
+                                 Visibility="{Binding IsClassicReconciliationVisible, Converter={StaticResource BoolVisConv}}">
                 <StackPanel>
                     <TextBlock Text="📊 Reconciliation" FontSize="18" FontWeight="SemiBold"
                                Foreground="{DynamicResource MaterialDesign.Brush.Primary.Light}" Margin="0,0,0,16"/>

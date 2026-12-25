@@ -65,7 +65,7 @@ public class AppFeatureSetting
 
     /// <summary>
     /// Returns the single canonical source of truth for all default application feature definitions.
-    /// Total: 46 features (17 Manager, 15 Owner, 14 Global).
+    /// Total: 48 features (18 Manager, 15 Owner, 15 Global).
     /// </summary>
     public static List<AppFeatureSetting> GetCanonicalDefaults(DateTime? timestamp = null)
     {
@@ -73,7 +73,7 @@ public class AppFeatureSetting
         return new List<AppFeatureSetting>
         {
             // ───────────────────────────────────────────────
-            // MANAGER (ADMIN) FEATURES (17 items)
+            // MANAGER (ADMIN) FEATURES (18 items)
             // ───────────────────────────────────────────────
             new() { FeatureKey = "Admin_DsmEntry", TargetRole = "Manager", DisplayName = "DSM Entry", Category = "Operations", DisplayOrder = 1, IsEnabled = true, Description = "Physical nozzle meter readings, cash/digital remittances, and daily shift entries.", UpdatedAt = now },
             new() { FeatureKey = "Admin_OilDefDailyLog", TargetRole = "Manager", DisplayName = "Oil & DEF Daily Log", Category = "Operations", DisplayOrder = 2, IsEnabled = true, Description = "Daily logs and tracking for Lubricant Oils and DEF sales.", UpdatedAt = now },
@@ -92,6 +92,7 @@ public class AppFeatureSetting
             new() { FeatureKey = "Operations_CrossDsmQr", TargetRole = "Manager", DisplayName = "Cross-DSM QR Payments", Category = "Collections", DisplayOrder = 15, IsEnabled = true, Description = "Allow shift remittances to record QR payments accepted on behalf of other operators.", UpdatedAt = now },
             new() { FeatureKey = "Operations_PersonalLedger", TargetRole = "Manager", DisplayName = "Personal Ledger", Category = "Operations", DisplayOrder = 16, IsEnabled = true, Description = "Station personal drawing ledger and miscellaneous staff advances.", UpdatedAt = now },
             new() { FeatureKey = "Operations_AllowManagerEditOpeningReadings", TargetRole = "Manager", DisplayName = "Allow Manager to Edit Opening Readings", Category = "Operations", DisplayOrder = 17, IsEnabled = false, Description = "Allow Manager users to manually edit nozzle Opening Readings in DSM Entry and Approval Queue; disabled keeps automatic shift continuity locked.", UpdatedAt = now },
+            new() { FeatureKey = "UnifiedDsmEntryEnabled", TargetRole = "Manager", DisplayName = "Unified DSM Entry Mode (All Pumps on One Page)", Category = "Operations", DisplayOrder = 18, IsEnabled = false, Description = "Display all configured pump meters and daily collections on a single DSM Entry page without pump selection. Station-scoped; disabled by default.", UpdatedAt = now },
 
             // ───────────────────────────────────────────────
             // OWNER FEATURES (15 items)
@@ -113,7 +114,7 @@ public class AppFeatureSetting
             new() { FeatureKey = "Owner_Reports", TargetRole = "Owner", DisplayName = "Reports & Analytics", Category = "Reports", DisplayOrder = 15, IsEnabled = true, Description = "Comprehensive print and PDF reporting suite.", UpdatedAt = now },
 
             // ───────────────────────────────────────────────
-            // GLOBAL & WORKFLOW FEATURES (14 items)
+            // GLOBAL & WORKFLOW FEATURES (15 items)
             // ───────────────────────────────────────────────
             new() { FeatureKey = "Integration_DsmPwa", TargetRole = "Global", DisplayName = "DSM PWA Mobile App Integration", Category = "Integrations", DisplayOrder = 1, IsEnabled = true, Description = "Enable mobile PWA nozzle entry and operator shift synchronization via cloud.", UpdatedAt = now },
             new() { FeatureKey = "Collection_UseMorningNight", TargetRole = "Global", DisplayName = "Split Collections into Morning / Night", Category = "Collections", DisplayOrder = 2, IsEnabled = false, Description = "Split collection entry fields into morning/day/night shifts vs combined daily amounts.", UpdatedAt = now },
@@ -128,7 +129,8 @@ public class AppFeatureSetting
             new() { FeatureKey = "Operations_MultiTidTransactions", TargetRole = "Global", DisplayName = "Multiple TID / Itemized Swipes Tracking", Category = "Collections", DisplayOrder = 11, IsEnabled = true, Description = "Track multiple individual card/digital transactions per TID in DSM PWA and Manual Entry.", UpdatedAt = now },
             new() { FeatureKey = "Operations_Cash3", TargetRole = "Global", DisplayName = "Cash 3 (Final Cash) Collection", Category = "Collections", DisplayOrder = 12, IsEnabled = false, Description = "Enable Cash 3 as final cash collection with denominations across DSM Entry, PWA, and prints (Cash 1 = Advance Cash, Cash 2 = Middle Cash, Cash 3 = Final Cash).", UpdatedAt = now },
             new() { FeatureKey = "UI_DebtorManagement_AsNewPage", TargetRole = "Global", DisplayName = "Debtor Management on Dedicated Page (vs Shift Total)", Category = "Navigation", DisplayOrder = 13, IsEnabled = true, Description = "When enabled, Debtor Management appears as a dedicated page below Oil & DEF Log. When disabled, it embeds inside Shift Total (Final Calculation).", UpdatedAt = now },
-            new() { FeatureKey = "System_MultiComputer", TargetRole = "Global", DisplayName = "Multi-Computer Station Access", Category = "Integrations", DisplayOrder = 14, IsEnabled = false, Description = "Enable multi-desktop synchronization, device pairing, and concurrent Admin/Manager computer operation.", UpdatedAt = now }
+            new() { FeatureKey = "System_MultiComputer", TargetRole = "Global", DisplayName = "Multi-Computer Station Access", Category = "Integrations", DisplayOrder = 14, IsEnabled = false, Description = "Enable multi-desktop synchronization, device pairing, and concurrent Admin/Manager computer operation.", UpdatedAt = now },
+            new() { FeatureKey = "Reconciliation_IncludeDebtorRepayment", TargetRole = "Global", DisplayName = "Include Debtor Repayment in Final Reconciliation Total", Category = "Financials", DisplayOrder = 15, IsEnabled = false, Description = "When enabled, all settled debtor repayments are added positively to the Final Reconciliation Total in Day Total and Shift Total reports without double counting.", UpdatedAt = now }
         };
     }
 }

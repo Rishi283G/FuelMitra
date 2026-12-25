@@ -100,6 +100,8 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
     [ObservableProperty] private ObservableCollection<ReconciliationRowDto> _reconciliationRows = new();
     [ObservableProperty] private double _reconciliationTotal;
     [ObservableProperty] private double _grossSaleTotal;
+    [ObservableProperty] private double _expectedCollectionTotal;
+    [ObservableProperty] private bool _hasIncludedDebtorRepayment;
     [ObservableProperty] private double _difference;
     [ObservableProperty] private bool _isBalanced;
     [ObservableProperty] private bool _includeOtherCashInGrossSale;
@@ -145,6 +147,10 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
     private readonly Action? _featureChangedHandler;
     private readonly Action? _collectionTypesChangedHandler;
     public bool IsDsmPersonalDebtorVisible => _featureService?.IsFeatureEnabled("Admin_DsmPersonalDebtor", true) ?? true;
+    public bool IsUnifiedDsmEntryEnabled => _featureService?.IsFeatureEnabled("UnifiedDsmEntryEnabled", false) ?? false;
+    public bool IsShiftUiVisible => !IsUnifiedDsmEntryEnabled;
+    public bool IncludeDebtorRepaymentInTotal => _featureService?.IsFeatureEnabled("Reconciliation_IncludeDebtorRepayment", false) ?? false;
+    public string DebtorRepaymentHeaderTitle => IsUnifiedDsmEntryEnabled ? "C2. Debtor Repayment" : "C2. Debtor Recoveries (Collections)";
     public bool IsDebtorManagementInShiftTotalVisible => !(_featureService?.IsFeatureEnabled("UI_DebtorManagement_AsNewPage", true) ?? true);
     public bool IsDebtorManagementAsNewPage => _featureService?.IsFeatureEnabled("UI_DebtorManagement_AsNewPage", true) ?? true;
     public string PersonalLedgerTitle => _featureService?.GetFeatureDisplayName("Operations_PersonalLedger", "Personal Ledger") ?? "Personal Ledger";
@@ -213,6 +219,10 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
                         OnPropertyChanged(nameof(IsDebtorManagementAsNewPage));
                         OnPropertyChanged(nameof(PersonalLedgerTitle));
                         OnPropertyChanged(nameof(PersonalLedgerRegisterHeader));
+                        OnPropertyChanged(nameof(IsUnifiedDsmEntryEnabled));
+                        OnPropertyChanged(nameof(IsShiftUiVisible));
+                        OnPropertyChanged(nameof(IncludeDebtorRepaymentInTotal));
+                        OnPropertyChanged(nameof(DebtorRepaymentHeaderTitle));
                     });
                 }
                 else
@@ -222,6 +232,10 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
                     OnPropertyChanged(nameof(IsDebtorManagementAsNewPage));
                     OnPropertyChanged(nameof(PersonalLedgerTitle));
                     OnPropertyChanged(nameof(PersonalLedgerRegisterHeader));
+                    OnPropertyChanged(nameof(IsUnifiedDsmEntryEnabled));
+                    OnPropertyChanged(nameof(IsShiftUiVisible));
+                    OnPropertyChanged(nameof(IncludeDebtorRepaymentInTotal));
+                    OnPropertyChanged(nameof(DebtorRepaymentHeaderTitle));
                 }
             };
             _featureService.FeatureConfigurationChanged += _featureChangedHandler;
@@ -575,6 +589,7 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
             {
                 var nozzleGroupsList = await _inventoryService.BuildNozzleGroupsAsync(SelectedDate, SelectedShift, _loadedEntries);
                 if (currentSeq != _activeLoadSequence) return;
+                AttachTankCalibrationHandlers(nozzleGroupsList);
                 NozzleGroups = new ObservableCollection<NozzleGroupDto>(nozzleGroupsList);
                 report.NozzleGroups = nozzleGroupsList;
             }
@@ -677,16 +692,29 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
         OtherCashTotal = report.OtherCashTotal;
         GrandTotalSaleAmount = report.GrandTotalSaleAmount;
 
-        // Reconciliation rows — exclude informational recovery rows so UI matches printed reconciliation table
+        // Reconciliation rows — exclude legacy bank/cheque informational recovery rows so UI matches printed reconciliation table,
+        // while keeping visible Debtor Repayment and Oil/DEF informational rows.
         var reconRows = new List<ReconciliationRowDto>();
         foreach (var category in report.CollectionBreakdown ?? Enumerable.Empty<CollectionCategoryDto>())
         {
-            if (ReportReconciliationHelper.IsInformationalRecoveryRow(category)) continue;
-            reconRows.Add(new ReconciliationRowDto { Description = category.DescriptionWithBreakdown, Amount = category.Amount });
+            if (ReportReconciliationHelper.IsInformationalRecoveryRow(category)
+                && !string.Equals(category.Category, "Debtor Repayment", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
+            string desc = category.DescriptionWithBreakdown;
+            if (category.IsInformational && (string.Equals(category.Category, "Debtor Repayment", StringComparison.OrdinalIgnoreCase)
+                || ReportReconciliationHelper.IsManualInformationalOilOrDefRow(category)))
+            {
+                desc = $"{desc} (Info)";
+            }
+            reconRows.Add(new ReconciliationRowDto { Description = desc, Amount = category.Amount });
         }
         ReconciliationRows = new ObservableCollection<ReconciliationRowDto>(reconRows);
         ReconciliationTotal = report.ActualCollection;
         GrossSaleTotal = report.GrandTotalSaleAmount;
+        ExpectedCollectionTotal = report.ExpectedCollection;
+        HasIncludedDebtorRepayment = report.IncludedDebtorRepaymentsTotal > 0.005;
         TotalDsmShort = report.TotalDsmShort;
         PersonalDebtorRows = new ObservableCollection<DsmPersonalDebtorPrintDto>(report.PersonalDebtors ?? new());
         TotalDsmLoss = PersonalDebtorRows.Sum(p => p.Amount);
@@ -1200,6 +1228,25 @@ public partial class FinalCalculationViewModel : ObservableObject, IDisposable
         {
             _logger.Error(ex, "Failed to save tank stocks");
             StatusMessage = $"❌ Error: {ex.Message}";
+        }
+    }
+
+    private static void AttachTankCalibrationHandlers(IEnumerable<NozzleGroupDto> groups)
+    {
+        foreach (var group in groups)
+        {
+            group.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName == nameof(NozzleGroupDto.Dip) &&
+                    !group.IsCng &&
+                    group.Dip.HasValue &&
+                    group.Dip.Value > 0.001 &&
+                    group.TankCapacityKL.HasValue &&
+                    TankCalibrationService.TryConvertDipMmToLitres(group.TankCapacityKL.Value, group.Dip.Value, out var calibratedLitres))
+                {
+                    group.ManualStock = calibratedLitres;
+                }
+            };
         }
     }
 }

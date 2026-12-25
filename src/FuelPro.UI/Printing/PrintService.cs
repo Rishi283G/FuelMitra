@@ -490,6 +490,10 @@ public class PrintService
 
                 dictionary["personalLedgerTitle"] = featureService.GetFeatureDisplayName("Operations_PersonalLedger", "Personal Ledger");
 
+                dictionary["isUnifiedDsmEntryEnabled"] = featureService.IsFeatureEnabled("UnifiedDsmEntryEnabled", false);
+
+                dictionary["includeDebtorRepaymentInFinalReconciliation"] = featureService.IsFeatureEnabled("Reconciliation_IncludeDebtorRepayment", false);
+
             }
 
 

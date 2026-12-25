@@ -70,6 +70,12 @@ public class AuthService
             if (!BCrypt.Net.BCrypt.Verify(pin, user.PinHash))
                 return Result<User>.Fail("Invalid username or PIN");
 
+            if (user.ParsedRole == UserRole.Unknown)
+            {
+                _logger.Warning("Login blocked for {Username}: unrecognized role '{Role}'", username, user.Role);
+                return Result<User>.Fail("Account role is invalid or unrecognized. Contact administrator.");
+            }
+
             CurrentUser = user;
             _logger.Information("User {Username} logged in successfully", username);
             return Result<User>.Ok(user);
@@ -121,6 +127,8 @@ public class AuthService
                 return Result<User>.Fail("Username is required");
             if (string.IsNullOrWhiteSpace(pin) || pin.Length < 4)
                 return Result<User>.Fail("PIN must be at least 4 digits");
+            if (!UserRoleExtensions.TryParseRole(role, out _))
+                return Result<User>.Fail("Invalid or unrecognized user role");
 
             var user = new User
             {

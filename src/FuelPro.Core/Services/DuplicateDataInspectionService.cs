@@ -69,38 +69,94 @@ public class DuplicateDataInspectionService : IDuplicateDataInspectionService
             using var scope = _serviceProvider.CreateScope();
             var db = GetDbContext(scope);
 
-            // Load all entries with navigations needed for child counts
+            // Load all entries with full financial/operational navigations needed for completeness scoring
             var entries = await db.Set<DsmEntry>()
                 .Include(e => e.Shift)
                 .Include(e => e.PaymentCollection)
+                    .ThenInclude(p => p!.Items)
                 .Include(e => e.DebitEntries)
                 .Include(e => e.NozzleReadings)
                 .Include(e => e.Expenses)
                 .Include(e => e.TestingEntries)
                 .Include(e => e.CashDenominations)
+                .Include(e => e.PersonalDebtors)
+                .Include(e => e.KhandharePetroleumEntries)
+                .Include(e => e.QrPayments)
                 .OrderBy(e => e.CreatedAt)
                 .ToListAsync();
 
-            // Group by business key: ShiftId + PumpId + DsmName (case-insensitive)
+            var auditedEntryIds = await LoadAuditedDsmEntryIdsAsync(db);
+            var personalDebtorIdsWithRepayments = (await db.Set<DsmPersonalDebtorRepayment>()
+                .AsNoTracking()
+                .Select(r => r.DsmPersonalDebtorId)
+                .Distinct()
+                .ToListAsync()).ToHashSet();
+            var slaveParentIds = entries
+                .Where(e => e.ReconciledToPumpId.HasValue)
+                .Select(e => e.ReconciledToPumpId!.Value)
+                .ToHashSet();
+
+            // Group by business key: ShiftId + PumpId + Primary/Slave role + DsmName (case-insensitive)
             var groups = entries
                 .GroupBy(e => new
                 {
                     e.ShiftId,
                     e.PumpId,
+                    IsSlave = e.ReconciledToPumpId.HasValue,
                     DsmName = (e.DsmName ?? string.Empty).Trim().ToLowerInvariant()
                 })
-                .Where(g => g.Count() > 1 && (g.Any(e => e.PaymentCollection == null || e.NozzleReadings == null || e.NozzleReadings.Count == 0) || IsIdenticalNozzleReadings(g.ToList())))
+                .Where(g => g.Count() > 1 && (g.Any(e => e.PaymentCollection == null || !HasNonEmptyPayment(e) || e.NozzleReadings == null || e.NozzleReadings.Count == 0) || IsIdenticalNozzleReadings(g.ToList())))
                 .ToList();
 
             var result = new List<DsmEntryDuplicateGroup>();
             foreach (var group in groups)
             {
-                var ordered = group.OrderBy(e => e.CreatedAt).ToList();
+                // Order strictly by business-data completeness FIRST, never blindly by CreatedAt.
+                var ordered = group
+                    .OrderByDescending(e => ScoreEntryCompleteness(e, auditedEntryIds, slaveParentIds, personalDebtorIdsWithRepayments))
+                    .ThenBy(e => e.CreatedAt)
+                    .ThenBy(e => e.DsmEntryId)
+                    .ToList();
+
+                var winner = ordered.First();
+                var duplicates = ordered.Skip(1).ToList();
+
+                var winnerScore = EvaluateEntrySignals(winner, auditedEntryIds, slaveParentIds, personalDebtorIdsWithRepayments);
+                var conflictReasons = new List<string>();
+                foreach (var dup in duplicates)
+                {
+                    var dupScore = EvaluateEntrySignals(dup, auditedEntryIds, slaveParentIds, personalDebtorIdsWithRepayments);
+                    if (dupScore.HasAudit)
+                        conflictReasons.Add($"Entry #{dup.DsmEntryId} has an approval audit record");
+                    if (dupScore.HasRepayments)
+                        conflictReasons.Add($"Entry #{dup.DsmEntryId} has personal debtor repayments");
+                    if (dupScore.HasConnectedSlaves)
+                        conflictReasons.Add($"Entry #{dup.DsmEntryId} has linked connected-pump slave entries");
+                    if (winnerScore.HasNonEmptyPayment && dupScore.HasNonEmptyPayment &&
+                        winnerScore.HasNozzles && dupScore.HasNozzles &&
+                        !IsIdenticalNozzleReadings(new List<DsmEntry> { winner, dup }))
+                    {
+                        conflictReasons.Add($"Entry #{dup.DsmEntryId} also contains non-empty collections and distinct nozzle readings");
+                    }
+                    else if (!winnerScore.HasNonEmptyPayment && dupScore.HasNonEmptyPayment)
+                    {
+                        conflictReasons.Add($"Entry #{dup.DsmEntryId} contains collections while selected survivor #{winner.DsmEntryId} does not");
+                    }
+                }
+
+                var primaryDup = duplicates.First();
                 result.Add(new DsmEntryDuplicateGroup
                 {
-                    OriginalRecord = ordered.First(),
-                    DuplicateRecords = ordered.Skip(1).ToList(),
-                    Reason = "Same ShiftId + PumpId + DsmName (case-insensitive)"
+                    OriginalRecord = winner,
+                    DuplicateRecords = duplicates,
+                    Reason = "Same ShiftId + PumpId + DsmName (case-insensitive)",
+                    IsAmbiguousConflict = conflictReasons.Count > 0,
+                    AmbiguityReason = string.Join("; ", conflictReasons.Distinct()),
+                    OriginalHasNonEmptyPayment = winnerScore.HasNonEmptyPayment,
+                    OriginalTotalCollection = winner.TotalCollection,
+                    OriginalNozzleCount = winner.NozzleReadings?.Count ?? 0,
+                    DuplicateHasNonEmptyPayment = HasNonEmptyPayment(primaryDup),
+                    DuplicateTotalCollection = primaryDup.TotalCollection
                 });
             }
 
@@ -113,6 +169,85 @@ public class DuplicateDataInspectionService : IDuplicateDataInspectionService
             return new List<DsmEntryDuplicateGroup>();
         }
     }
+
+    internal static bool HasNonEmptyPayment(DsmEntry entry)
+    {
+        if (entry.TotalCollection > 0 || entry.TotalInDirect > 0 || entry.TotalCreditors > 0)
+            return true;
+
+        var pc = entry.PaymentCollection;
+        if (pc == null) return false;
+
+        if (pc.PhonePeMorning > 0 || pc.PhonePeDay > 0 || pc.PhonePeNight > 0 ||
+            pc.PhonePeCardMorning > 0 || pc.PhonePeCardDay > 0 || pc.PhonePeCardNight > 0 ||
+            pc.CreditCardMorning > 0 || pc.CreditCardDay > 0 || pc.CreditCardNight > 0 ||
+            pc.PetroCardMorning > 0 || pc.PetroCardDay > 0 || pc.PetroCardNight > 0 ||
+            pc.CashDeposit > 0 || pc.Others > 0 || pc.CollectionReduction > 0 ||
+            !string.IsNullOrWhiteSpace(pc.DynamicItemsJson))
+        {
+            return true;
+        }
+
+        return pc.Items != null && pc.Items.Any(i => i.Amount > 0);
+    }
+
+    internal static async Task<HashSet<int>> LoadAuditedDsmEntryIdsAsync(DbContext db)
+    {
+        var ids = new HashSet<int>();
+        var audits = await db.Set<DsmApprovalAudit>()
+            .AsNoTracking()
+            .Select(a => a.ApprovedDataJson)
+            .ToListAsync();
+
+        foreach (var json in audits)
+        {
+            if (string.IsNullOrWhiteSpace(json)) continue;
+            var match = System.Text.RegularExpressions.Regex.Match(json, "\"DsmEntryId\"\\s*:\\s*(\\d+)");
+            if (match.Success && int.TryParse(match.Groups[1].Value, out int parsedId) && parsedId > 0)
+            {
+                ids.Add(parsedId);
+            }
+        }
+        return ids;
+    }
+
+    private static (bool HasAudit, bool HasNonEmptyPayment, bool HasNozzles, bool HasRepayments, bool HasConnectedSlaves, long Score)
+        EvaluateEntrySignals(DsmEntry e, HashSet<int> auditedEntryIds, HashSet<int> slaveParentIds, HashSet<int> personalDebtorIdsWithRepayments)
+    {
+        bool hasAudit = auditedEntryIds.Contains(e.DsmEntryId);
+        bool hasNonEmptyPayment = HasNonEmptyPayment(e);
+        int nozzleCount = e.NozzleReadings?.Count ?? 0;
+        bool hasNozzles = nozzleCount > 0;
+        bool hasRepayments = e.PersonalDebtors?.Any(pd => personalDebtorIdsWithRepayments.Contains(pd.Id)) ?? false;
+        bool hasConnectedSlaves = slaveParentIds.Contains(e.DsmEntryId);
+        bool hasPaymentRow = e.PaymentCollection != null;
+        bool hasSales = e.GrossSales > 0;
+
+        int childRichness =
+            (e.CashDenominations?.Count ?? 0) +
+            (e.DebitEntries?.Count ?? 0) +
+            (e.Expenses?.Count ?? 0) +
+            (e.TestingEntries?.Count ?? 0) +
+            (e.PersonalDebtors?.Count ?? 0) +
+            (e.KhandharePetroleumEntries?.Count ?? 0) +
+            (e.QrPayments?.Count ?? 0) +
+            (e.PaymentCollection?.Items?.Count ?? 0);
+
+        long score = 0;
+        if (hasAudit) score += 100_000;
+        if (hasNonEmptyPayment) score += 50_000;
+        if (hasRepayments) score += 20_000;
+        if (hasConnectedSlaves) score += 15_000;
+        if (hasNozzles) score += 10_000;
+        if (hasSales) score += 5_000;
+        if (hasPaymentRow) score += 1_000;
+        score += childRichness * 50L + nozzleCount * 10L;
+
+        return (hasAudit, hasNonEmptyPayment, hasNozzles, hasRepayments, hasConnectedSlaves, score);
+    }
+
+    private static long ScoreEntryCompleteness(DsmEntry e, HashSet<int> auditedEntryIds, HashSet<int> slaveParentIds, HashSet<int> personalDebtorIdsWithRepayments)
+        => EvaluateEntrySignals(e, auditedEntryIds, slaveParentIds, personalDebtorIdsWithRepayments).Score;
 
     public async Task<List<DebitEntryDuplicateGroup>> FindDuplicateDebitEntriesAsync()
     {
@@ -932,7 +1067,7 @@ public class DuplicateDataInspectionService : IDuplicateDataInspectionService
         }
     }
 
-    private static bool IsIdenticalNozzleReadings(List<DsmEntry> entries)
+    internal static bool IsIdenticalNozzleReadings(List<DsmEntry> entries)
     {
         if (entries == null || entries.Count < 2) return false;
         for (int i = 0; i < entries.Count; i++)

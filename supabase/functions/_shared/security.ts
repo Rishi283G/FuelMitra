@@ -436,7 +436,7 @@ export async function verifyDeveloperJwt(
   bearerToken: string,
   env: EnvConfig,
 ): Promise<{ ok: true; actor: VerifiedOperator } | { ok: false; response: Response }> {
-  if (!bearerToken || (env.expectedAnonKey && bearerToken === env.expectedAnonKey)) {
+  if (!bearerToken || isAnonJwt(bearerToken) || (env.expectedAnonKey && bearerToken === env.expectedAnonKey)) {
     return {
       ok: false,
       response: jsonResponse(401, {
@@ -625,9 +625,16 @@ export async function authenticateActor(
   env: EnvConfig,
   device: VerifiedDevice,
   allowedRoles: ReadonlySet<"Developer" | "Manager" | "Owner">,
+  apiKeyHeader = "",
 ): Promise<{ ok: true; actor: VerifiedOperator } | { ok: false; response: Response }> {
-  // If client presents a real user JWT (different from anon key), check Developer JWT path
-  if (bearerToken && (!env.expectedAnonKey || bearerToken !== env.expectedAnonKey)) {
+  // If client presents a real user JWT (not an anon/publishable key), check Developer JWT path
+  const isAnonBearer =
+    !bearerToken ||
+    isAnonJwt(bearerToken) ||
+    (env.expectedAnonKey !== "" && bearerToken === env.expectedAnonKey) ||
+    (apiKeyHeader !== "" && bearerToken === apiKeyHeader && !bearerToken.includes("."));
+
+  if (!isAnonBearer) {
     const devAuth = await verifyDeveloperJwt(bearerToken, env);
     if (!devAuth.ok) return devAuth;
     if (!allowedRoles.has("Developer")) {

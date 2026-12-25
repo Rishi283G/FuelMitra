@@ -28,7 +28,10 @@ public partial class DsmEntryView : UserControl
     private void DecimalTextBox_PreviewTextInput(object sender, TextCompositionEventArgs e)
     {
         if (sender is not TextBox textBox || textBox.IsReadOnly) return;
-        e.Handled = !IsValidDecimalText(GetProposedText(textBox, e.Text));
+        bool allowed = IsValidDecimalText(GetProposedText(textBox, e.Text));
+        e.Handled = !allowed;
+        if (allowed && DataContext is ViewModels.DsmEntryViewModel vm)
+            vm.MarkPendingUiInput();
     }
 
     private void DecimalTextBox_Pasting(object sender, DataObjectPastingEventArgs e)
@@ -36,7 +39,9 @@ public partial class DsmEntryView : UserControl
         if (sender is not TextBox textBox || textBox.IsReadOnly) return;
         if (!e.SourceDataObject.GetDataPresent(DataFormats.Text)) { e.CancelCommand(); return; }
         var pastedText = e.SourceDataObject.GetData(DataFormats.Text) as string ?? string.Empty;
-        if (!IsValidDecimalText(GetProposedText(textBox, pastedText))) e.CancelCommand();
+        if (!IsValidDecimalText(GetProposedText(textBox, pastedText))) { e.CancelCommand(); return; }
+        if (DataContext is ViewModels.DsmEntryViewModel vm)
+            vm.MarkPendingUiInput();
     }
 
     private void DecimalTextBox_GotKeyboardFocus(object sender, System.Windows.Input.KeyboardFocusChangedEventArgs e)
@@ -60,7 +65,10 @@ public partial class DsmEntryView : UserControl
     private void IntegerTextBox_PreviewTextInput(object sender, TextCompositionEventArgs e)
     {
         if (sender is not TextBox textBox) return;
-        e.Handled = !IntegerInputRegex.IsMatch(GetProposedText(textBox, e.Text));
+        bool allowed = IntegerInputRegex.IsMatch(GetProposedText(textBox, e.Text));
+        e.Handled = !allowed;
+        if (allowed && DataContext is ViewModels.DsmEntryViewModel vm)
+            vm.MarkPendingUiInput();
     }
 
     private void IntegerTextBox_LostKeyboardFocus(object sender, System.Windows.Input.KeyboardFocusChangedEventArgs e)

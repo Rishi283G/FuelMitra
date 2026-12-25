@@ -1431,7 +1431,7 @@
                                 <StackPanel>
                                     <StackPanel Orientation="Horizontal" Margin="0,0,0,8">
                                         <materialDesign:PackIcon Kind="HandCoin" Width="18" Height="18" Foreground="{DynamicResource MaterialDesign.Brush.Primary.Light}" VerticalAlignment="Center" Margin="0,0,6,0"/>
-                                        <TextBlock Text="Debtor Repayments (Direct to DSM)" FontSize="16" FontWeight="SemiBold"
+                                        <TextBlock Text="{Binding DebtorRepaymentSectionTitle}" FontSize="16" FontWeight="SemiBold"
                                                    Foreground="{DynamicResource MaterialDesign.Brush.Primary.Light}" VerticalAlignment="Center"/>
                                     </StackPanel>
 

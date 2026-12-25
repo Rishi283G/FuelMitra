@@ -216,6 +216,10 @@ namespace FuelPro.Data.Migrations
                     b.Property<double>("ClosingStockLitres")
                         .HasColumnType("REAL");
 
+                    b.Property<string>("DipSource")
+                        .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
                     b.Property<double>("FuelDispensedLitres")
                         .HasColumnType("REAL");
 
@@ -223,6 +227,9 @@ namespace FuelPro.Data.Migrations
                         .IsRequired()
                         .HasMaxLength(10)
                         .HasColumnType("TEXT");
+
+                    b.Property<bool>("HasPhysicalDip")
+                        .HasColumnType("INTEGER");
 
                     b.Property<double>("OpeningDipMM")
                         .HasColumnType("REAL");
@@ -425,6 +432,18 @@ namespace FuelPro.Data.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<int>("DisplayOrder")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("EnableDay")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("EnableMorning")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool>("EnableNight")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<bool?>("HasOtp")
                         .HasColumnType("INTEGER");
 
                     b.Property<bool>("HasTidBatch")
@@ -816,6 +835,9 @@ namespace FuelPro.Data.Migrations
                     b.Property<DateTime>("CreatedAt")
                         .HasColumnType("TEXT");
 
+                    b.Property<decimal>("DefSale")
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("DsmName")
                         .IsRequired()
                         .HasMaxLength(200)
@@ -832,6 +854,9 @@ namespace FuelPro.Data.Migrations
                         .HasColumnType("INTEGER");
 
                     b.Property<decimal>("Mismatch")
+                        .HasColumnType("TEXT");
+
+                    b.Property<decimal>("OilSale")
                         .HasColumnType("TEXT");
 
                     b.Property<int>("PumpId")
@@ -1337,9 +1362,21 @@ namespace FuelPro.Data.Migrations
                     b.Property<bool>("IsActive")
                         .HasColumnType("INTEGER");
 
+                    b.Property<bool>("IsCloudAuthSynced")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER")
+                        .HasDefaultValue(true);
+
+                    b.Property<string>("LocalPasswordHash")
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("MobileNumber")
                         .IsRequired()
                         .HasMaxLength(20)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("PendingSyncPasswordProtected")
                         .HasColumnType("TEXT");
 
                     b.HasKey("DsmUserId");
@@ -1801,6 +1838,13 @@ namespace FuelPro.Data.Migrations
                     b.Property<double>("CashDeposit")
                         .HasColumnType("REAL");
 
+                    b.Property<double>("CollectionReduction")
+                        .HasColumnType("REAL");
+
+                    b.Property<string>("CollectionReductionRemark")
+                        .HasMaxLength(255)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("CreditCardBatchDay")
                         .HasColumnType("TEXT");
 
@@ -1954,6 +1998,10 @@ namespace FuelPro.Data.Migrations
                         .HasMaxLength(50)
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("Otp")
+                        .HasMaxLength(50)
+                        .HasColumnType("TEXT");
+
                     b.Property<int>("PaymentId")
                         .HasColumnType("INTEGER");
 
@@ -1962,6 +2010,10 @@ namespace FuelPro.Data.Migrations
                         .HasColumnType("TEXT");
 
                     b.Property<string>("Tid")
+                        .HasMaxLength(50)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TransactionId")
                         .HasMaxLength(50)
                         .HasColumnType("TEXT");
 
@@ -2098,8 +2150,7 @@ namespace FuelPro.Data.Migrations
 
                     b.HasKey("Id");
 
-                    b.HasIndex("ExpenseDate")
-                        .IsUnique();
+                    b.HasIndex("ExpenseDate");
 
                     b.ToTable("PumpExpenses");
                 });
@@ -2186,6 +2237,10 @@ namespace FuelPro.Data.Migrations
                     b.Property<string>("CollectionTypesJson")
                         .HasColumnType("TEXT");
 
+                    b.Property<string>("CustomLogoPath")
+                        .HasMaxLength(500)
+                        .HasColumnType("TEXT");
+
                     b.Property<string>("FuelRatesJson")
                         .HasColumnType("TEXT");
 
@@ -2206,6 +2261,10 @@ namespace FuelPro.Data.Migrations
                         .ValueGeneratedOnAdd()
                         .HasColumnType("REAL")
                         .HasDefaultValue(103.81);
+
+                    b.Property<string>("OilCompany")
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
 
                     b.Property<string>("PumpConnectionRulesJson")
                         .HasColumnType("TEXT");
@@ -2230,6 +2289,18 @@ namespace FuelPro.Data.Migrations
 
                     b.Property<string>("Shift3Manager")
                         .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("StationAddress")
+                        .HasMaxLength(500)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("StationContact")
+                        .HasMaxLength(300)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("StationSubtitle")
+                        .HasMaxLength(300)
                         .HasColumnType("TEXT");
 
                     b.Property<string>("TankDefinitionsJson")
@@ -2446,6 +2517,9 @@ namespace FuelPro.Data.Migrations
                         .HasMaxLength(100)
                         .HasColumnType("TEXT");
 
+                    b.Property<bool>("NeedsReview")
+                        .HasColumnType("INTEGER");
+
                     b.Property<string>("Operation")
                         .IsRequired()
                         .HasMaxLength(20)
@@ -2457,6 +2531,10 @@ namespace FuelPro.Data.Migrations
 
                     b.Property<int>("RecordId")
                         .HasColumnType("INTEGER");
+
+                    b.Property<string>("ReviewReason")
+                        .HasMaxLength(500)
+                        .HasColumnType("TEXT");
 
                     b.Property<string>("StationId")
                         .HasMaxLength(100)
@@ -2510,6 +2588,48 @@ namespace FuelPro.Data.Migrations
                     b.HasIndex("TableName", "LocalId", "StationId");
 
                     b.ToTable("SyncIdMappings");
+                });
+
+            modelBuilder.Entity("FuelPro.Core.Models.SyncTombstone", b =>
+                {
+                    b.Property<int>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("INTEGER");
+
+                    b.Property<DateTime>("DeletedAtUtc")
+                        .HasColumnType("TEXT");
+
+                    b.Property<int>("LocalRecordId")
+                        .HasColumnType("INTEGER");
+
+                    b.Property<string>("RecordGuid")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("SourceMachineId")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("StationId")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.Property<string>("TableName")
+                        .IsRequired()
+                        .HasMaxLength(100)
+                        .HasColumnType("TEXT");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("TableName", "RecordGuid");
+
+                    b.HasIndex("StationId", "TableName", "RecordGuid")
+                        .IsUnique();
+
+                    b.ToTable("SyncTombstones");
                 });
 
             modelBuilder.Entity("FuelPro.Core.Models.TankDailyStock", b =>

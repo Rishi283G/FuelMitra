@@ -217,7 +217,9 @@ public class AgsDailyAggregationService : IAgsDailyAggregationService
         var active = shiftsForDay.Where(s => s.IsActive).ToList();
         AgsShiftBreakdownDto? MakeBreakdown(string shiftType)
         {
-            var s = active.FirstOrDefault(x => x.ShiftType == shiftType);
+            var alt = shiftType switch { "A" => "I", "B" => "II", "C" => "III", _ => shiftType };
+            var s = active.FirstOrDefault(x => string.Equals(x.ShiftType, shiftType, StringComparison.OrdinalIgnoreCase)
+                                            || string.Equals(x.ShiftType, alt, StringComparison.OrdinalIgnoreCase));
             if (s == null) return null;
 
             double hsd = 0, msI = 0, msII = 0;

@@ -90,12 +90,13 @@ public class ReportService : IReportService
         dto.ExpensesTotal = dto.ExpenseRows.Where(r => !r.IsShiftLevel).Sum(e => e.Amount);
 
         // 6. Debtor Repayments
-        var repaymentsList = new List<CreditorRepayment>();
+        var rawRepaymentsList = new List<CreditorRepayment>();
         var normShift = _shiftCycleService.NormalizeShiftType(shiftType);
         if (repayments != null)
         {
             foreach (var r in repayments)
             {
+                if (!IsValidSettledRepayment(r)) continue;
                 var classified = SettlementWindowResolver.Classify(r);
                 DateTime repDate = classified.IsValid ? classified.BusinessDate : r.RepaymentDate.Date;
                 if (repDate == date.Date)
@@ -121,11 +122,12 @@ public class ReportService : IReportService
 
                     if (match)
                     {
-                        repaymentsList.Add(r);
+                        rawRepaymentsList.Add(r);
                     }
                 }
             }
         }
+        var repaymentsList = DeduplicateRepayments(rawRepaymentsList);
         dto.DebtorRepaymentsTotal = repaymentsList.Sum(r => r.Amount);
         dto.DebtorRecoveriesTotal = repaymentsList.Where(r => !r.CreditorName.Contains("DSM Loss", StringComparison.OrdinalIgnoreCase)).Sum(r => r.Amount);
         dto.DsmRecoveriesTotal = repaymentsList.Where(r => r.CreditorName.Contains("DSM Loss", StringComparison.OrdinalIgnoreCase)).Sum(r => r.Amount);
@@ -205,15 +207,31 @@ public class ReportService : IReportService
         double reconcilableRecoveriesTotal = dto.CashRepayments + dto.PhonePeRepayments
             + dto.CreditCardRepayments + dto.PetroCardRepayments;
 
-        // 7. Oil & DEF Sales (Phase 3/4 Product Sales)
-        var oilDefResult = ExtractOilDefSales(
-            entriesList,
-            date,
-            _serviceProvider,
-            filterToEntryShifts: true,
-            reportShiftType: shiftType);
-        dto.OilDefSales = oilDefResult.Rows;
-        dto.OilDefSalesTotal = oilDefResult.Total;
+        // 7. Oil & DEF Sales (Phase 3/4 Product Sales vs Unified Informational Oil/DEF)
+        var featureService = _serviceProvider?.GetService<IFeatureToggleService>();
+        bool isUnifiedMode = featureService?.IsFeatureEnabled("UnifiedDsmEntryEnabled", false) ?? false;
+        bool includeDebtorRepayment = featureService?.IsFeatureEnabled("Reconciliation_IncludeDebtorRepayment", false) ?? false;
+
+        dto.ManualOilSaleTotal = isUnifiedMode
+            ? entriesList.Where(e => !e.ReconciledToPumpId.HasValue).Sum(e => (double)e.OilSale)
+            : 0;
+        dto.ManualDefSaleTotal = isUnifiedMode
+            ? entriesList.Where(e => !e.ReconciledToPumpId.HasValue).Sum(e => (double)e.DefSale)
+            : 0;
+
+        bool suppressLegacyOilDefLogs = isUnifiedMode && (dto.ManualOilSaleTotal > 0.005 || dto.ManualDefSaleTotal > 0.005
+            || entriesList.All(e => string.Equals((e.DsmName ?? string.Empty).Trim(), "Unified", StringComparison.OrdinalIgnoreCase)));
+        if (!suppressLegacyOilDefLogs)
+        {
+            var oilDefResult = ExtractOilDefSales(
+                entriesList,
+                date,
+                _serviceProvider,
+                filterToEntryShifts: true,
+                reportShiftType: shiftType);
+            dto.OilDefSales = oilDefResult.Rows;
+            dto.OilDefSalesTotal = oilDefResult.Total;
+        }
 
         // 8. Aggregated Digital Collections from DB Entries
         double phonePeMorning = 0;
@@ -623,12 +641,20 @@ public class ReportService : IReportService
             });
         }
 
-        dto.DsmSettledRepaymentsTotal = AppendDsmRepaymentOffsetAndOilDefBreakdown(
+        var (dsmSettledRepayments, includedDebtorRepayments) = AppendDsmRepaymentOffsetAndOilDefBreakdown(
             breakdownList,
             repaymentsList,
             allColTypes,
             dto.OilDefSalesTotal,
-            dto.DsrTotalFuelAmount);
+            dto.DsrTotalFuelAmount,
+            entriesList,
+            dayOilDefRows: null,
+            isUnifiedMode: isUnifiedMode,
+            includeDebtorRepayment: includeDebtorRepayment,
+            manualOilSaleTotal: dto.ManualOilSaleTotal,
+            manualDefSaleTotal: dto.ManualDefSaleTotal);
+        dto.DsmSettledRepaymentsTotal = dsmSettledRepayments;
+        dto.IncludedDebtorRepaymentsTotal = includedDebtorRepayments;
 
         // totalDsmShort is preserved on DTO metadata (TotalDsmShort), excluded from CollectionBreakdown
 
@@ -781,19 +807,21 @@ public class ReportService : IReportService
         dto.ExpensesTotal = dto.ExpenseRows.Where(r => !r.IsShiftLevel).Sum(e => e.Amount);
 
         // 6. Debtor Repayments
-        var repaymentsList = new List<CreditorRepayment>();
+        var rawRepaymentsList = new List<CreditorRepayment>();
         if (repayments != null)
         {
             foreach (var r in repayments)
             {
+                if (!IsValidSettledRepayment(r)) continue;
                 var classified = SettlementWindowResolver.Classify(r);
                 DateTime repDate = classified.IsValid ? classified.BusinessDate : r.RepaymentDate.Date;
                 if (repDate >= startDate.Date && repDate <= endDate.Date)
                 {
-                    repaymentsList.Add(r);
+                    rawRepaymentsList.Add(r);
                 }
             }
         }
+        var repaymentsList = DeduplicateRepayments(rawRepaymentsList);
         dto.DebtorRepaymentsTotal = repaymentsList.Sum(r => r.Amount);
         dto.DebtorRecoveriesTotal = repaymentsList.Where(r => !r.CreditorName.Contains("DSM Loss", StringComparison.OrdinalIgnoreCase)).Sum(r => r.Amount);
         dto.DsmRecoveriesTotal = repaymentsList.Where(r => r.CreditorName.Contains("DSM Loss", StringComparison.OrdinalIgnoreCase)).Sum(r => r.Amount);
@@ -1004,9 +1032,25 @@ public class ReportService : IReportService
         dto.TotalDsmShort = totalDsmShort;
 
         // 11. Oil & DEF Sales
-        var oilDefResult = ExtractOilDefSales(todayEntries, startDate, _serviceProvider, endDate: endDate);
-        dto.OilDefSales = oilDefResult.Rows;
-        dto.OilDefSalesTotal = oilDefResult.Total;
+        var dayFeatureService = _serviceProvider?.GetService<IFeatureToggleService>();
+        bool isUnifiedDayMode = dayFeatureService?.IsFeatureEnabled("UnifiedDsmEntryEnabled", false) ?? false;
+        bool includeDayDebtorRepayment = dayFeatureService?.IsFeatureEnabled("Reconciliation_IncludeDebtorRepayment", false) ?? false;
+
+        dto.ManualOilSaleTotal = isUnifiedDayMode
+            ? todayEntries.Where(e => !e.ReconciledToPumpId.HasValue).Sum(e => (double)e.OilSale)
+            : 0;
+        dto.ManualDefSaleTotal = isUnifiedDayMode
+            ? todayEntries.Where(e => !e.ReconciledToPumpId.HasValue).Sum(e => (double)e.DefSale)
+            : 0;
+
+        bool suppressLegacyDayOilDefLogs = isUnifiedDayMode && (dto.ManualOilSaleTotal > 0.005 || dto.ManualDefSaleTotal > 0.005
+            || (todayEntries.Count > 0 && todayEntries.All(e => string.Equals((e.DsmName ?? string.Empty).Trim(), "Unified", StringComparison.OrdinalIgnoreCase))));
+        if (!suppressLegacyDayOilDefLogs)
+        {
+            var oilDefResult = ExtractOilDefSales(todayEntries, startDate, _serviceProvider, endDate: endDate);
+            dto.OilDefSales = oilDefResult.Rows;
+            dto.OilDefSalesTotal = oilDefResult.Total;
+        }
 
         // 12. Build standardized dynamic collection categories with audit breakdown (Oil & DEF sales excluded from Final Reconciliation)
         var allColTypes = dayColTypes;
@@ -1255,14 +1299,20 @@ public class ReportService : IReportService
             dayBreakdown.Add(new() { Category = GetPersonalLedgerCategory(), Amount = khandhareTotal, BaseAmount = khandhareTotal, RecoveryAmount = 0 });
         }
 
-        dto.DsmSettledRepaymentsTotal = AppendDsmRepaymentOffsetAndOilDefBreakdown(
+        var (dayDsmSettledRepayments, dayIncludedDebtorRepayments) = AppendDsmRepaymentOffsetAndOilDefBreakdown(
             dayBreakdown,
             repaymentsList,
             allColTypes,
             dto.OilDefSalesTotal,
             dto.DsrTotalFuelAmount,
             todayEntries,
-            dto.OilDefSales);
+            dto.OilDefSales,
+            isUnifiedMode: isUnifiedDayMode,
+            includeDebtorRepayment: includeDayDebtorRepayment,
+            manualOilSaleTotal: dto.ManualOilSaleTotal,
+            manualDefSaleTotal: dto.ManualDefSaleTotal);
+        dto.DsmSettledRepaymentsTotal = dayDsmSettledRepayments;
+        dto.IncludedDebtorRepaymentsTotal = dayIncludedDebtorRepayments;
 
         dto.CollectionBreakdown = dayBreakdown;
         dto.CollectionTypes = allColTypes;
@@ -1356,9 +1406,11 @@ public class ReportService : IReportService
 
         if (e.TotalCollection > 0)
         {
-            double storedMismatch = (e.Mismatch != 0 && Math.Abs((double)e.Mismatch - ((double)e.TotalCollection - netGrossSales)) < 0.01)
+            double storedMismatch = e.IsRepaymentAddedSeparately
                 ? (double)e.Mismatch
-                : ((double)e.TotalCollection - netGrossSales);
+                : ((e.Mismatch != 0 && Math.Abs((double)e.Mismatch - ((double)e.TotalCollection - netGrossSales)) < 0.01)
+                    ? (double)e.Mismatch
+                    : ((double)e.TotalCollection - netGrossSales));
             return (gs, (double)e.TotalCollection, storedMismatch);
         }
 
@@ -1470,25 +1522,220 @@ public class ReportService : IReportService
         }
     }
 
-    private double AppendDsmRepaymentOffsetAndOilDefBreakdown(
+    private static bool IsValidSettledRepayment(CreditorRepayment? r)
+    {
+        if (r == null || r.Amount <= 0.0001) return false;
+        string cheque = (r.ChequeNo ?? string.Empty).Trim();
+        string mode = (r.PaymentMode ?? string.Empty).Trim();
+        if (cheque.Contains("[Pending]", StringComparison.OrdinalIgnoreCase)
+            || cheque.Contains("[Rejected]", StringComparison.OrdinalIgnoreCase)
+            || cheque.Contains("[Cancelled]", StringComparison.OrdinalIgnoreCase)
+            || cheque.Contains("[Canceled]", StringComparison.OrdinalIgnoreCase)
+            || cheque.Contains("[Unsettled]", StringComparison.OrdinalIgnoreCase)
+            || cheque.Contains("[Draft]", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        if (string.Equals(mode, "Pending", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(mode, "Rejected", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(mode, "Cancelled", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(mode, "Canceled", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+        return true;
+    }
+
+    private static List<CreditorRepayment> DeduplicateRepayments(List<CreditorRepayment> repayments)
+    {
+        var result = new List<CreditorRepayment>();
+        var seenIds = new HashSet<int>();
+        var seenLineageTags = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var r in repayments)
+        {
+            bool isSyntheticDsmLoss = r.CreditorName.Contains("DSM Loss", StringComparison.OrdinalIgnoreCase);
+            if (!isSyntheticDsmLoss && r.CreditorRepaymentId > 0)
+            {
+                if (!seenIds.Add(r.CreditorRepaymentId))
+                {
+                    continue;
+                }
+            }
+
+            if (!isSyntheticDsmLoss && !string.IsNullOrWhiteSpace(r.ChequeNo))
+            {
+                var match = System.Text.RegularExpressions.Regex.Match(r.ChequeNo, @"\[(?:Entry|Sub):[^\]]+\]", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+                if (match.Success)
+                {
+                    string lineageKey = $"{match.Value.ToUpperInvariant()}|{r.CreditorName.Trim().ToUpperInvariant()}|{r.Amount:F2}";
+                    if (!seenLineageTags.Add(lineageKey))
+                    {
+                        continue;
+                    }
+                }
+            }
+
+            result.Add(r);
+        }
+
+        return result;
+    }
+
+    private static double ResolveRepaymentsAlreadyInBaseCollections(
+        List<CreditorRepayment> customerRepayments,
+        List<CollectionTypeMaster> allColTypes,
+        List<DsmEntry>? scopedEntries,
+        bool isUnifiedMode)
+    {
+        double totalAlreadyInBase = 0;
+        var entryLookup = (scopedEntries ?? new List<DsmEntry>())
+            .Where(e => e.DsmEntryId > 0)
+            .GroupBy(e => e.DsmEntryId)
+            .ToDictionary(g => g.Key, g => g.First());
+
+        bool allEntriesAreSeparatelyAdded = scopedEntries != null
+            && scopedEntries.Count > 0
+            && scopedEntries.All(e => e.IsRepaymentAddedSeparately);
+
+        bool allEntriesAreLegacy = scopedEntries != null
+            && scopedEntries.Count > 0
+            && scopedEntries.All(e => !e.IsRepaymentAddedSeparately
+                && !string.Equals((e.DsmName ?? string.Empty).Trim(), "Unified", StringComparison.OrdinalIgnoreCase));
+
+        foreach (var r in customerRepayments)
+        {
+            if (!DebtorRepaymentAccountingHelper.IsDsmCollectedRepayment(r)
+                || !DebtorRepaymentAccountingHelper.IsDrawerOrDigitalCollectionMode(r.PaymentMode, allColTypes))
+            {
+                continue;
+            }
+
+            if (allEntriesAreSeparatelyAdded)
+            {
+                continue;
+            }
+
+            var entryMatch = System.Text.RegularExpressions.Regex.Match(r.ChequeNo ?? string.Empty, @"\[Entry:(\d+):", System.Text.RegularExpressions.RegexOptions.IgnoreCase);
+            if (entryMatch.Success && int.TryParse(entryMatch.Groups[1].Value, out int entryId) && entryLookup.TryGetValue(entryId, out var matchedEntry))
+            {
+                if (!matchedEntry.IsRepaymentAddedSeparately)
+                {
+                    totalAlreadyInBase += r.Amount;
+                }
+                continue;
+            }
+
+            if (allEntriesAreLegacy || (!isUnifiedMode && !(scopedEntries?.Any(e => e.IsRepaymentAddedSeparately) ?? false)))
+            {
+                totalAlreadyInBase += r.Amount;
+            }
+            else if (scopedEntries != null && !string.IsNullOrWhiteSpace(r.ChequeNo))
+            {
+                bool matchedLegacyByName = scopedEntries.Any(e =>
+                    !e.IsRepaymentAddedSeparately
+                    && !string.IsNullOrWhiteSpace(e.DsmName)
+                    && !string.Equals(e.DsmName.Trim(), "Unified", StringComparison.OrdinalIgnoreCase)
+                    && r.ChequeNo.Contains($"DSM: {e.DsmName.Trim()}", StringComparison.OrdinalIgnoreCase));
+                if (matchedLegacyByName)
+                {
+                    totalAlreadyInBase += r.Amount;
+                }
+            }
+        }
+
+        return totalAlreadyInBase;
+    }
+
+    private (double DsmSettledRepayments, double IncludedDebtorRepayments) AppendDsmRepaymentOffsetAndOilDefBreakdown(
         List<CollectionCategoryDto> breakdownList,
         List<CreditorRepayment> repaymentsList,
         List<CollectionTypeMaster> allColTypes,
         double oilDefSalesTotal,
         double dsrTotalFuelAmount,
         List<DsmEntry>? dayEntries = null,
-        List<OilDefSaleDisplayRow>? dayOilDefRows = null)
+        List<OilDefSaleDisplayRow>? dayOilDefRows = null,
+        bool isUnifiedMode = false,
+        bool includeDebtorRepayment = false,
+        double manualOilSaleTotal = 0,
+        double manualDefSaleTotal = 0)
     {
-        double dsmSettledRepayments = DebtorRepaymentAccountingHelper.SumSettledDsmRepayments(repaymentsList, allColTypes);
-        if (dsmSettledRepayments > 0)
+        var customerRepayments = repaymentsList
+            .Where(r => !r.CreditorName.Contains("DSM Loss", StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        double allSettledDebtorRepayments = customerRepayments.Sum(r => r.Amount);
+        double dsmSettledRepayments = DebtorRepaymentAccountingHelper.SumSettledDsmRepayments(customerRepayments, allColTypes);
+        double repaymentsAlreadyInBase = ResolveRepaymentsAlreadyInBaseCollections(
+            customerRepayments, allColTypes, dayEntries, isUnifiedMode);
+
+        if (repaymentsAlreadyInBase > 0.005)
         {
             breakdownList.Add(new CollectionCategoryDto
             {
                 Category = "DSM Debtor Recoveries Offset",
                 DescriptionWithBreakdown = "Less: DSM Debtor Recoveries (in Collections)",
-                Amount = -dsmSettledRepayments,
-                BaseAmount = -dsmSettledRepayments,
-                RecoveryAmount = dsmSettledRepayments,
+                Amount = -repaymentsAlreadyInBase,
+                BaseAmount = -repaymentsAlreadyInBase,
+                RecoveryAmount = repaymentsAlreadyInBase,
+                IsInformational = false
+            });
+        }
+
+        double includedRepaymentTotal = 0;
+        if (includeDebtorRepayment)
+        {
+            // All settled repayments (DSM + office/direct + settled bank/cheque) are represented once by Debtor Repayment.
+            breakdownList.RemoveAll(c => string.Equals(c.Category, "Bank / Cheque Recovery", StringComparison.OrdinalIgnoreCase) && c.IsInformational);
+            if (allSettledDebtorRepayments > 0.005)
+            {
+                breakdownList.Add(new CollectionCategoryDto
+                {
+                    Category = "Debtor Repayment",
+                    DescriptionWithBreakdown = "Debtor Repayment",
+                    Amount = allSettledDebtorRepayments,
+                    BaseAmount = allSettledDebtorRepayments,
+                    RecoveryAmount = allSettledDebtorRepayments,
+                    IsInformational = false
+                });
+                includedRepaymentTotal = allSettledDebtorRepayments;
+            }
+        }
+        else if (allSettledDebtorRepayments > 0.005)
+        {
+            // Keep Debtor Repayment separately visible without adding to Final Reconciliation Total.
+            breakdownList.Add(new CollectionCategoryDto
+            {
+                Category = "Debtor Repayment",
+                DescriptionWithBreakdown = "Debtor Repayment",
+                Amount = allSettledDebtorRepayments,
+                BaseAmount = 0,
+                RecoveryAmount = allSettledDebtorRepayments,
+                IsInformational = true
+            });
+        }
+
+        if (isUnifiedMode && manualOilSaleTotal > 0.005)
+        {
+            breakdownList.Add(new CollectionCategoryDto
+            {
+                Category = "Oil Sale",
+                DescriptionWithBreakdown = "Oil Sale",
+                Amount = manualOilSaleTotal,
+                BaseAmount = manualOilSaleTotal,
+                RecoveryAmount = 0,
+                IsInformational = false
+            });
+        }
+
+        if (isUnifiedMode && manualDefSaleTotal > 0.005)
+        {
+            breakdownList.Add(new CollectionCategoryDto
+            {
+                Category = "DEF Sale",
+                DescriptionWithBreakdown = "DEF Sale",
+                Amount = manualDefSaleTotal,
+                BaseAmount = manualDefSaleTotal,
+                RecoveryAmount = 0,
                 IsInformational = false
             });
         }
@@ -1584,7 +1831,7 @@ public class ReportService : IReportService
             }
         }
 
-        return dsmSettledRepayments;
+        return (dsmSettledRepayments, includedRepaymentTotal);
     }
 
     private static double ResolveEffectiveCash1Total(List<DsmEntry> entries, double aggregateCash1GrandTotal)
@@ -1746,8 +1993,12 @@ public class ReportService : IReportService
                 GrossSales = grossSales,
                 TotalInDirect = primary.TotalInDirect,
                 TotalCreditors = primary.TotalCreditors,
-                TotalCollection = primary.TotalCollection,
-                Mismatch = primary.TotalCollection - grossSales,
+                // Zero out TotalCollection before calling CalculateEntryTotals so calcTot computes
+                // purely from child payment records and accurately detects separate repayment additions.
+                TotalCollection = 0m,
+                Mismatch = primary.Mismatch,
+                OilSale = primary.OilSale,
+                DefSale = primary.DefSale,
                 CreatedAt = primary.CreatedAt,
                 UpdatedAt = primary.UpdatedAt
             };
@@ -1787,9 +2038,28 @@ public class ReportService : IReportService
             merged.PaymentCollection = primary.PaymentCollection ?? connectedSlaves.FirstOrDefault(s => s.PaymentCollection != null)?.PaymentCollection;
 
             var (calcGs, calcTot, calcMis) = CalculateEntryTotals(merged);
+            bool addedSeparately = primary.TotalCollection > (decimal)calcTot + 0.01m;
+            merged.IsRepaymentAddedSeparately = addedSeparately;
             merged.GrossSales = (decimal)calcGs;
-            merged.TotalCollection = (decimal)calcTot;
-            merged.Mismatch = (decimal)calcMis;
+            if (primary.TotalCollection > 0)
+            {
+                merged.TotalCollection = primary.TotalCollection;
+                merged.Mismatch = addedSeparately
+                    ? primary.Mismatch
+                    : (decimal)CalculateEntryTotals(new DsmEntry
+                    {
+                        GrossSales = (decimal)calcGs,
+                        TestingEntries = merged.TestingEntries,
+                        TotalCollection = primary.TotalCollection,
+                        Mismatch = primary.Mismatch,
+                        IsRepaymentAddedSeparately = false
+                    }).Mismatch;
+            }
+            else
+            {
+                merged.TotalCollection = (decimal)calcTot;
+                merged.Mismatch = (decimal)calcMis;
+            }
 
             mergedEntries.Add(merged);
         }

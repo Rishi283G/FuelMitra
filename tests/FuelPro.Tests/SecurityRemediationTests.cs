@@ -222,20 +222,43 @@ public class SecurityRemediationTests : IDisposable
                 return Json(HttpStatusCode.OK, new { success = true, key_version = nextVer });
             }
 
-            if (path.Contains("station-device-admin") && act == "update_role")
+            if (path.Contains("station-device-admin") && (act == "update_role" || act == "set_authorization" || act == "create_pairing_code"))
             {
-                if (devRole != "Primary")
-                    return Json(HttpStatusCode.Forbidden, new { success = false, code = "FORBIDDEN_NOT_PRIMARY", error = "Only Primary may update workstation roles." });
-                return Json(HttpStatusCode.OK, new { success = true });
-            }
+                var bearerHdrDev = req.Headers.Authorization?.Parameter ?? "";
+                var isDevJwt = bearerHdrDev.StartsWith("DEV-JWT:", StringComparison.Ordinal);
+                if (!isDevJwt)
+                {
+                    var opTok = GetHeader(req, "X-PyroSync-Operator-Token") ?? "";
+                    if (!string.IsNullOrWhiteSpace(opTok))
+                    {
+                        if (!OperatorTokens.TryGetValue(opTok, out var op) || !op.IsActive ||
+                            !string.Equals(op.StationId, stHdr, StringComparison.OrdinalIgnoreCase) ||
+                            !string.Equals(op.MachineId, mHdr, StringComparison.OrdinalIgnoreCase))
+                        {
+                            return Json(HttpStatusCode.Unauthorized, new { success = false, code = "OPERATOR_SESSION_EXPIRED", error = "Invalid operator session." });
+                        }
+                        if (string.Equals(op.Role, "Owner", StringComparison.OrdinalIgnoreCase))
+                        {
+                            return Json(HttpStatusCode.Forbidden, new { success = false, code = "OWNER_READ_ONLY", error = "Owner role cannot modify workstations." });
+                        }
+                    }
 
-            if (path.Contains("station-device-admin") && act == "create_pairing_code")
-            {
-                if (devRole != "Primary")
-                    return Json(HttpStatusCode.Forbidden, new { success = false, code = "FORBIDDEN_NOT_PRIMARY", error = "Only Primary may create pairing codes." });
-                var cleanCode = obj["pairing_code"]!.ToString().ToUpperInvariant();
-                PairingCodes[cleanCode] = new JObject { ["station_id"] = stHdr, ["IsUsed"] = false };
-                return Json(HttpStatusCode.OK, new { success = true, code = "CREATED" });
+                    if (devRole != "Primary")
+                    {
+                        return Json(HttpStatusCode.Forbidden, new { success = false, code = "FORBIDDEN_NOT_PRIMARY", error = "Only Primary or Developer may modify workstations." });
+                    }
+                }
+
+                if (act == "create_pairing_code")
+                {
+                    if (devRole != "Primary")
+                        return Json(HttpStatusCode.Forbidden, new { success = false, code = "FORBIDDEN_NOT_PRIMARY", error = "Only Primary may create pairing codes." });
+                    var cleanCode = obj["pairing_code"]!.ToString().ToUpperInvariant();
+                    PairingCodes[cleanCode] = new JObject { ["station_id"] = stHdr, ["IsUsed"] = false };
+                    return Json(HttpStatusCode.OK, new { success = true, code = "CREATED" });
+                }
+
+                return Json(HttpStatusCode.OK, new { success = true });
             }
 
             // Independent Actor Auth (Developer JWT vs StationOperatorSessions)
@@ -712,6 +735,94 @@ public class SecurityRemediationTests : IDisposable
         int sigIdx = sharedTs.IndexOf("crypto.subtle.verify", StringComparison.Ordinal);
         int nonceIdx = sharedTs.IndexOf("consume_security_request_nonce", StringComparison.Ordinal);
         Assert.True(sigIdx > 0 && nonceIdx > sigIdx, "ECDSA signature verification MUST execute before nonce consumption.");
+
+        // station-device-admin allows Primary ECDSA PoP for update_role/set_authorization/create_pairing_code without Developer JWT
+        var deviceAdminTs = File.ReadAllText(Path.Combine(repoRoot, "supabase", "functions", "station-device-admin", "index.ts"));
+        Assert.Contains("authorizePrimaryOrDeveloperAction", deviceAdminTs);
+        Assert.Contains("FORBIDDEN_NOT_PRIMARY", deviceAdminTs);
+        Assert.Contains("OWNER_READ_ONLY", deviceAdminTs);
+    }
+
+    [Fact]
+    public async Task PrimaryWorkstation_CanAssignRolesAndRevokeWithoutDeveloperCloudLogin_WhileSecondaryAndOwnerRemainBlocked()
+    {
+        var sim = new HardenedEdgeSimulator();
+        var (spPrim, idPrim, sessPrim, _) = BuildNode(sim, "STATION-P", "PC-PRIM", "Primary");
+        var (spSec, idSec, sessSec, _) = BuildNode(sim, "STATION-P", "PC-SEC", "Secondary");
+        using var _d1 = spPrim;
+        using var _d2 = spSec;
+
+        sim.RegisterDevice("STATION-P", "PC-PRIM", "Primary", idPrim.GetOrCreateDeviceKeyInfo().PublicKeySpkiBase64);
+        sim.RegisterDevice("STATION-P", "PC-SEC", "Secondary", idSec.GetOrCreateDeviceKeyInfo().PublicKeySpkiBase64);
+
+        // Local Developer login ONLY (no DeveloperCloudSession, no OperatorCloudSession)
+        Assert.True((await spPrim.GetRequiredService<AuthService>().LoginAsync("Developer", "9999")).Success);
+        Assert.Null(sessPrim.CurrentDeveloperSession);
+        Assert.Null(sessPrim.CurrentOperatorSession);
+
+        var primPairing = spPrim.GetRequiredService<StationPairingService>();
+        Assert.True((await primPairing.UpdateDeviceRoleAsync("STATION-P", "PC-SEC", "Tertiary")).Success);
+        Assert.True((await primPairing.SetDeviceAuthorizationAsync("STATION-P", "PC-SEC", false, "Visit revoke")).Success);
+        Assert.True((await primPairing.SetDeviceAuthorizationAsync("STATION-P", "PC-SEC", true, null)).Success);
+
+        // Owner operator token on Primary PC is still denied
+        sim.OperatorTokens["owner-tok-p"] = ("Owner", "Owner", "STATION-P", "PC-PRIM", true);
+        sessPrim.SetOperatorSession(new OperatorCloudSession("owner-tok-p", "Owner", "Owner", "STATION-P", "PC-PRIM", DateTimeOffset.UtcNow.AddMinutes(30)));
+        var ownerRevoke = await primPairing.SetDeviceAuthorizationAsync("STATION-P", "PC-SEC", false, "Should fail");
+        Assert.False(ownerRevoke.Success);
+
+        // Secondary without Developer Cloud JWT is still denied
+        var secPairing = spSec.GetRequiredService<StationPairingService>();
+        Assert.False((await secPairing.UpdateDeviceRoleAsync("STATION-P", "PC-SEC", "Primary")).Success);
+        Assert.False((await secPairing.SetDeviceAuthorizationAsync("STATION-P", "PC-PRIM", false, "Should fail")).Success);
+
+        // Secondary WITH Developer Cloud JWT succeeds
+        sessSec.SetDeveloperSession(new DeveloperCloudSession("DEV-JWT:dev-1", "dev@pyrosync.app", DateTimeOffset.UtcNow.AddHours(1)));
+        Assert.True((await secPairing.UpdateDeviceRoleAsync("STATION-P", "PC-SEC", "Tertiary")).Success);
+    }
+
+    [Fact]
+    public async Task DeveloperLocalLogin_DisablesDpapiGate_AndRecoversPortableAnonKey()
+    {
+        var sim = new HardenedEdgeSimulator();
+        var (sp, _, _, dbPath) = BuildNode(sim, "STATION-DPAPI", "PC-DPAPI-1", "Primary");
+        using var _d1 = sp;
+
+        var validAnonKey = BuildJwtWithRole("anon");
+        var portableBundle = WindowsDpapiProtection.ProtectStationPortableSecret("STATION-DPAPI", validAnonKey);
+
+        // Simulate a DB whose DPAPI-encrypted key cannot be decrypted on the current Windows profile,
+        // while carrying a valid portable bundle.
+        using (var db = sp.GetRequiredService<FuelProDbContext>())
+        {
+            var apiMeta = await db.AppMeta.FirstAsync(m => m.Key == "Sync.SupabaseApiKey");
+            apiMeta.Value = "dpapi:INVALID_CIPHER_FROM_OTHER_WINDOWS_PROFILE";
+            var bundleMeta = await db.AppMeta.FirstOrDefaultAsync(m => m.Key == "Sync.SupabaseClientKeyBundle");
+            if (bundleMeta == null)
+                db.AppMeta.Add(new AppMeta { Key = "Sync.SupabaseClientKeyBundle", Value = portableBundle });
+            else
+                bundleMeta.Value = portableBundle;
+            await db.SaveChangesAsync();
+            FuelProDbContext.InvalidateSyncMetadataCache();
+        }
+
+        var cfg = sp.GetRequiredService<SyncConfigService>();
+        var auth = sp.GetRequiredService<AuthService>();
+
+        // 1. Before Developer login: fail-closed DPAPI safeguard still requires re-registration
+        var preDevSettings = await cfg.GetSettingsAsync();
+        Assert.True(preDevSettings.RequiresReRegistration);
+        Assert.False(preDevSettings.SyncEnabled);
+        Assert.Equal(string.Empty, preDevSettings.SupabaseApiKey);
+        Assert.Equal(validAnonKey, preDevSettings.PortableRecoveredApiKey);
+
+        // 2. After local Developer login: DPAPI condition is bypassed and portable key is recovered
+        Assert.True((await auth.LoginAsync("Developer", "9999")).Success);
+        var devSettings = await cfg.GetSettingsAsync();
+        Assert.False(devSettings.RequiresReRegistration);
+        Assert.True(devSettings.SyncEnabled);
+        Assert.Equal(validAnonKey, devSettings.SupabaseApiKey);
+        Assert.Equal("PC-DPAPI-1", devSettings.MachineId);
     }
 }
 

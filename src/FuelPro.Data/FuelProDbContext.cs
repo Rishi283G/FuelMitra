@@ -270,7 +270,7 @@ public class FuelProDbContext : DbContext
         // PumpExpense
         modelBuilder.Entity<PumpExpense>(entity =>
         {
-            entity.HasIndex(e => e.ExpenseDate).IsUnique();
+            entity.HasIndex(e => e.ExpenseDate);
         });
 
         // PumpExpenseCategoryItem
@@ -861,6 +861,15 @@ public class FuelProDbContext : DbContext
         if (changes.Count == 0) return;
         CoalesceOrAddChangeLogs(changes);
         await base.SaveChangesAsync();
+    }
+
+    protected override void OnConfiguring(DbContextOptionsBuilder optionsBuilder)
+    {
+        if (optionsBuilder.Options.Extensions.Any(e => e.GetType().Name.Contains("Sqlite", StringComparison.OrdinalIgnoreCase)))
+        {
+            optionsBuilder.ReplaceService<Microsoft.EntityFrameworkCore.Migrations.IMigrationCommandExecutor, GuardedSqliteMigrationCommandExecutor>();
+        }
+        base.OnConfiguring(optionsBuilder);
     }
 
     private int GetPrimaryKeyValue(object entity)

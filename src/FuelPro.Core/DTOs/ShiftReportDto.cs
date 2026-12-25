@@ -70,6 +70,9 @@ public class ShiftReportDto
     // Oil & DEF Sales (Phase 3/4)
     public List<OilDefSaleDisplayRow> OilDefSales { get; set; } = new();
     public double OilDefSalesTotal { get; set; }
+    public double ManualOilSaleTotal { get; set; }
+    public double ManualDefSaleTotal { get; set; }
+    public double IncludedDebtorRepaymentsTotal { get; set; }
 
     // Standardized Collection Breakdown (16 categories)
     public List<CollectionCategoryDto> CollectionBreakdown { get; set; } = new();
@@ -152,6 +155,9 @@ public class DayReportDto
     // Oil & DEF Sales (Phase 3/4)
     public List<OilDefSaleDisplayRow> OilDefSales { get; set; } = new();
     public double OilDefSalesTotal { get; set; }
+    public double ManualOilSaleTotal { get; set; }
+    public double ManualDefSaleTotal { get; set; }
+    public double IncludedDebtorRepaymentsTotal { get; set; }
 
     // Standardized Collection Breakdown (16 categories)
     public List<CollectionCategoryDto> CollectionBreakdown { get; set; } = new();

@@ -21,16 +21,24 @@ namespace FuelPro.UI.ViewModels;
 public partial class NozzleReadingRow : ObservableObject
 {
     public Action? OnRowChanged { get; set; }
+    public Action? OnTestingChanged { get; set; }
 
     [ObservableProperty] private int _pumpId;
     public string PumpLabel => PumpId > 0 ? $"Pump {PumpId}" : "";
     [ObservableProperty] private int _nozzleNumber;
     [ObservableProperty] private string _fuelType = "";
+    [ObservableProperty] private string _tankName = "";
+    public string MeterLabel => PumpId > 0 && NozzleNumber > 0
+        ? $"P{PumpId}-N{NozzleNumber}"
+        : "";
     public string FuelTypeLabel => FuelPro.Core.Common.FuelTypeExtensions.ToFriendlyLabel(FuelType);
     public string UnitLabel => FuelPro.Core.Common.FuelTypeExtensions.GetUnitLabel(FuelType);
     [ObservableProperty] private double? _autoOpeningReading;
     [ObservableProperty] private double? _openingReading;
     [ObservableProperty] private double? _closingReading;
+    [ObservableProperty] private double? _testingLitres;
+    [ObservableProperty] private bool _isTestingEnabled = true;
+    [ObservableProperty] private double _testingAmount;
     [ObservableProperty] private double _saleLitres;
     [ObservableProperty] private double? _rate;
     [ObservableProperty] private double _amount;
@@ -50,6 +58,11 @@ public partial class NozzleReadingRow : ObservableObject
         Recalculate();
     }
     partial void OnClosingReadingChanged(double? value) => Recalculate();
+    partial void OnTestingLitresChanged(double? value)
+    {
+        TestingAmount = Math.Max(0, value ?? 0) * (Rate ?? 0);
+        OnTestingChanged?.Invoke();
+    }
     partial void OnRateChanged(double? value) => Recalculate();
 
     private void Recalculate()
@@ -57,6 +70,7 @@ public partial class NozzleReadingRow : ObservableObject
         HasValidationError = ClosingReading.HasValue && OpeningReading.HasValue && ClosingReading.Value < OpeningReading.Value;
         SaleLitres = Math.Max(0, (ClosingReading ?? 0) - (OpeningReading ?? 0));
         Amount = SaleLitres * (Rate ?? 0);
+        TestingAmount = Math.Max(0, TestingLitres ?? 0) * (Rate ?? 0);
         OnRowChanged?.Invoke();
     }
 }
@@ -509,15 +523,28 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     [ObservableProperty] private string _endTime = "08:00 PM";
     private double? _savedEntryGrossSales;
     private bool _isHydratingEntry;
+    private bool _hasPendingUiInput;
+    private bool _isExplicitEditSession;
+    public bool IsExplicitEditSession => _isExplicitEditSession && EditingEntryId.HasValue;
     private string? _savedFormSnapshot;
+
+    public void MarkPendingUiInput()
+    {
+        if (_isHydratingEntry || _isEditing) return;
+        _hasPendingUiInput = true;
+        if (IsSaved && !IsDirty)
+        {
+            IsDirty = true;
+        }
+    }
 
     public bool HasInProgressEntry
     {
         get
         {
             if (_isEditing) return true;
-            if (!string.IsNullOrWhiteSpace(DsmName)) return true;
-            if (NozzleReadings.Any(r => r.ClosingReading.HasValue || r.IsManualOpeningOverride)) return true;
+            if (!string.IsNullOrWhiteSpace(DsmName) && !_isAutoUnifiedDsmName) return true;
+            if (NozzleReadings.Any(r => r.ClosingReading.HasValue || r.IsManualOpeningOverride || (r.TestingLitres.HasValue && r.TestingLitres.Value > 0))) return true;
             if (OtpTransactions.Count > 0) return true;
             if (TidTransactions.Count > 0) return true;
             if (Debits.Count > 0) return true;
@@ -534,16 +561,17 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 !string.IsNullOrWhiteSpace(PhonePeTid) || !string.IsNullOrWhiteSpace(PhonePeBatch) ||
                 !string.IsNullOrWhiteSpace(PetroCardTid) || !string.IsNullOrWhiteSpace(PetroCardBatch)) return true;
             if (QrPayments.Count > 0 || KhandharePetroleumEntries.Count > 0) return true;
+            if ((ManualOilSale ?? 0) > 0 || (ManualDefSale ?? 0) > 0) return true;
             return false;
         }
     }
 
     private bool HasActiveUnsavedEdits()
     {
-        if (_isEditing) return true;
+        if (_isEditing || _hasPendingUiInput) return true;
         if (IsSaved) return IsDirty;
-        if (!string.IsNullOrWhiteSpace(DsmName)) return true;
-        if (NozzleReadings.Any(r => r.IsManualOpeningOverride || (r.ClosingReading.HasValue && !IsUnmodifiedAutoFilledClosing(r.NozzleNumber, r.ClosingReading.Value)))) return true;
+        if (!string.IsNullOrWhiteSpace(DsmName) && !_isAutoUnifiedDsmName) return true;
+        if (NozzleReadings.Any(r => r.IsManualOpeningOverride || (r.TestingLitres.HasValue && r.TestingLitres.Value > 0) || (r.ClosingReading.HasValue && !IsUnmodifiedAutoFilledClosing(r.NozzleNumber, r.ClosingReading.Value)))) return true;
         if (OtpTransactions.Count > 0) return true;
         if (TidTransactions.Count > 0) return true;
         if (Debits.Count > 0) return true;
@@ -560,6 +588,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             !string.IsNullOrWhiteSpace(PhonePeTid) || !string.IsNullOrWhiteSpace(PhonePeBatch) ||
             !string.IsNullOrWhiteSpace(PetroCardTid) || !string.IsNullOrWhiteSpace(PetroCardBatch)) return true;
         if (QrPayments.Count > 0 || KhandharePetroleumEntries.Count > 0) return true;
+        if ((ManualOilSale ?? 0) > 0 || (ManualDefSale ?? 0) > 0) return true;
         return false;
     }
 
@@ -786,12 +815,30 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     [ObservableProperty] private bool _hasTesting;
     [ObservableProperty] private double _oilSalesTotal;
     [ObservableProperty] private double _defSalesTotal;
+    [ObservableProperty] private double? _manualOilSale;
+    [ObservableProperty] private double? _manualDefSale;
     [ObservableProperty] private double _settledDebtorRepaymentsTotal;
     public double OilDefSalesTotal => OilSalesTotal + DefSalesTotal;
-    public bool HasOilSales => OilSalesTotal > 0.005;
-    public bool HasDefSales => DefSalesTotal > 0.005;
-    public bool HasOilDefSales => OilDefSalesTotal > 0.005;
+    public double EffectiveOilSaleDisplay => IsUnifiedModeActive ? (ManualOilSale ?? 0) : OilSalesTotal;
+    public double EffectiveDefSaleDisplay => IsUnifiedModeActive ? (ManualDefSale ?? 0) : DefSalesTotal;
+    public bool HasManualOilSale => (ManualOilSale ?? 0) > 0.005;
+    public bool HasManualDefSale => (ManualDefSale ?? 0) > 0.005;
+    public bool HasOilSales => EffectiveOilSaleDisplay > 0.005;
+    public bool HasDefSales => EffectiveDefSaleDisplay > 0.005;
+    public bool HasOilDefSales => (IsUnifiedModeActive ? ((ManualOilSale ?? 0) + (ManualDefSale ?? 0)) : OilDefSalesTotal) > 0.005;
     public bool HasSettledDebtorRepayments => SettledDebtorRepaymentsTotal > 0.005;
+    partial void OnManualOilSaleChanged(double? value)
+    {
+        NotifyOilDefTotalsChanged();
+        RecalculateAll();
+        UpdateDirtyState();
+    }
+    partial void OnManualDefSaleChanged(double? value)
+    {
+        NotifyOilDefTotalsChanged();
+        RecalculateAll();
+        UpdateDirtyState();
+    }
     [ObservableProperty] private double _totalPaymentIn;
     [ObservableProperty] private double _totalDebtors;
     [ObservableProperty] private double _finalAdjusted;
@@ -804,7 +851,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     public ObservableCollection<string> DsmOptions { get; } = new();
     public ObservableCollection<Creditor> Creditors { get; } = new();
 
+    private const string UnifiedDefaultDsmName = "Unified";
+    private bool _isAutoUnifiedDsmName;
     private bool _isEditing;
+    private bool _isLegacyScopedEdit;
     public string[] ShiftOptions { get; } = { "A", "B", "C" };
     public ObservableCollection<PumpDisplayItem> PumpOptions { get; } = new();
     public ObservableCollection<PumpDisplayItem> ConnectablePumpOptions { get; } = new();
@@ -825,6 +875,26 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     public bool IsPersonalLedgerEnabled => _featureToggleService?.IsFeatureEnabled("Operations_PersonalLedger", true) ?? true;
     public string PersonalLedgerTitle => _featureToggleService?.GetFeatureDisplayName("Operations_PersonalLedger", "Personal Ledger") ?? "Personal Ledger";
     public bool IsOtpMachineTrackingEnabled => _featureToggleService?.IsFeatureEnabled("Operations_OtpMachineTracking", true) ?? true;
+    public bool IsUnifiedDsmEntryEnabled => _featureToggleService?.IsFeatureEnabled("UnifiedDsmEntryEnabled", false) ?? false;
+    public bool IsUnifiedModeActive => IsUnifiedDsmEntryEnabled && !_isLegacyScopedEdit;
+    public bool IsPumpSelectorVisible => !IsUnifiedModeActive;
+    public bool IsShiftSelectorVisible => !IsUnifiedModeActive;
+    public string DebtorRepaymentSectionTitle => IsUnifiedModeActive ? "🤝 Debtor Repayment" : "🤝 Debtor Repayments (Direct to DSM)";
+    public bool ShowBottomTestingSection => ShowTesting && !IsUnifiedModeActive;
+    public bool IsClassicReconciliationVisible => !IsUnifiedModeActive;
+    public string UnifiedPumpsSummaryText
+    {
+        get
+        {
+            int pumpCount = 1 + (ActiveConnectedPumpIds?.Where(id => SelectedPump == null || id != SelectedPump.PumpId).Distinct().Count() ?? 0);
+            if (SelectedPump == null)
+            {
+                pumpCount = PumpOptions.Count;
+            }
+            return $"{pumpCount} Pump(s) · {NozzleReadings.Count} Nozzle(s)";
+        }
+    }
+    public double TotalExpensesDisplay => Expenses.Sum(e => e.Amount ?? 0) + KhandharePetroleumEntries.Sum(k => k.Amount ?? 0);
     private void OnCash1Changed()
     {
         OnPropertyChanged(nameof(ShowCash1DenominationFields));
@@ -1441,13 +1511,53 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 OnPropertyChanged(nameof(IsOpeningReadingReadOnly));
                 OnPropertyChanged(nameof(IsCollectionReductionEnabled));
                 OnPropertyChanged(nameof(IsDebtorRepaymentEnabled));
+                OnPropertyChanged(nameof(IsUnifiedDsmEntryEnabled));
+                OnPropertyChanged(nameof(IsUnifiedModeActive));
+                OnPropertyChanged(nameof(IsPumpSelectorVisible));
+                OnPropertyChanged(nameof(IsShiftSelectorVisible));
+                OnPropertyChanged(nameof(DebtorRepaymentSectionTitle));
+                OnPropertyChanged(nameof(ShowBottomTestingSection));
+                OnPropertyChanged(nameof(IsClassicReconciliationVisible));
+                OnPropertyChanged(nameof(UnifiedPumpsSummaryText));
+                NotifyOilDefTotalsChanged();
+                if (!_isEditing && !HasActiveUnsavedEdits() && !IsSaved)
+                {
+                    _isLegacyScopedEdit = false;
+                    OnPropertyChanged(nameof(IsUnifiedModeActive));
+                    OnPropertyChanged(nameof(IsPumpSelectorVisible));
+                    OnPropertyChanged(nameof(IsShiftSelectorVisible));
+                    OnPropertyChanged(nameof(DebtorRepaymentSectionTitle));
+                    OnPropertyChanged(nameof(ShowBottomTestingSection));
+                    OnPropertyChanged(nameof(IsClassicReconciliationVisible));
+                    NotifyOilDefTotalsChanged();
+                    if (IsUnifiedModeActive)
+                    {
+                        if (!string.Equals(SelectedShift, "A", StringComparison.OrdinalIgnoreCase))
+                        {
+                            SelectedShift = "A";
+                        }
+                        if (string.IsNullOrWhiteSpace(DsmName))
+                        {
+                            _isAutoUnifiedDsmName = true;
+                            DsmName = UnifiedDefaultDsmName;
+                        }
+                    }
+                    else if (!IsUnifiedModeActive && _isAutoUnifiedDsmName)
+                    {
+                        _isAutoUnifiedDsmName = false;
+                        DsmName = "";
+                    }
+                    RecalculateAll();
+                    LastNozzleLoadTask = RefreshOnUnifiedFeatureToggleChangedAsync();
+                }
                 _ = LoadDynamicCollectionTypesAsync();
             }
 
             var dispatcher = System.Windows.Application.Current?.Dispatcher;
-            if (dispatcher != null && !dispatcher.CheckAccess())
+            bool isTestEnv = string.Equals(Environment.GetEnvironmentVariable("FUELPRO_ENV"), "TEST", StringComparison.OrdinalIgnoreCase);
+            if (!isTestEnv && CanDispatchTo(dispatcher))
             {
-                dispatcher.BeginInvoke(ApplyFeatureChange);
+                dispatcher!.BeginInvoke(ApplyFeatureChange);
             }
             else
             {
@@ -1490,11 +1600,16 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
         _collectionTypesChangedHandler = () =>
         {
+            if (IsExplicitEditSession || HasActiveUnsavedEdits())
+            {
+                return;
+            }
             var dispatcher = System.Windows.Application.Current?.Dispatcher;
             if (dispatcher != null && !dispatcher.CheckAccess())
             {
                 dispatcher.BeginInvoke(async () =>
                 {
+                    if (IsExplicitEditSession || HasActiveUnsavedEdits()) return;
                     await LoadDynamicCollectionTypesAsync();
                     RecalculateAll();
                 });
@@ -1660,9 +1775,15 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                     return;
                 }
 
+                // Never wipe or reinitialize an active Edit session on background sync!
+                if (IsExplicitEditSession)
+                {
+                    return;
+                }
+
                 if (IsSaved && !IsDirty && !_isEditing)
                 {
-                    // Previously saved entry was already committed; reset completed state so incoming
+                    // Previously saved new entry was already committed; reset completed state so incoming
                     // remote readings immediately populate the fresh opening meters.
                     ClearForm();
                     return;
@@ -1698,6 +1819,19 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             _autoSaveTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(30) };
             _autoSaveTimer.Tick += (_, _) => SaveDraft();
             _autoSaveTimer.Start();
+        }
+
+        if (IsUnifiedModeActive)
+        {
+            if (!string.Equals(SelectedShift, "A", StringComparison.OrdinalIgnoreCase))
+            {
+                SelectedShift = "A";
+            }
+            if (string.IsNullOrWhiteSpace(DsmName))
+            {
+                _isAutoUnifiedDsmName = true;
+                DsmName = UnifiedDefaultDsmName;
+            }
         }
 
         LoadNozzlesForPump();
@@ -2314,12 +2448,38 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         await LoadNozzlesForPumpAsync();
     }
 
+    private async Task RefreshOnUnifiedFeatureToggleChangedAsync()
+    {
+        await ResolveActiveConnectionGroupAsync();
+        await LoadNozzlesForPumpAsync();
+    }
+
     private async Task ResolveActiveConnectionGroupAsync()
     {
         if (SelectedPump == null)
         {
             ActiveConnectedPumpIds = new List<int>();
             SelectedConnectedPump = null;
+            return;
+        }
+
+        if (IsUnifiedModeActive)
+        {
+            var allPumpIds = PumpConfiguration.GetPumpDisplayItems(SelectedDate)
+                .Select(p => p.PumpId)
+                .Distinct()
+                .OrderBy(id => id)
+                .ToList();
+            if (allPumpIds.Count > 0 && !allPumpIds.Contains(SelectedPump.PumpId))
+            {
+                SelectedPump = PumpOptions.FirstOrDefault()!;
+            }
+            SelectedConnectedPump = null;
+            ActiveConnectedPumpIds = SelectedPump != null
+                ? allPumpIds.Where(id => id != SelectedPump.PumpId).ToList()
+                : new List<int>();
+            OnPropertyChanged(nameof(ActiveConnectedPumpsDisplay));
+            OnPropertyChanged(nameof(UnifiedPumpsSummaryText));
             return;
         }
 
@@ -2420,6 +2580,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     }
     partial void OnDsmNameChanged(string value)
     {
+        if (!string.Equals(value?.Trim(), UnifiedDefaultDsmName, StringComparison.OrdinalIgnoreCase))
+        {
+            _isAutoUnifiedDsmName = false;
+        }
         _ = RefreshConnectedPumpGrossSalesAsync();
         UpdateDsmCumulativeSummary();
         UpdateDirtyState();
@@ -2474,6 +2638,11 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
     partial void OnSelectedConnectedPumpChanged(PumpDisplayItem? value)
     {
+        if (IsUnifiedModeActive && !_isEditing)
+        {
+            return;
+        }
+
         if (value != null && SelectedPump != null && value.PumpId != SelectedPump.PumpId)
         {
             if (!ActiveConnectedPumpIds.Contains(value.PumpId))
@@ -2546,7 +2715,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     {
         var generation = System.Threading.Interlocked.Increment(ref _nozzleLoadGeneration);
 
-        if (!_isEditing && SelectedPump != null && (ActiveConnectedPumpIds == null || ActiveConnectedPumpIds.Count == 0))
+        if (!_isEditing && SelectedPump != null && (IsUnifiedModeActive || ActiveConnectedPumpIds == null || ActiveConnectedPumpIds.Count == 0))
         {
             await ResolveActiveConnectionGroupAsync();
             if (generation != System.Threading.Volatile.Read(ref _nozzleLoadGeneration))
@@ -2559,6 +2728,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         {
             NozzleReadings.Clear();
             OpeningWarnings.Clear();
+            OnPropertyChanged(nameof(UnifiedPumpsSummaryText));
             return;
         }
 
@@ -2578,7 +2748,9 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         {
             nozzles.AddRange(PumpConfiguration.GetNozzlesForPump(pId, SelectedDate));
         }
-        nozzles = nozzles.Distinct().OrderBy(n => n).ToList();
+        nozzles = IsUnifiedModeActive
+            ? nozzles.Distinct().OrderBy(n => PumpConfiguration.GetPumpIdForNozzle(n, SelectedDate)).ThenBy(n => n).ToList()
+            : nozzles.Distinct().OrderBy(n => n).ToList();
 
         var (hsdRate, msIRate, msIIRate, cngRate) = await _dsmService.GetCurrentRatesAsync();
         var ratesMap = await _dsmService.GetFuelRatesMapAsync();
@@ -2667,13 +2839,13 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         }
 
         // Capture entered/existing values only right before atomic collection rebuild
-        var tempReadings = new Dictionary<int, (double? Opening, double? Closing, double? Rate, bool Override)>();
+        var tempReadings = new Dictionary<int, (double? Opening, double? Closing, double? Rate, bool Override, double? Testing)>();
         bool preserveCurrentEdits = preserveExistingRows || (!_isEditing && HasActiveUnsavedEdits());
         if (preserveCurrentEdits)
         {
             foreach (var r in NozzleReadings)
             {
-                tempReadings[r.NozzleNumber] = (r.OpeningReading, r.ClosingReading, r.Rate, r.IsManualOpeningOverride);
+                tempReadings[r.NozzleNumber] = (r.OpeningReading, r.ClosingReading, r.Rate, r.IsManualOpeningOverride, r.TestingLitres);
             }
         }
 
@@ -2737,6 +2909,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 ? ""
                 : $"No AGS/continuity opening found for Nozzle {n}. Please enter opening manually.";
 
+            double? preservedTesting = null;
             // Restore temp reading if available
             if (tempReadings.TryGetValue(n, out var temp))
             {
@@ -2746,24 +2919,30 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 }
                 if (temp.Closing.HasValue) closingReading = temp.Closing;
                 if (temp.Rate.HasValue) rate = temp.Rate.Value;
+                if (temp.Testing.HasValue) preservedTesting = temp.Testing;
             }
             else if (hasCurrentAgs && currentAgsRow != null)
             {
                 _autoFilledAgsClosingReadings[n] = currentAgsRow.ClosingReading;
             }
 
-            NozzleReadings.Add(new NozzleReadingRow
+            var nozzleRow = new NozzleReadingRow
             {
                 NozzleNumber = n,
                 PumpId = nozzlePumpId,
                 FuelType = PumpConfiguration.GetFuelTypeDisplayName(nozzlePumpId, n, SelectedDate),
+                TankName = tankName,
+                IsTestingEnabled = PumpConfiguration.IsTestingEnabledForTank(tankName),
                 AutoOpeningReading = openingReading,
                 OpeningReading = openingReading,
                 ClosingReading = closingReading,
+                TestingLitres = preservedTesting,
                 OpeningWarning = openingWarning,
                 Rate = rate,
                 OnRowChanged = RecalculateAll
-            });
+            };
+            nozzleRow.OnTestingChanged = () => SyncTestingRowFromNozzle(nozzleRow);
+            NozzleReadings.Add(nozzleRow);
             if (!hasAutoOpening)
             {
                 OpeningWarnings.Add(openingWarning);
@@ -2788,6 +2967,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         UpdateTestingVisibility();
         RebuildTestingRows(hsdRate, msIRate, msIIRate, cngRate);
         await RefreshConnectedPumpGrossSalesAsync();
+        OnPropertyChanged(nameof(UnifiedPumpsSummaryText));
         RecalculateAll();
     }
 
@@ -2864,17 +3044,20 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             return;
         }
 
-        var shiftResult = await App.Services.GetRequiredService<Core.Repositories.IShiftRepository>()
+        var services = _serviceProvider ?? App.Services;
+        var shiftResult = await services.GetRequiredService<Core.Repositories.IShiftRepository>()
             .GetShiftAsync(SelectedDate, SelectedShift);
         if (!shiftResult.Success || shiftResult.Data == null)
         {
             var pList = string.Join(", ", effectiveConnectedPumps);
-            ConnectedPumpStatus = $"Connected pump(s) {pList} will be included after entries are saved.";
+            ConnectedPumpStatus = IsUnifiedModeActive
+                ? $"Unified Mode: All {1 + effectiveConnectedPumps.Count} configured pumps ({NozzleReadings.Count} nozzles) loaded on one sheet."
+                : $"Connected pump(s) {pList} will be included after entries are saved.";
             RecalculateAll();
             return;
         }
 
-        var entriesResult = await App.Services.GetRequiredService<IDsmEntryRepository>()
+        var entriesResult = await services.GetRequiredService<IDsmEntryRepository>()
             .GetEntriesForShiftAsync(shiftResult.Data.ShiftId);
         if (!entriesResult.Success || entriesResult.Data == null)
         {
@@ -2884,7 +3067,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
         double totalConnectedGross = 0;
         var foundPumps = new List<int>();
-        var repo = App.Services.GetRequiredService<IDsmEntryRepository>();
+        var repo = services.GetRequiredService<IDsmEntryRepository>();
 
         foreach (var connPumpId in effectiveConnectedPumps)
         {
@@ -2925,14 +3108,21 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         ConnectedPumpGrossSales = totalConnectedGross;
         if (effectiveConnectedPumps.Count > 0)
         {
-            var pList = string.Join(", ", effectiveConnectedPumps.Select(p => $"Pump {p}"));
-            if (foundPumps.Count > 0)
+            if (IsUnifiedModeActive)
             {
-                ConnectedPumpStatus = $"Primary: Pump {SelectedPump?.PumpId} | Connected: {pList} | Included sales: ₹{ConnectedPumpGrossSales:N2}";
+                ConnectedPumpStatus = $"Unified Mode: All {1 + effectiveConnectedPumps.Count} configured pumps ({NozzleReadings.Count} nozzles) loaded on one sheet.";
             }
             else
             {
-                ConnectedPumpStatus = $"Primary: Pump {SelectedPump?.PumpId} | Connected: {pList} (Partitioned across {1 + effectiveConnectedPumps.Count} pumps)";
+                var pList = string.Join(", ", effectiveConnectedPumps.Select(p => $"Pump {p}"));
+                if (foundPumps.Count > 0)
+                {
+                    ConnectedPumpStatus = $"Primary: Pump {SelectedPump?.PumpId} | Connected: {pList} | Included sales: ₹{ConnectedPumpGrossSales:N2}";
+                }
+                else
+                {
+                    ConnectedPumpStatus = $"Primary: Pump {SelectedPump?.PumpId} | Connected: {pList} (Partitioned across {1 + effectiveConnectedPumps.Count} pumps)";
+                }
             }
         }
 
@@ -2960,6 +3150,46 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         ShowTesting = true;
         ShowMsTesting = true;
         ShowHsdTesting = true;
+        OnPropertyChanged(nameof(ShowBottomTestingSection));
+    }
+
+    private bool _isSyncingTesting;
+
+    private void SyncTestingRowFromNozzle(NozzleReadingRow nozzle)
+    {
+        if (_isSyncingTesting) return;
+        _isSyncingTesting = true;
+        try
+        {
+            var match = TestingRows.FirstOrDefault(t => t.NozzleNumber == nozzle.NozzleNumber);
+            if (match != null)
+            {
+                match.Litres = nozzle.TestingLitres;
+                match.Rate = nozzle.Rate;
+            }
+        }
+        finally
+        {
+            _isSyncingTesting = false;
+        }
+    }
+
+    private void SyncNozzleFromTestingRow(TestingRow testRow)
+    {
+        if (_isSyncingTesting) return;
+        _isSyncingTesting = true;
+        try
+        {
+            var match = NozzleReadings.FirstOrDefault(n => n.NozzleNumber == testRow.NozzleNumber);
+            if (match != null)
+            {
+                match.TestingLitres = testRow.Litres;
+            }
+        }
+        finally
+        {
+            _isSyncingTesting = false;
+        }
     }
 
     private void RebuildTestingRows(double hsdRate, double msIRate, double msIIRate, double cngRate)
@@ -2974,17 +3204,22 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 continue;
             }
 
-            double? prevLitres = existingTesting.TryGetValue(nozzle.NozzleNumber, out var l) ? l : null;
+            double? prevLitres = nozzle.TestingLitres ?? (existingTesting.TryGetValue(nozzle.NozzleNumber, out var l) ? l : null);
 
-            TestingRows.Add(new TestingRow
+            var testingRow = new TestingRow
             {
                 NozzleNumber = nozzle.NozzleNumber,
                 FuelType = $"Nozzle {nozzle.NozzleNumber} ({nozzle.FuelType})",
                 TankName = tank,
                 Rate = nozzle.Rate,
-                Litres = prevLitres,
-                OnRowChanged = RecalculateAll
-            });
+                Litres = prevLitres
+            };
+            testingRow.OnRowChanged = () =>
+            {
+                SyncNozzleFromTestingRow(testingRow);
+                RecalculateAll();
+            };
+            TestingRows.Add(testingRow);
         }
     }
 
@@ -3169,6 +3404,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         TotalDebtors = (double)calc.TotalCreditors;
         FinalAdjusted = (double)calc.TotalCollection;
         Difference = (double)calc.Mismatch;
+        OnPropertyChanged(nameof(TotalExpensesDisplay));
         UpdateCollectionTypeTotals();
         UpdateDirtyState();
     }
@@ -3405,6 +3641,8 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
               .Append((k.Amount ?? 0).ToString("F2", System.Globalization.CultureInfo.InvariantCulture)).Append(';');
         }
         sb.Append('|');
+        sb.Append((ManualOilSale ?? 0).ToString("F2", System.Globalization.CultureInfo.InvariantCulture)).Append(';')
+          .Append((ManualDefSale ?? 0).ToString("F2", System.Globalization.CultureInfo.InvariantCulture)).Append('|');
 
         // QrPayments
         foreach (var q in QrPayments.OrderBy(x => x.TargetDsmName).ThenBy(x => x.Amount))
@@ -3769,8 +4007,11 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 qrModels,
                 connectedPumpIds: ActiveConnectedPumpIds,
                 suppressChangeNotification: true,
-                productSales: (decimal)OilDefSalesTotal,
-                settledDebtorRepayments: (decimal)settledRepaymentsAmt);
+                productSales: IsUnifiedModeActive ? 0m : (decimal)OilDefSalesTotal,
+                settledDebtorRepayments: (decimal)settledRepaymentsAmt,
+                oilSale: (decimal)(ManualOilSale ?? 0),
+                defSale: (decimal)(ManualDefSale ?? 0),
+                includeSettledRepaymentsInCollection: IsUnifiedModeActive);
 
             if (result.Success)
             {
@@ -3808,6 +4049,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 await LoadShiftEntriesAsync();
 
                 IsSaveOutcomeUncertain = false;
+                _hasPendingUiInput = false;
                 _savedFormSnapshot = CaptureFormSnapshot();
                 IsSaved = true;
                 IsDirty = false;
@@ -4029,9 +4271,24 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     [RelayCommand]
     public void ClearForm()
     {
-        DsmName = "";
-        EditingEntryId = null;
         _isEditing = false;
+        _isLegacyScopedEdit = false;
+        _isExplicitEditSession = false;
+        _isAutoUnifiedDsmName = IsUnifiedModeActive;
+        DsmName = IsUnifiedModeActive ? UnifiedDefaultDsmName : "";
+        if (IsUnifiedModeActive && !string.Equals(SelectedShift, "A", StringComparison.OrdinalIgnoreCase))
+        {
+            SelectedShift = "A";
+        }
+        EditingEntryId = null;
+        OnPropertyChanged(nameof(IsUnifiedModeActive));
+        OnPropertyChanged(nameof(IsPumpSelectorVisible));
+        OnPropertyChanged(nameof(IsShiftSelectorVisible));
+        OnPropertyChanged(nameof(DebtorRepaymentSectionTitle));
+        OnPropertyChanged(nameof(ShowBottomTestingSection));
+        OnPropertyChanged(nameof(IsClassicReconciliationVisible));
+        OnPropertyChanged(nameof(UnifiedPumpsSummaryText));
+        _hasPendingUiInput = false;
         IsSaved = false;
         IsDirty = false;
         IsSaveOutcomeUncertain = false;
@@ -4062,6 +4319,8 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasDebtorRepayments));
         OilSalesTotal = 0;
         DefSalesTotal = 0;
+        ManualOilSale = null;
+        ManualDefSale = null;
         SettledDebtorRepaymentsTotal = 0;
         NotifyOilDefTotalsChanged();
         OnPropertyChanged(nameof(HasSettledDebtorRepayments));
@@ -4111,9 +4370,11 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     public async Task HydrateFromEntryAsync(DsmEntry entry)
     {
         _isEditing = true;
+        _isExplicitEditSession = true;
         IsSaved = true;
         try
         {
+            _isAutoUnifiedDsmName = false;
             EditingEntryId = entry.DsmEntryId;
             DsmName = entry.DsmName;
 
@@ -4145,6 +4406,26 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             }
 
             ActiveConnectedPumpIds = effectiveConnectedIds.Distinct().Where(id => id != entry.PumpId).ToList();
+            var entryDateForMode = entry.Shift?.ShiftDate ?? SelectedDate;
+            var configuredPumpIds = PumpConfiguration.GetPumpDisplayItems(entryDateForMode)
+                .Select(p => p.PumpId)
+                .Distinct()
+                .ToList();
+            var entryPumpIds = new HashSet<int>(ActiveConnectedPumpIds) { entry.PumpId };
+            _isLegacyScopedEdit = IsUnifiedDsmEntryEnabled
+                && configuredPumpIds.Count > 0
+                && !configuredPumpIds.All(id => entryPumpIds.Contains(id));
+            OnPropertyChanged(nameof(IsUnifiedModeActive));
+            OnPropertyChanged(nameof(IsPumpSelectorVisible));
+            OnPropertyChanged(nameof(IsShiftSelectorVisible));
+            OnPropertyChanged(nameof(DebtorRepaymentSectionTitle));
+            OnPropertyChanged(nameof(ShowBottomTestingSection));
+            OnPropertyChanged(nameof(IsClassicReconciliationVisible));
+            OnPropertyChanged(nameof(UnifiedPumpsSummaryText));
+            ManualOilSale = entry.OilSale > 0 ? (double)entry.OilSale : null;
+            ManualDefSale = entry.DefSale > 0 ? (double)entry.DefSale : null;
+            NotifyOilDefTotalsChanged();
+
             if (ActiveConnectedPumpIds.Count > 0)
             {
                 var firstConnId = ActiveConnectedPumpIds[0];
@@ -4156,7 +4437,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 SelectedConnectedPump = null;
             }
 
-            var repo = App.Services.GetRequiredService<IDsmEntryRepository>();
+            var repo = (_serviceProvider ?? App.Services).GetRequiredService<IDsmEntryRepository>();
             var allSlaveEntries = new List<DsmEntry>();
 
             if (ActiveConnectedPumpIds.Count > 0)
@@ -4488,7 +4769,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             {
                 try
                 {
-                    using var db = App.Services.GetRequiredService<FuelPro.Data.FuelProDbContext>();
+                    using var db = (_serviceProvider ?? App.Services).GetRequiredService<FuelPro.Data.FuelProDbContext>();
                     var shiftDate = entry.Shift.ShiftDate.Date;
                     var unlinkedKp = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.ToListAsync(
                         db.KhandharePetroleumEntries
@@ -4524,7 +4805,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             {
                 try
                 {
-                    using var db = App.Services.GetRequiredService<FuelPro.Data.FuelProDbContext>();
+                    using var db = (_serviceProvider ?? App.Services).GetRequiredService<FuelPro.Data.FuelProDbContext>();
                     var audit = await Microsoft.EntityFrameworkCore.EntityFrameworkQueryableExtensions.FirstOrDefaultAsync(
                         db.DsmApprovalAudits
                             .Where(a => a.ApprovedDataJson.Contains($"\"DsmEntryId\":{entry.DsmEntryId}") 
@@ -4669,6 +4950,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                 {
                     match.Litres = testEntry.Litres;
                     match.Rate = testEntry.Rate;
+                    SyncNozzleFromTestingRow(match);
                 }
             }
 
@@ -4741,6 +5023,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
 
             RecalculateAll();
             _savedFormSnapshot = CaptureFormSnapshot();
+            _hasPendingUiInput = false;
             IsSaved = true;
             IsDirty = false;
             IsSaveOutcomeUncertain = false;
@@ -4824,7 +5107,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     {
         try
         {
-            var repo = App.Services.GetRequiredService<IDsmEntryRepository>();
+            var repo = (_serviceProvider ?? App.Services).GetRequiredService<IDsmEntryRepository>();
             var fullResult = await repo.GetFullEntryAsync(dsmEntryId);
             if (!fullResult.Success || fullResult.Data == null)
             {
@@ -5206,6 +5489,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
     private void NotifyOilDefTotalsChanged()
     {
         OnPropertyChanged(nameof(OilDefSalesTotal));
+        OnPropertyChanged(nameof(EffectiveOilSaleDisplay));
+        OnPropertyChanged(nameof(EffectiveDefSaleDisplay));
+        OnPropertyChanged(nameof(HasManualOilSale));
+        OnPropertyChanged(nameof(HasManualDefSale));
         OnPropertyChanged(nameof(HasOilSales));
         OnPropertyChanged(nameof(HasDefSales));
         OnPropertyChanged(nameof(HasOilDefSales));
@@ -5531,8 +5818,11 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
                     Amount = (decimal)x.Amount
                 })
                 .ToList(),
-            ProductSales = (decimal)OilDefSalesTotal,
-            SettledDebtorRepayments = (decimal)ComputeSettledDebtorRepayments()
+            ProductSales = IsUnifiedModeActive ? 0m : (decimal)OilDefSalesTotal,
+            OilSale = (decimal)(ManualOilSale ?? 0),
+            DefSale = (decimal)(ManualDefSale ?? 0),
+            SettledDebtorRepayments = (decimal)ComputeSettledDebtorRepayments(),
+            IncludeSettledDebtorRepaymentsInCollection = IsUnifiedModeActive
         });
     }
 
@@ -5567,6 +5857,11 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             if (row.SaleLitres < 0)
             {
                 errors.Add($"Sale litres cannot be negative for Nozzle {row.NozzleNumber}.");
+                row.HasValidationError = true;
+            }
+            if (row.TestingLitres.HasValue && row.TestingLitres.Value < 0)
+            {
+                errors.Add($"Testing litres cannot be negative for Nozzle {row.NozzleNumber}.");
                 row.HasValidationError = true;
             }
             if (row.Rate.Value <= 0)
@@ -5622,6 +5917,15 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             if (!qr.Amount.HasValue || qr.Amount.Value <= 0) errors.Add($"Cross-DSM QR amount must be greater than zero for {qr.TargetDsmName}.");
         }
         if (string.IsNullOrWhiteSpace(DsmName)) errors.Add("DSM Name is required.");
+
+        if (ManualOilSale.HasValue && ManualOilSale.Value < 0)
+        {
+            errors.Add("Oil Sale amount cannot be negative.");
+        }
+        if (ManualDefSale.HasValue && ManualDefSale.Value < 0)
+        {
+            errors.Add("DEF Sale amount cannot be negative.");
+        }
 
         if (!ValidateReduction(out var redErr))
         {
@@ -6079,14 +6383,49 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             breakdownList.Add(new CollectionCategoryDto { Category = "Collection Reduction", Amount = -(CollectionReduction ?? 0), BaseAmount = -(CollectionReduction ?? 0) });
         }
 
-        double totalFuelCollection = breakdownList.Where(b => !b.IsInformational).Sum(b => b.Amount);
-        double authoritativeCollection = totalFuelCollection > 0 ? totalFuelCollection : FinalAdjusted;
-        double authoritativeGross = NetGrossSales > 0 ? NetGrossSales : GrossSales;
+        double settledDebtorRepayments = ComputeSettledDebtorRepayments();
         double totalDebtorRepayments = DebtorRepayments
             .Where(r => (r.Amount ?? 0) > 0)
             .Sum(r => r.Amount ?? 0);
-        double settledDebtorRepayments = ComputeSettledDebtorRepayments();
-        double authoritativeMismatch = authoritativeCollection - (authoritativeGross + OilDefSalesTotal + settledDebtorRepayments);
+
+        if (IsUnifiedModeActive && settledDebtorRepayments > 0)
+        {
+            breakdownList.Add(new CollectionCategoryDto
+            {
+                Category = "Debtor Repayment",
+                Amount = settledDebtorRepayments,
+                BaseAmount = settledDebtorRepayments
+            });
+        }
+
+        double printOilTotal = IsUnifiedModeActive ? (ManualOilSale ?? 0) : OilSalesTotal;
+        double printDefTotal = IsUnifiedModeActive ? (ManualDefSale ?? 0) : DefSalesTotal;
+        double printOilDefTotal = IsUnifiedModeActive ? (printOilTotal + printDefTotal) : OilDefSalesTotal;
+
+        if (IsUnifiedModeActive && printOilTotal > 0.005)
+        {
+            breakdownList.Add(new CollectionCategoryDto
+            {
+                Category = "Oil Sale",
+                Amount = printOilTotal,
+                BaseAmount = printOilTotal
+            });
+        }
+        if (IsUnifiedModeActive && printDefTotal > 0.005)
+        {
+            breakdownList.Add(new CollectionCategoryDto
+            {
+                Category = "DEF Sale",
+                Amount = printDefTotal,
+                BaseAmount = printDefTotal
+            });
+        }
+
+        double totalFuelCollection = breakdownList.Where(b => !b.IsInformational).Sum(b => b.Amount);
+        double authoritativeCollection = totalFuelCollection > 0 ? totalFuelCollection : FinalAdjusted;
+        double authoritativeGross = NetGrossSales > 0 ? NetGrossSales : GrossSales;
+        double expectedGrossForRecon = authoritativeGross + printOilDefTotal + settledDebtorRepayments;
+        double authoritativeMismatch = authoritativeCollection - expectedGrossForRecon;
 
         var recon = new DsmReconciliationPrintBlock
         {
@@ -6094,10 +6433,10 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             TotalSales              = authoritativeGross,
             DebtorRepaymentsAdded   = totalDebtorRepayments,
             SettledDebtorRepayments = settledDebtorRepayments,
-            OilTotal                = OilSalesTotal,
-            DefTotal                = DefSalesTotal,
-            OilDefSalesTotal        = OilDefSalesTotal,
-            ExpectedGrossAmount     = authoritativeGross + OilDefSalesTotal + settledDebtorRepayments,
+            OilTotal                = printOilTotal,
+            DefTotal                = printDefTotal,
+            OilDefSalesTotal        = printOilDefTotal,
+            ExpectedGrossAmount     = expectedGrossForRecon,
             TotalCollection         = authoritativeCollection,
             Creditors               = TotalDebtors,
             Testing                 = testAmt,
@@ -6125,7 +6464,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             Date         = SelectedDate.ToString("dd/MM/yyyy", System.Globalization.CultureInfo.InvariantCulture),
             Shift        = SelectedShift,
             DsmName      = DsmName,
-            PumpNo       = SelectedPump?.DisplayText ?? "",
+            PumpNo       = IsUnifiedModeActive ? "All Pumps (Unified)" : (SelectedPump?.DisplayText ?? ""),
             PrintedAt    = DateTime.Now.ToString("dd/MM/yyyy hh:mm tt", System.Globalization.CultureInfo.InvariantCulture),
             StartTime    = printTimings.StartTime,
             EndTime      = printTimings.EndTime,
@@ -6136,7 +6475,7 @@ public partial class DsmEntryViewModel : ObservableObject, IDisposable
             Cash1Denom   = cash1Denom,
             CashDenom    = cashDenom,
             Cash3Denom   = cash3Denom,
-            ConnectedPumpsDisplay = ActiveConnectedPumpsDisplay,
+            ConnectedPumpsDisplay = IsUnifiedModeActive ? UnifiedPumpsSummaryText : ActiveConnectedPumpsDisplay,
             CumulativeFuelSales = cumulativeSales,
             Creditors    = creditors,
             TotalCreditors = TotalDebtors,

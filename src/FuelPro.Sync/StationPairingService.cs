@@ -42,6 +42,17 @@ public sealed record OperatorEnrollmentReport(
     int FailedCount,
     IReadOnlyList<OperatorEnrollmentItemResult> Items);
 
+public sealed record StationLicenseProof(
+    string CustomerName,
+    string DeviceId,
+    string LicenseKey,
+    string ProductCode);
+
+public interface IStationLicenseProofProvider
+{
+    StationLicenseProof? GetValidLicenseProof();
+}
+
 /// <summary>
 /// Manages station workstation enrollment, cryptographic key lifecycle, pairing,
 /// role administration, and heartbeat authorization via 'station-device-admin'.
@@ -55,18 +66,28 @@ public class StationPairingService
     private readonly SyncConfigService _configService;
     private readonly SupabaseHttpClient _httpClient;
     private readonly IOperatorSessionService? _operatorSessionService;
+    private readonly IStationLicenseProofProvider? _licenseProofProvider;
     private readonly ILogger _logger = Log.ForContext<StationPairingService>();
+    private DateTimeOffset _lastAutoRegAttemptUtc = DateTimeOffset.MinValue;
     public bool LastListUsedOfflineCache { get; private set; }
     public string? LastListCacheNote { get; private set; }
+    public string? LastListError { get; private set; }
+
+    private static string ResolveEffectiveApiKey(SyncSettings settings) =>
+        !string.IsNullOrWhiteSpace(settings.SupabaseApiKey)
+            ? settings.SupabaseApiKey
+            : settings.PortableRecoveredApiKey;
 
     public StationPairingService(
         SyncConfigService configService,
         SupabaseHttpClient httpClient,
-        IOperatorSessionService? operatorSessionService = null)
+        IOperatorSessionService? operatorSessionService = null,
+        IStationLicenseProofProvider? licenseProofProvider = null)
     {
         _configService = configService ?? throw new ArgumentNullException(nameof(configService));
         _httpClient = httpClient ?? throw new ArgumentNullException(nameof(httpClient));
         _operatorSessionService = operatorSessionService ?? configService.OperatorSessionService;
+        _licenseProofProvider = licenseProofProvider;
     }
 
     private IOperatorSessionService? Sessions => _operatorSessionService ?? _configService.OperatorSessionService;
@@ -84,9 +105,10 @@ public class StationPairingService
         try
         {
             var settings = await _configService.GetSettingsAsync();
+            var effectiveApiKey = ResolveEffectiveApiKey(settings);
             if (string.IsNullOrWhiteSpace(settings.StationId) ||
                 string.IsNullOrWhiteSpace(settings.SupabaseUrl) ||
-                string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
+                string.IsNullOrWhiteSpace(effectiveApiKey))
             {
                 return Result<PairingCodeGenerationResult>.Fail("Sync is not configured on this machine. Configure cloud connection before pairing secondary computers.");
             }
@@ -100,7 +122,7 @@ public class StationPairingService
             if (!IsValidHttpUrl(settings.SupabaseUrl))
                 return Result<PairingCodeGenerationResult>.Fail("Supabase Project URL is invalid. Expected a valid http:// or https:// URL.");
 
-            if (PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(settings.SupabaseApiKey))
+            if (PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(effectiveApiKey))
             {
                 _logger.Error("Security violation: Station credentials contain a service_role key. Pairing only allows client-safe anon keys.");
                 return Result<PairingCodeGenerationResult>.Fail("Security violation: Station credentials contain an administrative service_role key.");
@@ -119,7 +141,7 @@ public class StationPairingService
             var bootstrapRes = PairingBootstrapCrypto.CreateBootstrapToken(
                 normStation,
                 settings.SupabaseUrl,
-                settings.SupabaseApiKey,
+                effectiveApiKey,
                 formattedCode,
                 expiresAt);
             if (!bootstrapRes.Success || string.IsNullOrEmpty(bootstrapRes.Data))
@@ -141,7 +163,7 @@ public class StationPairingService
                 _configService.IdentityProvider,
                 Sessions,
                 settings.SupabaseUrl,
-                settings.SupabaseApiKey,
+                effectiveApiKey,
                 EdgeFunctionName,
                 "create_pairing_code",
                 normStation,
@@ -377,16 +399,19 @@ public class StationPairingService
         var list = new List<StationDevice>();
         LastListUsedOfflineCache = false;
         LastListCacheNote = null;
+        LastListError = null;
         if (string.IsNullOrWhiteSpace(stationId)) return list;
 
         var normStation = stationId.Trim().ToUpperInvariant();
         try
         {
             var localSettings = await _configService.GetSettingsAsync();
+            var effectiveApiKey = ResolveEffectiveApiKey(localSettings);
             if (string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) ||
-                string.IsNullOrWhiteSpace(localSettings.SupabaseApiKey) ||
+                string.IsNullOrWhiteSpace(effectiveApiKey) ||
                 string.IsNullOrWhiteSpace(localSettings.MachineId))
             {
+                LastListError = "Cloud URL, Client API Key, and Machine ID are required to load workstations.";
                 return await LoadCachedDevicesAsync(normStation, list);
             }
 
@@ -404,7 +429,7 @@ public class StationPairingService
                 _configService.IdentityProvider,
                 Sessions,
                 localSettings.SupabaseUrl,
-                localSettings.SupabaseApiKey,
+                effectiveApiKey,
                 EdgeFunctionName,
                 "list_devices",
                 normStation,
@@ -413,16 +438,19 @@ public class StationPairingService
                 preferDeveloperJwt: true,
                 includeDeviceSignature: true);
 
+            var json = await resp.Content.ReadAsStringAsync();
+            var obj = TryParseJson(json);
+
             if (!resp.IsSuccessStatusCode)
             {
-                _logger.Warning("Failed to list station devices via Edge Function ({StatusCode}); falling back to local cache.", (int)resp.StatusCode);
+                LastListError = ExtractError(resp.StatusCode, obj, json, "load station workstations");
+                _logger.Warning("Failed to list station devices via Edge Function ({StatusCode}: {Error}); falling back to local cache.", (int)resp.StatusCode, LastListError);
                 return await LoadCachedDevicesAsync(normStation, list);
             }
 
-            var json = await resp.Content.ReadAsStringAsync();
-            var obj = TryParseJson(json);
             if (obj?["devices"] is not JArray arr)
             {
+                LastListError = "Unexpected response from workstation directory service.";
                 return await LoadCachedDevicesAsync(normStation, list);
             }
 
@@ -448,6 +476,7 @@ public class StationPairingService
         }
         catch (Exception ex)
         {
+            LastListError = ex.Message;
             _logger.Warning(ex, "Failed to list station devices from cloud; returning local cache if available.");
             return await LoadCachedDevicesAsync(normStation, list);
         }
@@ -481,10 +510,11 @@ public class StationPairingService
         try
         {
             var settings = await _configService.GetSettingsAsync();
+            var effectiveApiKey = ResolveEffectiveApiKey(settings);
             if (string.IsNullOrWhiteSpace(settings.StationId) ||
                 string.IsNullOrWhiteSpace(settings.MachineId) ||
                 string.IsNullOrWhiteSpace(settings.SupabaseUrl) ||
-                string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
+                string.IsNullOrWhiteSpace(effectiveApiKey))
             {
                 return Result<string>.Fail("Cloud connection and station identity must be configured before registering this computer.");
             }
@@ -518,7 +548,7 @@ public class StationPairingService
                 _configService.IdentityProvider,
                 Sessions,
                 settings.SupabaseUrl,
-                settings.SupabaseApiKey,
+                effectiveApiKey,
                 EdgeFunctionName,
                 "register_device",
                 normStation,
@@ -548,15 +578,123 @@ public class StationPairingService
         }
     }
 
+    /// <summary>
+    /// Automatically registers a copied or newly provisioned workstation under its existing StationId
+    /// when the local machine holds a valid PyroSync station license and portable anon API key.
+    /// Generates/uses this machine's own unique MachineId and ECDSA P-256 keypair.
+    /// </summary>
+    public async Task<Result<string>> TryAutoRegisterWithLicenseAsync(SyncSettings? currentSettings = null)
+    {
+        try
+        {
+            var settings = currentSettings ?? await _configService.GetSettingsAsync();
+            if (!settings.RequiresReRegistration || settings.IsDeviceRevoked)
+                return Result<string>.Ok(settings.ComputerRole);
+
+            if ((DateTimeOffset.UtcNow - _lastAutoRegAttemptUtc) < TimeSpan.FromSeconds(30))
+                return Result<string>.Fail("Automatic station registration cooldown active.");
+            _lastAutoRegAttemptUtc = DateTimeOffset.UtcNow;
+
+            var effectiveApiKey = !string.IsNullOrWhiteSpace(settings.SupabaseApiKey)
+                ? settings.SupabaseApiKey
+                : settings.PortableRecoveredApiKey;
+
+            if (string.IsNullOrWhiteSpace(settings.StationId) ||
+                string.IsNullOrWhiteSpace(settings.MachineId) ||
+                string.IsNullOrWhiteSpace(settings.SupabaseUrl) ||
+                string.IsNullOrWhiteSpace(effectiveApiKey) ||
+                PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(effectiveApiKey))
+            {
+                return Result<string>.Fail("Cloud URL, Station ID, and client API key are required for automatic re-registration.");
+            }
+
+            var licenseProof = _licenseProofProvider?.GetValidLicenseProof();
+            if (licenseProof == null || string.IsNullOrWhiteSpace(licenseProof.LicenseKey))
+            {
+                return Result<string>.Fail("A valid activated PyroSync license is required on this computer for automatic station registration.");
+            }
+
+            var normStation = settings.StationId.Trim().ToUpperInvariant();
+            var cleanMachine = settings.MachineId.Trim();
+            var machineName = string.IsNullOrWhiteSpace(Environment.MachineName) ? cleanMachine : Environment.MachineName.Trim();
+            var keyInfo = _configService.IdentityProvider.GetOrCreateDeviceKeyInfo();
+
+            var payload = JsonConvert.SerializeObject(new
+            {
+                action = "auto_register_licensed_device",
+                station_id = normStation,
+                machine_id = cleanMachine,
+                machine_name = machineName,
+                public_key_spki = keyInfo.PublicKeySpkiBase64,
+                key_thumbprint = keyInfo.KeyThumbprint,
+                key_version = keyInfo.KeyVersion,
+                license_key = licenseProof.LicenseKey,
+                license_customer = licenseProof.CustomerName,
+                license_device_id = licenseProof.DeviceId,
+                product_code = licenseProof.ProductCode
+            });
+
+            using var resp = await EdgeFunctionTransport.PostSignedAsync(
+                _httpClient,
+                null,
+                _configService.IdentityProvider,
+                Sessions,
+                settings.SupabaseUrl,
+                effectiveApiKey,
+                EdgeFunctionName,
+                "auto_register_licensed_device",
+                normStation,
+                cleanMachine,
+                payload,
+                preferDeveloperJwt: false,
+                includeDeviceSignature: false);
+
+            var respJson = await resp.Content.ReadAsStringAsync();
+            var dict = TryParseJson(respJson);
+
+            if (resp.IsSuccessStatusCode && dict?["success"]?.Value<bool>() == true)
+            {
+                var assignedRole = ComputerRoleExtensions.Parse(dict["role"]?.ToString(), ComputerRole.Secondary).ToRoleString();
+                var isAuth = dict["is_authorized"]?.Value<bool>() ?? true;
+                var revReason = dict["revocation_reason"]?.ToString();
+                if (!isAuth)
+                {
+                    await _configService.SetDeviceRevocationAsync(true, revReason);
+                    return Result<string>.Fail(revReason ?? "Workstation is revoked.");
+                }
+
+                bool shouldEnableSync = settings.WasSyncEnabledInDb || settings.SyncEnabled;
+                await _configService.CompleteAutoRegistrationAsync(effectiveApiKey, assignedRole, shouldEnableSync);
+                _logger.Information("Auto-registered licensed workstation {MachineId} for station {StationId} as {Role} (SyncEnabled={Sync}).",
+                    cleanMachine, normStation, assignedRole, shouldEnableSync);
+                return Result<string>.Ok(assignedRole);
+            }
+
+            var code = dict?["code"]?.ToString();
+            if (string.Equals(code, "DEVICE_REVOKED", StringComparison.OrdinalIgnoreCase))
+            {
+                await _configService.SetDeviceRevocationAsync(true, dict?["error"]?.ToString());
+            }
+
+            return Result<string>.Fail(ExtractError(resp.StatusCode, dict, respJson, "auto-register licensed workstation"));
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "Automatic licensed workstation registration failed; will retry on next sync cycle.");
+            return Result<string>.Fail(ex.Message);
+        }
+    }
+
     public async Task<Result> RotateDeviceKeyAsync()
     {
         try
         {
             var settings = await _configService.GetSettingsAsync();
+            var effectiveApiKey = ResolveEffectiveApiKey(settings);
             if (string.IsNullOrWhiteSpace(settings.StationId) ||
                 string.IsNullOrWhiteSpace(settings.MachineId) ||
                 string.IsNullOrWhiteSpace(settings.SupabaseUrl) ||
-                string.IsNullOrWhiteSpace(settings.SupabaseApiKey))
+                string.IsNullOrWhiteSpace(effectiveApiKey))
             {
                 return Result.Fail("Cloud connection and station identity must be configured before rotating device keys.");
             }
@@ -583,7 +721,7 @@ public class StationPairingService
                 _configService.IdentityProvider,
                 Sessions,
                 settings.SupabaseUrl,
-                settings.SupabaseApiKey,
+                effectiveApiKey,
                 EdgeFunctionName,
                 "rotate_device_key",
                 normStation,
@@ -624,7 +762,8 @@ public class StationPairingService
         try
         {
             var localSettings = await _configService.GetSettingsAsync();
-            if (string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) || string.IsNullOrWhiteSpace(localSettings.SupabaseApiKey))
+            var effectiveApiKey = ResolveEffectiveApiKey(localSettings);
+            if (string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) || string.IsNullOrWhiteSpace(effectiveApiKey))
                 return Result.Fail("Cloud connection is not configured.");
 
             var normStation = stationId.Trim().ToUpperInvariant();
@@ -646,7 +785,7 @@ public class StationPairingService
                 _configService.IdentityProvider,
                 Sessions,
                 localSettings.SupabaseUrl,
-                localSettings.SupabaseApiKey,
+                effectiveApiKey,
                 EdgeFunctionName,
                 "update_role",
                 normStation,
@@ -695,7 +834,8 @@ public class StationPairingService
         try
         {
             var localSettings = await _configService.GetSettingsAsync();
-            if (string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) || string.IsNullOrWhiteSpace(localSettings.SupabaseApiKey))
+            var effectiveApiKey = ResolveEffectiveApiKey(localSettings);
+            if (string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) || string.IsNullOrWhiteSpace(effectiveApiKey))
                 return Result.Fail("Cloud connection is not configured.");
 
             var normStation = stationId.Trim().ToUpperInvariant();
@@ -718,7 +858,7 @@ public class StationPairingService
                 _configService.IdentityProvider,
                 Sessions,
                 localSettings.SupabaseUrl,
-                localSettings.SupabaseApiKey,
+                effectiveApiKey,
                 EdgeFunctionName,
                 "set_authorization",
                 normStation,

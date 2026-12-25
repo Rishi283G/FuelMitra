@@ -455,9 +455,11 @@ public class DsmPersonalDebtorReconciler : IDsmPersonalDebtorReconciler
             : await _dbContext.CollectionTypes.AsNoTracking().ToListAsync(ct);
 
         bool useMorningNight;
+        bool unifiedEnabled;
         if (_featureToggleService != null)
         {
             useMorningNight = _featureToggleService.IsFeatureEnabled("Collection_UseMorningNight", true);
+            unifiedEnabled = _featureToggleService.IsFeatureEnabled("UnifiedDsmEntryEnabled", false);
         }
         else
         {
@@ -465,6 +467,11 @@ public class DsmPersonalDebtorReconciler : IDsmPersonalDebtorReconciler
                 .AsNoTracking()
                 .FirstOrDefaultAsync(f => f.FeatureKey == "Collection_UseMorningNight", ct);
             useMorningNight = setting?.IsEnabled ?? true;
+
+            var unifiedSetting = await _dbContext.AppFeatureSettings
+                .AsNoTracking()
+                .FirstOrDefaultAsync(f => f.FeatureKey == "UnifiedDsmEntryEnabled", ct);
+            unifiedEnabled = unifiedSetting?.IsEnabled ?? false;
         }
 
         bool phNight = collectionTypes.FirstOrDefault(t => string.Equals(PaymentCollection.NormalizeCollectionTypeCode(t.Code), "PHONEPE", StringComparison.OrdinalIgnoreCase))?.EnableNight ?? true;
@@ -587,6 +594,18 @@ public class DsmPersonalDebtorReconciler : IDsmPersonalDebtorReconciler
                 var (oilTotal, defTotal) = await DsmEntryService.ResolveEntryOilDefTotalsAsync(_dbContext, primary.DsmEntryId, primary.ShiftId);
                 decimal productSales = (decimal)(oilTotal + defTotal);
                 decimal settledRepayments = (decimal)await DsmEntryService.ResolveEntrySettledDebtorRepaymentsAsync(_dbContext, primary, collectionTypes);
+                var groupPumpIds = group.Select(e => e.PumpId)
+                    .Concat(primary.GetEffectiveConnectedPumpIds())
+                    .Where(id => id > 0)
+                    .Distinct()
+                    .ToList();
+                bool isUnifiedCalculation = DsmEntryCalculationBuilder.ResolveIsUnifiedCalculation(
+                    unifiedEnabled,
+                    primary.DsmName,
+                    primary.PumpId,
+                    groupPumpIds,
+                    shiftDate);
+                decimal effectiveProductSales = isUnifiedCalculation ? 0m : productSales;
 
                 bool hasExplicitChildCollections =
                     group.Any(e => e.PaymentCollection != null
@@ -595,16 +614,20 @@ public class DsmPersonalDebtorReconciler : IDsmPersonalDebtorReconciler
                                 || (e.Expenses != null && e.Expenses.Count > 0)
                                 || (e.KhandharePetroleumEntries != null && e.KhandharePetroleumEntries.Count > 0)
                                 || (e.QrPayments != null && e.QrPayments.Count > 0))
-                    || productSales > 0m
+                    || effectiveProductSales > 0m
+                    || (isUnifiedCalculation && (primary.OilSale > 0m || primary.DefSale > 0m))
                     || settledRepayments > 0m;
 
                 var distinctNozzles = DsmEntryCalculationBuilder.CollectScopedDistinctNozzleReadings(group, shiftDate, dbNozzleToPump);
                 var calcDto = DsmEntryCalculationBuilder.FromEntryGroup(
                     group,
                     splitSettings: splitSettings,
-                    productSales: productSales,
+                    productSales: effectiveProductSales,
                     settledDebtorRepayments: settledRepayments,
-                    dbNozzleToPump: dbNozzleToPump);
+                    dbNozzleToPump: dbNozzleToPump,
+                    oilSale: primary.OilSale,
+                    defSale: primary.DefSale,
+                    includeSettledDebtorRepaymentsInCollection: isUnifiedCalculation);
 
                 bool hasNonZeroNozzle = distinctNozzles.Any(n => n.Amount > 0 || n.ClosingReading > 0);
                 if (!hasNonZeroNozzle && primary.GrossSales > 0 && calcDto.NozzleReadings.Sum(r => r.Amount) == 0m)

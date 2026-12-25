@@ -22,7 +22,8 @@ public static class SyncMappingPreservationHelper
         FuelProDbContext context,
         string tableName,
         int localId,
-        string deterministicGuid)
+        string deterministicGuid,
+        string? stationId = null)
     {
         if (string.IsNullOrWhiteSpace(tableName))
             throw new ArgumentException("Table name cannot be null or whitespace.", nameof(tableName));
@@ -31,11 +32,15 @@ public static class SyncMappingPreservationHelper
         if (string.IsNullOrWhiteSpace(deterministicGuid))
             throw new ArgumentException("Deterministic GUID cannot be null or whitespace.", nameof(deterministicGuid));
 
+        var cleanStation = string.IsNullOrWhiteSpace(stationId) ? null : stationId.Trim();
+
         // 1. Check if local entity already has a remote mapping (historical preservation)
         var existingByLocal = await context.SyncIdMappings
             .FirstOrDefaultAsync(m => m.TableName == tableName && m.LocalId == localId);
         if (existingByLocal != null && !string.IsNullOrWhiteSpace(existingByLocal.RemoteGuid))
         {
+            if (string.IsNullOrWhiteSpace(existingByLocal.StationId) && cleanStation != null)
+                existingByLocal.StationId = cleanStation;
             return existingByLocal.RemoteGuid;
         }
 
@@ -44,6 +49,8 @@ public static class SyncMappingPreservationHelper
             .FirstOrDefaultAsync(m => m.TableName == tableName && m.RemoteGuid == deterministicGuid);
         if (existingByRemote != null)
         {
+            if (string.IsNullOrWhiteSpace(existingByRemote.StationId) && cleanStation != null)
+                existingByRemote.StationId = cleanStation;
             return existingByRemote.RemoteGuid;
         }
 
@@ -52,7 +59,8 @@ public static class SyncMappingPreservationHelper
         {
             TableName = tableName,
             LocalId = localId,
-            RemoteGuid = deterministicGuid
+            RemoteGuid = deterministicGuid,
+            StationId = cleanStation
         });
 
         return deterministicGuid;

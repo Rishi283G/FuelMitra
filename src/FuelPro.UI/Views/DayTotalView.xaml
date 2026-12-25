@@ -24,6 +24,7 @@
         <converters:FuelTypeToBrushConverter x:Key="FuelTypeToBrushConverter" />
         <converters:FuelTypeToLightBgBrushConverter x:Key="FuelTypeToLightBgBrushConverter" />
         <converters:PositiveToVisibilityConverter x:Key="PositiveToVis" />
+        <converters:BindingProxy x:Key="VmProxy" Data="{Binding}" />
 
         <Style TargetType="materialDesign:Card" x:Key="SectionCard">
             <Setter Property="Margin" Value="0,0,0,16" />
@@ -78,7 +79,8 @@
                     <Button Content="Load Day Data" Command="{Binding RefreshCommand}" Style="{StaticResource MaterialDesignOutlinedButton}" VerticalAlignment="Center" />
                 </StackPanel>
 
-                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,4,12,4">
+                <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Margin="0,4,12,4"
+                            Visibility="{Binding IsShiftUiVisible, Converter={StaticResource BoolToVis}}">
                     <ComboBox ItemsSource="{Binding ManagerOptions}" SelectedItem="{Binding SelectedShift1Manager}" IsEditable="True"
                               materialDesign:HintAssist.Hint="Shift A Manager" Style="{StaticResource MaterialDesignFloatingHintComboBox}"
                               Width="118" Margin="0,0,8,0" VerticalAlignment="Center" IsEnabled="{Binding HasData}"/>
@@ -174,7 +176,8 @@
                             </Grid>
                             <DataGrid ItemsSource="{Binding ExpenseRows}" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="200" HeadersVisibility="Column">
                                 <DataGrid.Columns>
-                                    <DataGridTextColumn Header="DSM / Shift" Binding="{Binding DsmName}" Width="*" />
+                                    <DataGridTextColumn Header="DSM / Shift" Binding="{Binding DsmName}" Width="*"
+                                                        Visibility="{Binding Data.IsShiftUiVisible, Source={StaticResource VmProxy}, Converter={StaticResource BoolToVis}}" />
                                     <DataGridTextColumn Header="Description" Binding="{Binding Description}" Width="2*" />
                                     <DataGridTextColumn Header="Amount" Binding="{Binding Amount, Converter={StaticResource CurrencyConverter}}" Width="Auto" FontWeight="Bold" />
                                 </DataGrid.Columns>
@@ -192,7 +195,8 @@
                             </Grid>
                             <DataGrid ItemsSource="{Binding PersonalDebtorRows}" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="200" HeadersVisibility="Column">
                                 <DataGrid.Columns>
-                                    <DataGridTextColumn Header="DSM / Shift" Binding="{Binding DsmName}" Width="*" />
+                                    <DataGridTextColumn Header="DSM / Shift" Binding="{Binding DsmName}" Width="*"
+                                                        Visibility="{Binding Data.IsShiftUiVisible, Source={StaticResource VmProxy}, Converter={StaticResource BoolToVis}}" />
                                     <DataGridTextColumn Header="Product / Fuel" Binding="{Binding FuelProduct}" Width="*" />
                                     <DataGridTextColumn Header="Remarks / Notes" Binding="{Binding Remarks}" Width="2*" />
                                     <DataGridTextColumn Header="Amount" Binding="{Binding Amount, Converter={StaticResource CurrencyConverter}}" Width="Auto" FontWeight="Bold" />
@@ -214,7 +218,8 @@
                             </Grid>
                             <DataGrid ItemsSource="{Binding CreditorRows}" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="300">
                                 <DataGrid.Columns>
-                                    <DataGridTextColumn Header="DSM" Binding="{Binding DsmName}" Width="*" />
+                                    <DataGridTextColumn Header="DSM" Binding="{Binding DsmName}" Width="*"
+                                                        Visibility="{Binding Data.IsShiftUiVisible, Source={StaticResource VmProxy}, Converter={StaticResource BoolToVis}}" />
                                     <DataGridTextColumn Header="Debtor Name" Binding="{Binding DebtorName}" Width="2*" />
                                     <DataGridTextColumn Header="Vehicle No" Binding="{Binding VehicleNumber}" Width="*" />
                                     <DataGridTextColumn Header="Cheque No" Binding="{Binding ChequeNo}" Width="*" />
@@ -228,7 +233,7 @@
                     <materialDesign:Card Style="{StaticResource SectionCard}">
                         <StackPanel>
                             <Grid Margin="0,0,0,12">
-                                <TextBlock Text="3b. Day Debtor Recoveries (Collections)" Style="{StaticResource SectionTitle}" Margin="0" />
+                                <TextBlock Text="{Binding DebtorRepaymentHeaderTitle}" Style="{StaticResource SectionTitle}" Margin="0" />
                                 <TextBlock Text="{Binding CurrentReport.DebtorRepaymentsTotal, Converter={StaticResource CurrencyConverter}, StringFormat='Total: {0}'}" HorizontalAlignment="Right" FontWeight="Bold" FontSize="16" Foreground="Green" />
                             </Grid>
                             <DataGrid ItemsSource="{Binding DebtorRepayments}" AutoGenerateColumns="False" IsReadOnly="True" MaxHeight="300">
@@ -262,10 +267,26 @@
                                         <TextBlock HorizontalAlignment="Right" Text="{Binding ExpensesTotal, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" />
                                     </Grid>
 
-                                    <!-- Oil & DEF Sales Row -->
+                                    <!-- Oil & DEF Sales Row (Legacy) -->
                                     <Grid Margin="0,4" Visibility="{Binding HasOilDefSales, Converter={StaticResource BoolToVis}}">
                                         <TextBlock Text="Oil &amp; DEF Sales" />
                                         <TextBlock HorizontalAlignment="Right" Text="{Binding OilDefSalesTotal, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" />
+                                    </Grid>
+
+                                    <!-- Manual Oil Sale & DEF Sale Rows (Unified Mode Informational) -->
+                                    <Grid Margin="0,4" Visibility="{Binding HasManualOilSale, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="Oil Sale" Foreground="#00796B" />
+                                        <TextBlock HorizontalAlignment="Right" Text="{Binding ManualOilSaleTotal, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" Foreground="#00796B" />
+                                    </Grid>
+                                    <Grid Margin="0,4" Visibility="{Binding HasManualDefSale, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="DEF Sale" Foreground="#00796B" />
+                                        <TextBlock HorizontalAlignment="Right" Text="{Binding ManualDefSaleTotal, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" Foreground="#00796B" />
+                                    </Grid>
+
+                                    <!-- Debtor Repayment Row (Visible regardless of toggle; added to Total only when toggle ON) -->
+                                    <Grid Margin="0,4" Visibility="{Binding HasReconciliationDebtorRepayment, Converter={StaticResource BoolToVis}}">
+                                        <TextBlock Text="{Binding DebtorRepaymentReconciliationLabel}" Foreground="#2E7D32" />
+                                        <TextBlock HorizontalAlignment="Right" Text="{Binding ReconciliationDebtorRepaymentTotal, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" Foreground="#2E7D32" />
                                     </Grid>
 
                                     <!-- Personal Ledger Row -->
@@ -311,6 +332,7 @@
                                         <RowDefinition Height="Auto" />
                                         <RowDefinition Height="Auto" />
                                         <RowDefinition Height="Auto" />
+                                        <RowDefinition Height="Auto" />
                                     </Grid.RowDefinitions>
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="*" />
@@ -323,9 +345,14 @@
                                     <TextBlock Grid.Row="1" Grid.Column="0" Text="Total Day Sale (B)" FontWeight="Bold" Margin="0,8,0,0" FontSize="16"/>
                                     <TextBlock Grid.Row="1" Grid.Column="1" Text="{Binding GrossDaySaleTotal, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" Margin="0,8,0,0" FontSize="16" Foreground="Green"/>
 
-                                    <TextBlock Grid.Row="2" Grid.Column="0" Text="Total DSM Short" FontWeight="Bold" Margin="0,8,0,0" FontSize="16" Foreground="#D32F2F"
+                                    <TextBlock Grid.Row="2" Grid.Column="0" Text="Expected Target (Sale + Repayment)" FontWeight="SemiBold" Margin="0,6,0,0" FontSize="14" Foreground="#1565C0"
+                                               Visibility="{Binding HasIncludedDebtorRepayment, Converter={StaticResource BoolToVis}}"/>
+                                    <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding ExpectedCollectionTotal, Converter={StaticResource CurrencyConverter}}" FontWeight="SemiBold" Margin="0,6,0,0" FontSize="14" Foreground="#1565C0"
+                                               Visibility="{Binding HasIncludedDebtorRepayment, Converter={StaticResource BoolToVis}}"/>
+
+                                    <TextBlock Grid.Row="3" Grid.Column="0" Text="Total DSM Short" FontWeight="Bold" Margin="0,8,0,0" FontSize="16" Foreground="#D32F2F"
                                                Visibility="{Binding TotalDsmShort, Converter={StaticResource PositiveToVis}}"/>
-                                    <TextBlock Grid.Row="2" Grid.Column="1" Text="{Binding TotalDsmShort, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" Margin="0,8,0,0" FontSize="16" Foreground="#D32F2F"
+                                    <TextBlock Grid.Row="3" Grid.Column="1" Text="{Binding TotalDsmShort, Converter={StaticResource CurrencyConverter}}" FontWeight="Bold" Margin="0,8,0,0" FontSize="16" Foreground="#D32F2F"
                                                Visibility="{Binding TotalDsmShort, Converter={StaticResource PositiveToVis}}"/>
                                 </Grid>
                             </Border>

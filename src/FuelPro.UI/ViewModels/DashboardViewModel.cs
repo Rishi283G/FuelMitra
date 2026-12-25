@@ -262,10 +262,12 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
 
     partial void OnEndDateChanged(DateTime value)
     {
-        SelectedDate = value;
         if (!_isUpdatingPreset)
         {
+            _isUpdatingPreset = true;
+            SelectedDate = value;
             SelectedPreset = "Custom";
+            _isUpdatingPreset = false;
             _ = LoadDataAsync();
             _ = LoadAgsDataAsync();
         }
@@ -277,36 +279,34 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
         IsLoading = true;
         try
         {
-            var entriesResult = await _dsmEntryRepository.GetEntriesForDateRangeAsync(StartDate, EndDate.AddDays(1));
-            var entries = entriesResult.Success && entriesResult.Data != null ? entriesResult.Data : new List<DsmEntry>();
+            var start = StartDate.Date;
+            var end = EndDate.Date;
 
-            var shiftsResult = await _shiftRepository.GetShiftsByDateRangeAsync(StartDate, EndDate.AddDays(1));
-            var shifts = shiftsResult.Success && shiftsResult.Data != null ? shiftsResult.Data : new List<Shift>();
-            
-            var todayShifts = shifts.Where(s => s.ShiftDate.Date >= StartDate.Date && s.ShiftDate.Date <= EndDate.Date).ToList();
-            var todayShiftIds = todayShifts.Select(s => s.ShiftId).ToList();
+            var reportService = App.Services.GetService<IReportService>();
+            var shiftCycleService = App.Services.GetService<IShiftCycleService>() ?? new ShiftCycleService();
+            var collectionTypeService = App.Services.GetService<ICollectionTypeService>();
+            if (reportService == null)
+            {
+                reportService = new ReportService(new ShiftAggregationService(shiftCycleService, collectionTypeService), App.Services);
+            }
 
-            var otherCashResult = await App.Services.GetRequiredService<IShiftOtherCashRepository>().GetByDateRangeAsync(StartDate, EndDate);
-            var otherCashList = otherCashResult.Success && otherCashResult.Data != null ? otherCashResult.Data : new List<ShiftOtherCash>();
+            var settingsRepo = App.Services.GetService<ISettingsRepository>();
+            var otherCashRepo = App.Services.GetService<IShiftOtherCashRepository>();
+            var expenseRepo = App.Services.GetService<IExpenseRepository>();
+            var featureToggleService = App.Services.GetService<IFeatureToggleService>();
 
-            var shiftExpensesResult = await App.Services.GetRequiredService<IExpenseRepository>().GetExpensesByShiftIdsAsync(todayShiftIds);
-            var shiftExpenses = shiftExpensesResult.Success && shiftExpensesResult.Data != null ? shiftExpensesResult.Data : new List<Expense>();
-
-            MorningShift = AggregateShiftSummary(shifts, entries, otherCashList, shiftExpenses, "A");
-            AfternoonShift = AggregateShiftSummary(shifts, entries, otherCashList, shiftExpenses, "B");
+            // Reset all calculated metrics up front so repeated LoadDataAsync calls are strictly idempotent
+            MorningShift = null;
+            AfternoonShift = null;
             NightShift = null;
-
             TodayTotalSale = 0;
-            TodayTotalLitres = (MorningShift?.TotalHsdLitres ?? 0) + (MorningShift?.TotalMsILitres ?? 0) + (MorningShift?.TotalMsIILitres ?? 0)
-                + (AfternoonShift?.TotalHsdLitres ?? 0) + (AfternoonShift?.TotalMsILitres ?? 0) + (AfternoonShift?.TotalMsIILitres ?? 0);
+            TodayTotalLitres = 0;
             TodayTotalCash = 0;
             TodayTotalDigital = 0;
             TodayCollection = 0;
             PendingMismatchCount = 0;
             TodayTotalMismatch = 0;
-            double totalDsmShort = 0;
-            double totalTestingToday = 0;
-            
+            TotalCreditorsToday = 0;
             TodayTotalPhonePe = 0;
             TodayTotalPhonePeCardMorning = 0;
             TodayTotalPhonePeCardNight = 0;
@@ -316,156 +316,199 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
             TodayTotalCashInHand = 0;
             TodayTotalExpenses = 0;
             TodayDebtorsList.Clear();
+            Repayments.Clear();
 
-            var entryCalculations = new System.Collections.Generic.List<(int ShiftId, string DsmName, int PumpId, int? ReconciledToPumpId, double Mismatch)>();
+            // Repositories apply inclusive [start, end] semantics (< end.AddDays(1)) for operational tables
+            var entriesResult = await _dsmEntryRepository.GetEntriesForDateRangeAsync(start, end);
+            var rawEntries = entriesResult.Success && entriesResult.Data != null ? entriesResult.Data : new List<DsmEntry>();
+            var entries = rawEntries
+                .Where(e => e.Shift != null && e.Shift.ShiftDate.Date >= start && e.Shift.ShiftDate.Date <= end)
+                .ToList();
 
-            foreach (var entry in entries)
+            var shiftsResult = await _shiftRepository.GetShiftsByDateRangeAsync(start, end);
+            var rawShifts = shiftsResult.Success && shiftsResult.Data != null ? shiftsResult.Data : new List<Shift>();
+            var todayShifts = rawShifts
+                .Where(s => s.ShiftDate.Date >= start && s.ShiftDate.Date <= end)
+                .ToList();
+            var todayShiftIds = todayShifts.Select(s => s.ShiftId).ToHashSet();
+
+            var otherCashList = new List<ShiftOtherCash>();
+            if (otherCashRepo != null)
             {
-                var sDate = entry.Shift?.ShiftDate.Date ?? StartDate.Date;
-                var sType = entry.Shift?.ShiftType ?? "";
-
-                bool isTodayA = sDate >= StartDate.Date && sDate <= EndDate.Date && (sType == "A" || sType == "I");
-                bool isTodayB = sDate >= StartDate.Date && sDate <= EndDate.Date && (sType == "B" || sType == "II");
-
-                if (!isTodayA && !isTodayB) continue;
-
-                var cash1 = entry.CashDenominations.Where(x => x.CashType == "Cash1").Sum(x => x.TotalAmount);
-                var cash2 = entry.CashDenominations.Where(x => x.CashType == "Cash2").Sum(x => x.TotalAmount);
-
-                double pp = 0;
-                double cc = 0;
-                double petro = 0;
-                double ppDirectVal = 0;
-                double ppCardMorningVal = 0;
-                double ppCardNightVal = 0;
-                double ccVal = 0;
-                double petroVal = 0;
-
-                var pc = entry.PaymentCollection;
-                if (isTodayA)
+                var otherCashResult = await otherCashRepo.GetByDateRangeAsync(start, end);
+                if (otherCashResult.Success && otherCashResult.Data != null)
                 {
-                    pp = (pc?.PhonePeMorning ?? 0) + (pc?.PhonePeNight ?? 0) + (pc?.PhonePeCardMorning ?? 0) + (pc?.PhonePeCardNight ?? 0);
-                    cc = (pc?.CreditCardMorning ?? 0) + (pc?.CreditCardNight ?? 0);
-                    petro = (pc?.PetroCardMorning ?? 0) + (pc?.PetroCardNight ?? 0);
-
-                    ppDirectVal = (pc?.PhonePeMorning ?? 0) + (pc?.PhonePeNight ?? 0);
-                    ppCardMorningVal = pc?.PhonePeCardMorning ?? 0;
-                    ppCardNightVal = pc?.PhonePeCardNight ?? 0;
-                    ccVal = (pc?.CreditCardMorning ?? 0) + (pc?.CreditCardNight ?? 0);
-                    petroVal = (pc?.PetroCardMorning ?? 0) + (pc?.PetroCardNight ?? 0);
+                    otherCashList = otherCashResult.Data
+                        .Where(o => o.ShiftDate.Date >= start && o.ShiftDate.Date <= end)
+                        .ToList();
                 }
-                else if (isTodayB)
-                {
-                    pp = (pc?.PhonePeDay ?? 0) + (pc?.PhonePeCardDay ?? 0);
-                    cc = pc?.CreditCardDay ?? 0;
-                    petro = pc?.PetroCardDay ?? 0;
-
-                    ppDirectVal = pc?.PhonePeDay ?? 0;
-                    ppCardMorningVal = pc?.PhonePeCardDay ?? 0;
-                    ccVal = pc?.CreditCardDay ?? 0;
-                    petroVal = pc?.PetroCardDay ?? 0;
-                }
-
-                var expenseDtos = entry.Expenses.Select(e => new ExpenseDto { Amount = (decimal)e.Amount })
-                    .Concat(entry.KhandharePetroleumEntries != null ? entry.KhandharePetroleumEntries.Select(k => new ExpenseDto { Amount = (decimal)k.Amount }) : Enumerable.Empty<ExpenseDto>())
-                    .ToList();
-
-                var calc = _dsmCalculationService.Calculate(new DsmEntryDto
-                {
-                    DSMEntryId = entry.DsmEntryId,
-                    NozzleReadings = entry.NozzleReadings.Select(r => new NozzleReadingDto { Amount = (decimal)r.Amount }).ToList(),
-                    PaymentCollection = new PaymentCollectionDto
-                    {
-                        PhonePe = (decimal)pp,
-                        CreditCard = (decimal)cc,
-                        PetroCard = (decimal)petro,
-                        Others = (decimal)(entry.PaymentCollection?.Others ?? 0),
-                        CashDeposit = (decimal)(cash1 > 0 ? cash1 : (entry.PaymentCollection?.CashDeposit ?? 0)),
-                        PhysicalCash = (decimal)cash2,
-                        DynamicPayments = (decimal)(entry.PaymentCollection?.DynamicItemsTotal ?? 0)
-                    },
-                    DebitEntries = entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)).Select(d => new DebitEntryDto { Amount = (decimal)d.Amount }).ToList(),
-                    TestingEntries = entry.TestingEntries.Select(t => new TestingEntryDto
-                    {
-                        FuelType = t.FuelType,
-                        Amount = (decimal)t.Amount
-                    }).ToList(),
-                    Expenses = expenseDtos
-                });
-
-                double mismatch = (double)calc.Mismatch;
-                
-                entryCalculations.Add((entry.ShiftId, entry.DsmName ?? "", entry.PumpId, entry.ReconciledToPumpId, mismatch));
-                TodayTotalSale += (double)calc.GrossSales;
-                totalTestingToday += (double)calc.TotalTesting;
-                TodayCollection += (double)calc.TotalCollection;
-                TotalCreditorsToday += (double)calc.TotalCreditors;
-                TodayTotalBankCash += cash1 > 0 ? cash1 : (entry.PaymentCollection?.CashDeposit ?? 0);
-                TodayTotalCashInHand += cash2;
-                TodayTotalExpenses += entry.Expenses.Sum(x => x.Amount);
-
-                foreach (var d in entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)))
-                {
-                    TodayDebtorsList.Add(new DebitRegisterRowDto
-                    {
-                        DsmName = entry.DsmName ?? "",
-                        PumpId = entry.PumpId,
-                        DebtorName = d.DebtorName,
-                        Amount = (double)d.Amount
-                    });
-                }
-
-                TodayTotalPhonePe += ppDirectVal;
-                TodayTotalPhonePeCardMorning += ppCardMorningVal;
-                TodayTotalPhonePeCardNight += ppCardNightVal;
-                TodayTotalCreditCard += ccVal;
-                TodayTotalPetroCard += petroVal;
             }
 
-            // Add shift-level expenses
-            if (shiftExpenses.Any())
+            var shiftExpenses = new List<Expense>();
+            if (expenseRepo != null && todayShiftIds.Count > 0)
             {
-                var shiftExpSum = shiftExpenses.Sum(e => e.Amount);
-                TodayTotalExpenses += shiftExpSum;
-                TodayCollection += shiftExpSum;
-            }
-
-            // Add shift-level other cash
-            if (otherCashList.Any())
-            {
-                TodayTotalSale += otherCashList.Sum(o => o.Amount);
-            }
-
-            // Group by shift, name, and connected/reconciled pump (matching DayTotal calculation)
-            var mismatchGroups = entryCalculations.GroupBy(e => new { e.ShiftId, e.DsmName, GroupPumpId = e.ReconciledToPumpId ?? e.PumpId });
-            foreach (var g in mismatchGroups)
-            {
-                var sumMismatch = g.Sum(e => e.Mismatch);
-                if (sumMismatch < -0.01)
+                var shiftExpensesResult = await expenseRepo.GetExpensesByShiftIdsAsync(todayShiftIds.ToList());
+                if (shiftExpensesResult.Success && shiftExpensesResult.Data != null)
                 {
-                    totalDsmShort += Math.Abs(sumMismatch);
+                    shiftExpenses = shiftExpensesResult.Data;
                 }
-                else if (sumMismatch > 0.01)
+            }
+
+            // Repayments require D..D+1 window so D+1 Shift A repayments settling onto date D via SettlementWindowResolver are included
+            var repaymentsResult = await _repaymentRepo.GetByDateRangeAsync(start, end.AddDays(1));
+            var repayments = repaymentsResult.Success && repaymentsResult.Data != null
+                ? repaymentsResult.Data
+                : new List<CreditorRepayment>();
+
+            double defaultHsd = 90.35;
+            double defaultMsI = 103.81;
+            double defaultMsII = 103.81;
+            double defaultCng = 85.0;
+            string stationName = "Mitali Service Station";
+            if (settingsRepo != null)
+            {
+                var settingsResult = await settingsRepo.GetSettingsAsync();
+                if (settingsResult.Success && settingsResult.Data != null)
+                {
+                    defaultHsd = settingsResult.Data.HsdRate;
+                    defaultMsI = settingsResult.Data.MsIRate;
+                    defaultMsII = settingsResult.Data.MsIIRate;
+                    defaultCng = settingsResult.Data.CngRate;
+                    if (!string.IsNullOrWhiteSpace(settingsResult.Data.PumpStationName))
+                    {
+                        stationName = settingsResult.Data.PumpStationName;
+                    }
+                }
+            }
+
+            // Canonical shift summaries (including Shift A, B, and normalized Shift C; missing Shift C remains null)
+            MorningShift = BuildShiftSummary(
+                todayShifts, entries, otherCashList, shiftExpenses, repayments,
+                reportService, shiftCycleService,
+                defaultHsd, defaultMsI, defaultMsII, defaultCng, stationName,
+                "A", returnNullWhenEmpty: false);
+
+            AfternoonShift = BuildShiftSummary(
+                todayShifts, entries, otherCashList, shiftExpenses, repayments,
+                reportService, shiftCycleService,
+                defaultHsd, defaultMsI, defaultMsII, defaultCng, stationName,
+                "B", returnNullWhenEmpty: false);
+
+            NightShift = BuildShiftSummary(
+                todayShifts, entries, otherCashList, shiftExpenses, repayments,
+                reportService, shiftCycleService,
+                defaultHsd, defaultMsI, defaultMsII, defaultCng, stationName,
+                "C", returnNullWhenEmpty: true);
+
+            // Canonical day calculation via ReportService + ReportReconciliationHelper
+            var dayReport = reportService.CalculateDayReport(
+                start,
+                end,
+                entries,
+                shiftExpenses,
+                repayments,
+                defaultHsd, defaultMsI, defaultMsII, defaultCng,
+                stationName);
+
+            double otherCashTotal = otherCashList.Sum(o => o.Amount);
+            double effectiveOtherCash = Math.Max(dayReport.OtherCashTotal, otherCashTotal);
+
+            // Preserve Q1: TodayTotalSale = TotalFuelAmount + OtherCashTotal + OilDefSalesTotal (Gross meter fuel + other cash + legacy Oil/DEF)
+            TodayTotalSale = dayReport.TotalFuelAmount + effectiveOtherCash + dayReport.OilDefSalesTotal;
+            TodayTotalLitres = dayReport.TotalFuelLitres;
+            TodayCollection = dayReport.ActualCollection;
+            TodayTotalMismatch = dayReport.Difference;
+
+            TodayTotalBankCash = dayReport.Cash1.GrandTotal;
+            TodayTotalCashInHand = dayReport.Cash2.GrandTotal + dayReport.Cash3.GrandTotal;
+            TodayTotalCash = TodayTotalBankCash + TodayTotalCashInHand;
+
+            var summaryRows = dayReport.DsmSummaryRows ?? new List<DsmSummaryRowDto>();
+            var summaryTotals = dayReport.DsmSummaryTotals ?? new DsmSummaryRowDto();
+
+            TodayTotalPhonePe = summaryRows.Sum(r => Math.Max(r.PhonePe, r.PhonePeTotal));
+            TodayTotalPhonePeCardMorning = summaryTotals.PhonePeCardMorning + summaryTotals.PhonePeCardDay;
+            TodayTotalPhonePeCardNight = summaryTotals.PhonePeCardNight;
+            TodayTotalCreditCard = summaryTotals.CreditCardPureTotal + summaryTotals.PineLabsCard;
+            TodayTotalPetroCard = summaryTotals.PetroCardTotal;
+            TodayTotalDigital = TodayTotalPhonePe
+                + summaryTotals.PhonePeCardTotal
+                + summaryTotals.CreditCardPureTotal
+                + summaryTotals.PetroCardTotal
+                + summaryTotals.DynamicCollectionsTotal;
+
+            // Entry-level expenses + KhandharePetroleumEntries (shift-level expenses remain excluded from TodayCollection and ExpensesTotal)
+            double personalLedgerTotal = dayReport.KhandhareEntries?.Sum(k => k.Amount) ?? 0;
+            TodayTotalExpenses = dayReport.ExpensesTotal + personalLedgerTotal;
+
+            TotalCreditorsToday = dayReport.CreditorsTotal;
+            if (dayReport.CreditorRows != null)
+            {
+                foreach (var row in dayReport.CreditorRows)
+                {
+                    TodayDebtorsList.Add(row);
+                }
+            }
+
+            // Compute entry-group pending mismatch alerts on merged connected-pump entries using DsmEntryCalculationBuilder
+            bool isUnifiedMode = featureToggleService?.IsFeatureEnabled("UnifiedDsmEntryEnabled", false) ?? false;
+
+            var mergedEntries = ReportService.MergeConnectedPumpEntries(entries);
+            var validCustomerRepayments = repayments
+                .Where(r => r != null
+                    && r.Amount > 0.0001
+                    && !r.CreditorName.Contains("DSM Loss", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals((r.PaymentMode ?? string.Empty).Trim(), "Pending", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals((r.PaymentMode ?? string.Empty).Trim(), "Rejected", StringComparison.OrdinalIgnoreCase)
+                    && !string.Equals((r.PaymentMode ?? string.Empty).Trim(), "Cancelled", StringComparison.OrdinalIgnoreCase)
+                    && !(r.ChequeNo ?? string.Empty).Contains("[Pending]", StringComparison.OrdinalIgnoreCase)
+                    && !(r.ChequeNo ?? string.Empty).Contains("[Rejected]", StringComparison.OrdinalIgnoreCase)
+                    && !(r.ChequeNo ?? string.Empty).Contains("[Cancelled]", StringComparison.OrdinalIgnoreCase)
+                    && !(r.ChequeNo ?? string.Empty).Contains("[Canceled]", StringComparison.OrdinalIgnoreCase)
+                    && !(r.ChequeNo ?? string.Empty).Contains("[Unsettled]", StringComparison.OrdinalIgnoreCase)
+                    && !(r.ChequeNo ?? string.Empty).Contains("[Draft]", StringComparison.OrdinalIgnoreCase))
+                .Where(r =>
+                {
+                    var classified = SettlementWindowResolver.Classify(r);
+                    var bizDate = classified.IsValid ? classified.BusinessDate : r.RepaymentDate.Date;
+                    return bizDate >= start && bizDate <= end;
+                })
+                .ToList();
+
+            foreach (var merged in mergedEntries)
+            {
+                var normShift = shiftCycleService.NormalizeShiftType(merged.Shift?.ShiftType ?? string.Empty);
+                decimal entryRepayments = 0m;
+                if (merged.DsmEntryId > 0)
+                {
+                    entryRepayments = (decimal)validCustomerRepayments
+                        .Where(r => DebtorRepaymentAccountingHelper.IsDsmCollectedRepayment(r)
+                            && (r.ChequeNo ?? string.Empty).Contains($"[Entry:{merged.DsmEntryId}:", StringComparison.OrdinalIgnoreCase))
+                        .Sum(r => r.Amount);
+                }
+
+                var dto = DsmEntryCalculationBuilder.FromEntryGroup(
+                    new[] { merged },
+                    splitSettings: new DsmPaymentSplitSettings(normShift, true),
+                    oilSale: isUnifiedMode ? merged.OilSale : 0m,
+                    defSale: isUnifiedMode ? merged.DefSale : 0m,
+                    settledDebtorRepayments: entryRepayments,
+                    includeSettledDebtorRepaymentsInCollection: isUnifiedMode);
+                var calc = _dsmCalculationService.Calculate(dto);
+                if (calc.Mismatch > 0.01m)
                 {
                     PendingMismatchCount++;
                 }
             }
 
-            // Recompute TodayTotalMismatch ignoring DSM Shorts
-            TodayTotalMismatch = (TodayCollection + totalDsmShort) - (TodayTotalSale - totalTestingToday);
-            
-            // If the final mismatch is NOT balanced, we consider that a pending mismatch for the day
             if (Math.Abs(TodayTotalMismatch) > 0.01 && PendingMismatchCount == 0)
             {
-                 // If there's a day-level mismatch but no entry-level excess, we just flag 1 for the UI.
-                 PendingMismatchCount = 1;
+                PendingMismatchCount = 1;
             }
 
-            var repaymentsResult = await _repaymentRepo.GetByDateRangeAsync(StartDate, EndDate);
-            Repayments.Clear();
-            if (repaymentsResult.Success && repaymentsResult.Data != null)
+            foreach (var r in repayments.Where(r => r.RepaymentDate.Date >= start && r.RepaymentDate.Date <= end))
             {
-                foreach (var r in repaymentsResult.Data) Repayments.Add(r);
+                Repayments.Add(r);
             }
 
             // Feature 3: Creditor Balance Tracker (Outstanding this month)
@@ -485,6 +528,123 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
         finally { IsLoading = false; }
     }
 
+    private ShiftSummaryDto? BuildShiftSummary(
+        List<Shift> shifts,
+        List<DsmEntry> entries,
+        List<ShiftOtherCash> otherCashList,
+        List<Expense> shiftExpenses,
+        List<CreditorRepayment> repayments,
+        IReportService reportService,
+        IShiftCycleService shiftCycleService,
+        double defaultHsd,
+        double defaultMsI,
+        double defaultMsII,
+        double defaultCng,
+        string stationName,
+        string shiftType,
+        bool returnNullWhenEmpty)
+    {
+        var canonicalShift = shiftCycleService.NormalizeShiftType(shiftType);
+        var shiftTypeShifts = shifts
+            .Where(s => string.Equals(shiftCycleService.NormalizeShiftType(s.ShiftType), canonicalShift, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var shiftIds = shiftTypeShifts.Select(s => s.ShiftId).ToHashSet();
+
+        var shiftEntries = entries
+            .Where(e => shiftIds.Contains(e.ShiftId)
+                        || (e.Shift != null && string.Equals(shiftCycleService.NormalizeShiftType(e.Shift.ShiftType), canonicalShift, StringComparison.OrdinalIgnoreCase)))
+            .ToList();
+        var shiftOtherCash = otherCashList
+            .Where(o => string.Equals(shiftCycleService.NormalizeShiftType(o.ShiftNumber), canonicalShift, StringComparison.OrdinalIgnoreCase))
+            .ToList();
+        var typeShiftExpenses = shiftExpenses
+            .Where(e => e.ShiftId != null && shiftIds.Contains(e.ShiftId.Value))
+            .ToList();
+
+        if (returnNullWhenEmpty
+            && shiftTypeShifts.Count == 0
+            && shiftEntries.Count == 0
+            && shiftOtherCash.Count == 0
+            && typeShiftExpenses.Count == 0)
+        {
+            return null;
+        }
+
+        var shiftReport = reportService.CalculateShiftReport(
+            EndDate.Date,
+            canonicalShift,
+            shiftEntries,
+            typeShiftExpenses,
+            shiftOtherCash,
+            repayments,
+            defaultHsd, defaultMsI, defaultMsII, defaultCng,
+            new BusinessDayTidSheet(), new BusinessDayTidSheet(),
+            stationName);
+
+        var summaryRows = shiftReport.DsmSummaryRows ?? new List<DsmSummaryRowDto>();
+        var summaryTotals = shiftReport.DsmSummaryTotals ?? new DsmSummaryRowDto();
+
+        double hsdLitres = shiftReport.FuelSales
+            .Where(f => string.Equals(f.FuelType, "HSD", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(f.FuelType, "Diesel", StringComparison.OrdinalIgnoreCase)
+                        || (f.Description != null && f.Description.Contains("HSD", StringComparison.OrdinalIgnoreCase)))
+            .Sum(f => f.Litres);
+
+        double msILitres = shiftReport.FuelSales
+            .Where(f => (string.Equals(f.FuelType, "MS-I", StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(f.FuelType, "MS", StringComparison.OrdinalIgnoreCase)
+                         || string.Equals(f.FuelType, "Petrol", StringComparison.OrdinalIgnoreCase)
+                         || (f.Description != null && (f.Description.Contains("MS", StringComparison.OrdinalIgnoreCase) || f.Description.Contains("Petrol", StringComparison.OrdinalIgnoreCase))))
+                        && !string.Equals(f.FuelType, "SPEED", StringComparison.OrdinalIgnoreCase)
+                        && !(f.Description != null && (f.Description.Contains("SPEED", StringComparison.OrdinalIgnoreCase)
+                                                       || f.Description.Contains("XP", StringComparison.OrdinalIgnoreCase)
+                                                       || f.Description.Contains("Power", StringComparison.OrdinalIgnoreCase)
+                                                       || f.Description.Contains("20KL II", StringComparison.OrdinalIgnoreCase))))
+            .Sum(f => f.Litres);
+
+        double msIILitres = shiftReport.FuelSales
+            .Where(f => string.Equals(f.FuelType, "SPEED", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(f.FuelType, "MS-II", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(f.FuelType, "Power", StringComparison.OrdinalIgnoreCase)
+                        || string.Equals(f.FuelType, "XP", StringComparison.OrdinalIgnoreCase)
+                        || (f.Description != null && (f.Description.Contains("SPEED", StringComparison.OrdinalIgnoreCase)
+                                                       || f.Description.Contains("XP", StringComparison.OrdinalIgnoreCase)
+                                                       || f.Description.Contains("Power", StringComparison.OrdinalIgnoreCase)
+                                                       || f.Description.Contains("20KL II", StringComparison.OrdinalIgnoreCase))))
+            .Sum(f => f.Litres);
+
+        double cngLitres = shiftReport.FuelSales
+            .Where(f => string.Equals(f.FuelType, "CNG", StringComparison.OrdinalIgnoreCase)
+                        || (f.Description != null && f.Description.Contains("CNG", StringComparison.OrdinalIgnoreCase)))
+            .Sum(f => f.Litres);
+
+        double phonePeTotal = summaryRows.Sum(r => Math.Max(r.PhonePe, r.PhonePeTotal));
+        double totalDigital = phonePeTotal
+            + summaryTotals.PhonePeCardTotal
+            + summaryTotals.CreditCardPureTotal
+            + summaryTotals.PetroCardTotal
+            + summaryTotals.DynamicCollectionsTotal;
+
+        double totalExpenses = shiftReport.ExpensesTotal + (shiftReport.KhandhareEntries?.Sum(k => k.Amount) ?? 0);
+
+        return new ShiftSummaryDto
+        {
+            ShiftDate = EndDate.Date,
+            ShiftType = canonicalShift,
+            TotalDsmEntries = summaryRows.Count,
+            IsLocked = shiftTypeShifts.Any() && shiftTypeShifts.All(s => s.IsLocked),
+            TotalFuelSale = shiftReport.TotalFuelAmount + shiftReport.OtherCashTotal + shiftReport.OilDefSalesTotal,
+            TotalCash = shiftReport.Cash1.GrandTotal + shiftReport.Cash2.GrandTotal + shiftReport.Cash3.GrandTotal,
+            TotalDigitalPayments = totalDigital,
+            TotalDebit = shiftReport.CreditorsTotal,
+            TotalExpenses = totalExpenses,
+            TotalHsdLitres = hsdLitres,
+            TotalMsILitres = msILitres,
+            TotalMsIILitres = msIILitres,
+            TotalCngLitres = cngLitres
+        };
+    }
+
     private ShiftSummaryDto AggregateShiftSummary(
         List<Shift> shifts,
         List<DsmEntry> entries,
@@ -492,101 +652,16 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
         List<Expense> shiftExpenses,
         string shiftType)
     {
-        var shiftTypeShifts = shifts.Where(s => s.ShiftType == shiftType).ToList();
-        var shiftIds = shiftTypeShifts.Select(s => s.ShiftId).ToHashSet();
-        
-        var shiftEntries = entries.Where(e => shiftIds.Contains(e.ShiftId)).ToList();
-        var shiftOtherCash = otherCashList.Where(o => o.ShiftNumber == shiftType).ToList();
-        var typeShiftExpenses = shiftExpenses.Where(e => e.ShiftId != null && shiftIds.Contains(e.ShiftId.Value)).ToList();
+        var shiftCycleService = App.Services.GetService<IShiftCycleService>() ?? new ShiftCycleService();
+        var collectionTypeService = App.Services.GetService<ICollectionTypeService>();
+        var reportService = App.Services.GetService<IReportService>()
+            ?? new ReportService(new ShiftAggregationService(shiftCycleService, collectionTypeService), App.Services);
 
-        var summary = new ShiftSummaryDto
-        {
-            ShiftDate = EndDate,
-            ShiftType = shiftType,
-            TotalDsmEntries = shiftEntries.Count,
-            IsLocked = shiftTypeShifts.Any() && shiftTypeShifts.All(s => s.IsLocked)
-        };
-
-        double totalFuelSale = 0;
-        double totalCash = 0;
-        double totalDigital = 0;
-        double totalDebit = 0;
-        double totalExpenses = typeShiftExpenses.Sum(e => e.Amount);
-
-        foreach (var entry in shiftEntries)
-        {
-            var cash1 = entry.CashDenominations.Where(c => c.CashType == "Cash1").Sum(c => c.TotalAmount);
-            var cash2 = entry.CashDenominations.Where(c => c.CashType == "Cash2").Sum(c => c.TotalAmount);
-            var calc = _dsmCalculationService.Calculate(new DsmEntryDto
-            {
-                DSMEntryId = entry.DsmEntryId,
-                NozzleReadings = entry.NozzleReadings.Select(n => new NozzleReadingDto { Amount = (decimal)n.Amount }).ToList(),
-                PaymentCollection = new PaymentCollectionDto
-                {
-                    PhonePe = (decimal)((entry.PaymentCollection?.PhonePeMorning ?? 0)
-                                        + (entry.PaymentCollection?.PhonePeDay ?? 0)
-                                        + (entry.PaymentCollection?.PhonePeNight ?? 0)
-                                        + (entry.PaymentCollection?.PhonePeCardMorning ?? 0)
-                                        + (entry.PaymentCollection?.PhonePeCardDay ?? 0)
-                                        + (entry.PaymentCollection?.PhonePeCardNight ?? 0)),
-                    CreditCard = (decimal)((entry.PaymentCollection?.CreditCardMorning ?? 0)
-                                           + (entry.PaymentCollection?.CreditCardDay ?? 0)
-                                           + (entry.PaymentCollection?.CreditCardNight ?? 0)),
-                    PetroCard = (decimal)((entry.PaymentCollection?.PetroCardMorning ?? 0)
-                                          + (entry.PaymentCollection?.PetroCardDay ?? 0)
-                                          + (entry.PaymentCollection?.PetroCardNight ?? 0)),
-                    CashDeposit = (decimal)(cash1 + (entry.PaymentCollection?.CashDeposit ?? 0)),
-                    PhysicalCash = (decimal)cash2,
-                    DynamicPayments = (decimal)(entry.PaymentCollection?.DynamicItemsTotal ?? 0)
-                },
-                DebitEntries = entry.DebitEntries.Where(d => !DebitEntry.IsChequeBounceCharge(d)).Select(d => new DebitEntryDto { Amount = (decimal)d.Amount }).ToList(),
-                TestingEntries = entry.TestingEntries.Select(t => new TestingEntryDto
-                {
-                    FuelType = t.FuelType,
-                    Amount = (decimal)t.Amount
-                }).ToList()
-            });
-
-            totalFuelSale += (double)calc.GrossSales;
-            totalDebit += (double)calc.TotalCreditors;
-            totalExpenses += entry.Expenses.Sum(e => e.Amount);
-            
-            var phonePe = (double)((entry.PaymentCollection?.PhonePeMorning ?? 0)
-                                   + (entry.PaymentCollection?.PhonePeDay ?? 0)
-                                   + (entry.PaymentCollection?.PhonePeNight ?? 0)
-                                   + (entry.PaymentCollection?.PhonePeCardMorning ?? 0)
-                                   + (entry.PaymentCollection?.PhonePeCardDay ?? 0)
-                                   + (entry.PaymentCollection?.PhonePeCardNight ?? 0));
-            var petroCard = (double)((entry.PaymentCollection?.PetroCardMorning ?? 0)
-                                     + (entry.PaymentCollection?.PetroCardDay ?? 0)
-                                     + (entry.PaymentCollection?.PetroCardNight ?? 0));
-            var creditCard = (double)((entry.PaymentCollection?.CreditCardMorning ?? 0)
-                                      + (entry.PaymentCollection?.CreditCardDay ?? 0)
-                                      + (entry.PaymentCollection?.CreditCardNight ?? 0));
-            totalDigital += phonePe + petroCard + creditCard;
-            
-            totalCash += cash1 + cash2;
-        }
-
-        totalFuelSale += shiftOtherCash.Sum(o => o.Amount);
-
-        summary.TotalFuelSale = totalFuelSale;
-        summary.TotalCash = totalCash;
-        summary.TotalDigitalPayments = totalDigital;
-        summary.TotalDebit = totalDebit;
-        summary.TotalExpenses = totalExpenses;
-
-        summary.TotalHsdLitres = shiftEntries.SelectMany(e => e.NozzleReadings.Select(r => new { e.PumpId, Reading = r }))
-            .Where(x => PumpConfiguration.GetFuelTypeDisplayName(x.PumpId, x.Reading.NozzleNumber, EndDate) == "HSD")
-            .Sum(x => x.Reading.SaleLitres);
-        summary.TotalMsILitres = shiftEntries.SelectMany(e => e.NozzleReadings.Select(r => new { e.PumpId, Reading = r }))
-            .Where(x => PumpConfiguration.GetFuelTypeDisplayName(x.PumpId, x.Reading.NozzleNumber, EndDate) == "MS-I")
-            .Sum(x => x.Reading.SaleLitres);
-        summary.TotalMsIILitres = shiftEntries.SelectMany(e => e.NozzleReadings.Select(r => new { e.PumpId, Reading = r }))
-            .Where(x => PumpConfiguration.GetFuelTypeDisplayName(x.PumpId, x.Reading.NozzleNumber, EndDate) == "MS-II")
-            .Sum(x => x.Reading.SaleLitres);
-
-        return summary;
+        return BuildShiftSummary(
+            shifts, entries, otherCashList, shiftExpenses, new List<CreditorRepayment>(),
+            reportService, shiftCycleService,
+            90.35, 103.81, 103.81, 85.0, "Mitali Service Station",
+            shiftType, returnNullWhenEmpty: false)!;
     }
 
     private async Task LoadOutstandingCreditorsAsync()
@@ -688,10 +763,40 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
         try
         {
             var agsRepo = App.Services.GetRequiredService<IAgsImportRepository>();
+            var shiftCycleService = App.Services.GetService<IShiftCycleService>() ?? new ShiftCycleService();
+
+            AgsShiftAImported = false;
+            AgsShiftBImported = false;
+            AgsShiftCImported = false;
+            AgsShiftATime = "Pending";
+            AgsShiftBTime = "Pending";
+            AgsShiftCTime = "Pending";
+            AgsShiftsImported = 0;
+            AgsAllShiftsImported = false;
+            AgsDayHsd = 0;
+            AgsDayMsI = 0;
+            AgsDayMsII = 0;
+            AgsDayTotal = 0;
+            HsdOpeningStock = 0;
+            HsdClosingStock = 0;
+            HsdDispensed = 0;
+            MsIOpeningStock = 0;
+            MsIClosingStock = 0;
+            MsIDispensed = 0;
+            MsIIOpeningStock = 0;
+            MsIIClosingStock = 0;
+            MsIIDispensed = 0;
+            HsdLevelPct = 0;
+            MsILevelPct = 0;
+            MsIILevelPct = 0;
+            AgsShiftAHsd = 0; AgsShiftAMsI = 0; AgsShiftAMsII = 0; AgsShiftATotal = 0;
+            AgsShiftBHsd = 0; AgsShiftBMsI = 0; AgsShiftBMsII = 0; AgsShiftBTotal = 0;
+            AgsShiftCHsd = 0; AgsShiftCMsI = 0; AgsShiftCMsII = 0; AgsShiftCTotal = 0;
+            NozzleDaySummaries.Clear();
 
             var allShifts = new List<AgsShiftImport>();
             var allSummaries = new List<AgsDailySummary>();
-            var totalDays = (EndDate.Date - StartDate.Date).Days + 1;
+            var totalDays = Math.Max(1, (EndDate.Date - StartDate.Date).Days + 1);
 
             for (var dt = StartDate.Date; dt <= EndDate.Date; dt = dt.AddDays(1))
             {
@@ -714,38 +819,43 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
                 return;
             }
 
+            static int GetAgsShiftOrder(string? normalizedShift) => normalizedShift switch
+            {
+                "A" => 0,
+                "B" => 1,
+                "C" => 2,
+                _ => 3
+            };
+
+            string NormalizeAgsShift(string? raw) => shiftCycleService.NormalizeShiftType(raw ?? string.Empty);
+
             // Shift status
-            AgsShiftAImported = allShifts.Any(s => s.ShiftType == "A");
-            AgsShiftBImported = allShifts.Any(s => s.ShiftType == "B");
-            AgsShiftCImported = allShifts.Any(s => s.ShiftType == "C");
+            AgsShiftAImported = allShifts.Any(s => NormalizeAgsShift(s.ShiftType) == "A");
+            AgsShiftBImported = allShifts.Any(s => NormalizeAgsShift(s.ShiftType) == "B");
+            AgsShiftCImported = allShifts.Any(s => NormalizeAgsShift(s.ShiftType) == "C");
             AgsShiftsImported = allShifts.Count;
-            AgsAllShiftsImported = allShifts.Count == totalDays * 3;
+            AgsAllShiftsImported = allShifts.Count >= totalDays * 3;
 
             if (StartDate.Date == EndDate.Date)
             {
-                var shiftA = allShifts.FirstOrDefault(s => s.ShiftType == "A");
-                var shiftB = allShifts.FirstOrDefault(s => s.ShiftType == "B");
-                var shiftC = allShifts.FirstOrDefault(s => s.ShiftType == "C");
+                var shiftA = allShifts.FirstOrDefault(s => NormalizeAgsShift(s.ShiftType) == "A");
+                var shiftB = allShifts.FirstOrDefault(s => NormalizeAgsShift(s.ShiftType) == "B");
+                var shiftC = allShifts.FirstOrDefault(s => NormalizeAgsShift(s.ShiftType) == "C");
                 AgsShiftATime = shiftA != null ? shiftA.ImportedAt.ToString("hh:mm tt") : "Pending";
                 AgsShiftBTime = shiftB != null ? shiftB.ImportedAt.ToString("hh:mm tt") : "Pending";
                 AgsShiftCTime = shiftC != null ? shiftC.ImportedAt.ToString("hh:mm tt") : "Pending";
             }
             else
             {
-                var countA = allShifts.Count(s => s.ShiftType == "A");
-                var countB = allShifts.Count(s => s.ShiftType == "B");
-                var countC = allShifts.Count(s => s.ShiftType == "C");
+                var countA = allShifts.Count(s => NormalizeAgsShift(s.ShiftType) == "A");
+                var countB = allShifts.Count(s => NormalizeAgsShift(s.ShiftType) == "B");
+                var countC = allShifts.Count(s => NormalizeAgsShift(s.ShiftType) == "C");
                 AgsShiftATime = $"{countA}/{totalDays} Days";
                 AgsShiftBTime = $"{countB}/{totalDays} Days";
                 AgsShiftCTime = $"{countC}/{totalDays} Days";
             }
 
-            // Day totals
-            AgsDayHsd = 0;
-            AgsDayMsI = 0;
-            AgsDayMsII = 0;
-            AgsDayTotal = 0;
-
+            // Day totals & per-shift breakdown (including Shift C)
             foreach (var s in allShifts)
             {
                 double hsd = 0, msI = 0, msII = 0;
@@ -761,14 +871,32 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
                     msI  = s.TotalMsILitres;
                     msII = s.TotalMsIILitres;
                 }
+
                 AgsDayHsd += hsd;
                 AgsDayMsI += msI;
                 AgsDayMsII += msII;
                 AgsDayTotal += (hsd + msI + msII);
+
+                var normShift = NormalizeAgsShift(s.ShiftType);
+                if (normShift == "A")
+                {
+                    AgsShiftAHsd += hsd; AgsShiftAMsI += msI; AgsShiftAMsII += msII; AgsShiftATotal += (hsd + msI + msII);
+                }
+                else if (normShift == "B")
+                {
+                    AgsShiftBHsd += hsd; AgsShiftBMsI += msI; AgsShiftBMsII += msII; AgsShiftBTotal += (hsd + msI + msII);
+                }
+                else if (normShift == "C")
+                {
+                    AgsShiftCHsd += hsd; AgsShiftCMsI += msI; AgsShiftCMsII += msII; AgsShiftCTotal += (hsd + msI + msII);
+                }
             }
 
-            // Tank stock (Opening from earliest shift, closing from latest shift)
-            var sortedShifts = allShifts.OrderBy(s => s.ImportDate).ThenBy(s => s.ShiftType == "A").ToList();
+            // Tank stock (Opening from earliest shift A->B->C, closing from latest shift A->B->C)
+            var sortedShifts = allShifts
+                .OrderBy(s => s.ImportDate)
+                .ThenBy(s => GetAgsShiftOrder(NormalizeAgsShift(s.ShiftType)))
+                .ToList();
             var firstShift = sortedShifts.FirstOrDefault();
             var lastShift = sortedShifts.LastOrDefault();
 
@@ -789,51 +917,20 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
             MsILevelPct  = MsIOpeningStock  > 0 ? MsIClosingStock  / MsIOpeningStock  * 100 : 0;
             MsIILevelPct = MsIIOpeningStock > 0 ? MsIIClosingStock / MsIIOpeningStock * 100 : 0;
 
-            // Per-shift breakdown
-            AgsShiftAHsd  = 0; AgsShiftAMsI  = 0; AgsShiftAMsII = 0; AgsShiftATotal = 0;
-            AgsShiftBHsd  = 0; AgsShiftBMsI  = 0; AgsShiftBMsII = 0; AgsShiftBTotal = 0;
-            AgsShiftCHsd  = 0; AgsShiftCMsI  = 0; AgsShiftCMsII = 0; AgsShiftCTotal = 0;
-
-            foreach (var s in allShifts)
-            {
-                double hsd = 0, msI = 0, msII = 0;
-                if (s.NozzleReadings != null && s.NozzleReadings.Any())
-                {
-                    hsd  = s.NozzleReadings.Where(r => PumpConfiguration.GetFuelTypeDisplayName(r.PumpNumber, r.NozzleNumber, s.ImportDate) == "HSD"  ).Sum(r => r.NetSaleLitres);
-                    msI  = s.NozzleReadings.Where(r => PumpConfiguration.GetFuelTypeDisplayName(r.PumpNumber, r.NozzleNumber, s.ImportDate) == "MS-I" ).Sum(r => r.NetSaleLitres);
-                    msII = s.NozzleReadings.Where(r => PumpConfiguration.GetFuelTypeDisplayName(r.PumpNumber, r.NozzleNumber, s.ImportDate) == "MS-II").Sum(r => r.NetSaleLitres);
-                }
-                else
-                {
-                    hsd  = s.TotalHsdLitres;
-                    msI  = s.TotalMsILitres;
-                    msII = s.TotalMsIILitres;
-                }
-
-                if (s.ShiftType == "A")
-                {
-                    AgsShiftAHsd += hsd; AgsShiftAMsI += msI; AgsShiftAMsII += msII; AgsShiftATotal += (hsd + msI + msII);
-                }
-                else if (s.ShiftType == "B")
-                {
-                    AgsShiftBHsd += hsd; AgsShiftBMsI += msI; AgsShiftBMsII += msII; AgsShiftBTotal += (hsd + msI + msII);
-                }
-            }
-
-            // Nozzle summary
-            NozzleDaySummaries.Clear();
-
+            // Nozzle summary (including Shift C)
             foreach (var nozzleInfo in PumpConfiguration.AllNozzles)
             {
                 int n = nozzleInfo.NozzleNumber;
                 int p = nozzleInfo.PumpId;
-                double shiftA = 0, shiftB = 0;
+                double shiftA = 0, shiftB = 0, shiftC = 0;
                 foreach (var shift in allShifts)
                 {
                     var nozzleReading = shift.NozzleReadings.FirstOrDefault(r => r.NozzleNumber == n && r.PumpNumber == p);
                     if (nozzleReading == null) continue;
-                    if (shift.ShiftType == "A") shiftA += nozzleReading.NetSaleLitres;
-                    else if (shift.ShiftType == "B") shiftB += nozzleReading.NetSaleLitres;
+                    var normShift = NormalizeAgsShift(shift.ShiftType);
+                    if (normShift == "A") shiftA += nozzleReading.NetSaleLitres;
+                    else if (normShift == "B") shiftB += nozzleReading.NetSaleLitres;
+                    else if (normShift == "C") shiftC += nozzleReading.NetSaleLitres;
                 }
 
                 NozzleDaySummaries.Add(new NozzleDaySummaryRow
@@ -843,21 +940,21 @@ public partial class DashboardViewModel : ObservableObject, IDisposable
                     PumpNumber   = p,
                     ShiftALitres = shiftA,
                     ShiftBLitres = shiftB,
-                    ShiftCLitres = 0,
-                    DayTotal     = shiftA + shiftB,
+                    ShiftCLitres = shiftC,
+                    DayTotal     = shiftA + shiftB + shiftC,
                 });
             }
 
             if (StartDate.Date == EndDate.Date)
             {
-                AgsStatusLabel = allShifts.Count == 2
-                    ? $"{StartDate:dd-MMM-yyyy} — All 2 shifts imported"
-                    : $"{StartDate:dd-MMM-yyyy} — {allShifts.Count}/2 shifts imported (partial)";
+                AgsStatusLabel = allShifts.Count >= 3
+                    ? $"{StartDate:dd-MMM-yyyy} — All 3 shifts imported"
+                    : $"{StartDate:dd-MMM-yyyy} — {allShifts.Count}/3 shifts imported (partial)";
             }
             else
             {
-                var totalExpected = totalDays * 2;
-                AgsStatusLabel = allShifts.Count == totalExpected
+                var totalExpected = totalDays * 3;
+                AgsStatusLabel = allShifts.Count >= totalExpected
                     ? $"{StartDate:dd-MMM-yyyy} to {EndDate:dd-MMM-yyyy} — All {allShifts.Count} shifts imported"
                     : $"{StartDate:dd-MMM-yyyy} to {EndDate:dd-MMM-yyyy} — {allShifts.Count}/{totalExpected} shifts imported (partial)";
             }

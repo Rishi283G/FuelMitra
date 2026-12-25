@@ -908,6 +908,25 @@ public class DsmSessionAndStatusTests : IDisposable
         Assert.Contains("has_verifier", stationAdminSource);
     }
 
+    [Fact]
+    public void EdgeFunctions_UseApiKeyFallback_AndTreatLegacyAnonJwtAsOperatorPath()
+    {
+        var root = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
+        var securitySource = File.ReadAllText(Path.Combine(root, "supabase", "functions", "_shared", "security.ts"));
+        var stationAdminSource = File.ReadAllText(Path.Combine(root, "supabase", "functions", "station-device-admin", "index.ts"));
+        var submissionAdminSource = File.ReadAllText(Path.Combine(root, "supabase", "functions", "dsm-submission-admin", "index.ts"));
+
+        Assert.Contains("validateApiKeyHeaderWithFallback(req, env)", stationAdminSource);
+        Assert.DoesNotContain("validateApiKeyHeader(req, env)", stationAdminSource);
+        Assert.Contains("keyCheck.apiKeyHeader", stationAdminSource);
+
+        Assert.Contains("validateApiKeyHeaderWithFallback(req, env)", submissionAdminSource);
+        Assert.DoesNotContain("validateApiKeyHeader(req, env)", submissionAdminSource);
+        Assert.Contains("keyCheck.apiKeyHeader", submissionAdminSource);
+
+        Assert.Contains("isAnonJwt(bearerToken)", securitySource);
+    }
+
     private static readonly Lazy<Dispatcher> StaDispatcher = new(() =>
     {
         using var ready = new ManualResetEventSlim(false);

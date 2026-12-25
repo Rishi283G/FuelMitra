@@ -101,6 +101,7 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
     // TABLE 5: Final Reconciliation
     [ObservableProperty] private double _reconciliationTotalAmount;
     [ObservableProperty] private double _grossDaySaleTotal;
+    [ObservableProperty] private double _expectedCollectionTotal;
     [ObservableProperty] private double _difference;
     [ObservableProperty] private bool _isBalanced;
     [ObservableProperty] private double _totalDsmShort;
@@ -109,6 +110,14 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
     private int _activeLoadSequence = 0;
     [ObservableProperty] private double _oilDefSalesTotal;
     public bool HasOilDefSales => OilDefSalesTotal > 0.005;
+    [ObservableProperty] private double _manualOilSaleTotal;
+    public bool HasManualOilSale => ManualOilSaleTotal > 0.005;
+    [ObservableProperty] private double _manualDefSaleTotal;
+    public bool HasManualDefSale => ManualDefSaleTotal > 0.005;
+    [ObservableProperty] private double _reconciliationDebtorRepaymentTotal;
+    public bool HasReconciliationDebtorRepayment => ReconciliationDebtorRepaymentTotal > 0.005;
+    [ObservableProperty] private double _includedDebtorRepaymentsTotal;
+    public bool HasIncludedDebtorRepayment => IncludedDebtorRepaymentsTotal > 0.005;
     [ObservableProperty] private double _personalLedgerTotal;
     public bool HasPersonalLedger => PersonalLedgerTotal > 0.005;
     [ObservableProperty] private double _collectionReductionTotal;
@@ -140,6 +149,11 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
     private readonly Action? _featureChangedHandler;
     private readonly Action? _collectionTypesChangedHandler;
     public bool IsDsmPersonalDebtorVisible => _featureService?.IsFeatureEnabled("Admin_DsmPersonalDebtor", true) ?? true;
+    public bool IsUnifiedDsmEntryEnabled => _featureService?.IsFeatureEnabled("UnifiedDsmEntryEnabled", false) ?? false;
+    public bool IsShiftUiVisible => !IsUnifiedDsmEntryEnabled;
+    public bool IncludeDebtorRepaymentInTotal => _featureService?.IsFeatureEnabled("Reconciliation_IncludeDebtorRepayment", false) ?? false;
+    public string DebtorRepaymentHeaderTitle => IsUnifiedDsmEntryEnabled ? "3b. Debtor Repayment" : "3b. Day Debtor Recoveries (Collections)";
+    public string DebtorRepaymentReconciliationLabel => IncludeDebtorRepaymentInTotal ? "Debtor Repayment" : "Debtor Repayment (Reference Only)";
     public string PersonalLedgerTitle => _featureService?.GetFeatureDisplayName("Operations_PersonalLedger", "Personal Ledger") ?? "Personal Ledger";
     public string PersonalLedgerRegisterHeader => $"4b. {PersonalLedgerTitle} Register";
 
@@ -175,6 +189,11 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
                     dispatcher.BeginInvoke(() =>
                     {
                         OnPropertyChanged(nameof(IsDsmPersonalDebtorVisible));
+                        OnPropertyChanged(nameof(IsUnifiedDsmEntryEnabled));
+                        OnPropertyChanged(nameof(IsShiftUiVisible));
+                        OnPropertyChanged(nameof(IncludeDebtorRepaymentInTotal));
+                        OnPropertyChanged(nameof(DebtorRepaymentHeaderTitle));
+                        OnPropertyChanged(nameof(DebtorRepaymentReconciliationLabel));
                         OnPropertyChanged(nameof(PersonalLedgerTitle));
                         OnPropertyChanged(nameof(PersonalLedgerRegisterHeader));
                     });
@@ -594,6 +613,11 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
                     continue;
                 }
 
+                if (string.Equals(cat, "Debtor Repayment", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
                 if (cat.Contains("Testing", StringComparison.OrdinalIgnoreCase) ||
                     cat.Equals("Debtors", StringComparison.OrdinalIgnoreCase) ||
                     cat.Equals("Expenses", StringComparison.OrdinalIgnoreCase) ||
@@ -673,8 +697,19 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
 
             ReconciliationTotalAmount = report.ActualCollection;
             GrossDaySaleTotal = report.GrandTotalSaleAmount;
+            ExpectedCollectionTotal = report.ExpectedCollection;
             OilDefSalesTotal = report.OilDefSalesTotal;
             OnPropertyChanged(nameof(HasOilDefSales));
+            ManualOilSaleTotal = report.ManualOilSaleTotal;
+            OnPropertyChanged(nameof(HasManualOilSale));
+            ManualDefSaleTotal = report.ManualDefSaleTotal;
+            OnPropertyChanged(nameof(HasManualDefSale));
+            ReconciliationDebtorRepaymentTotal = report.DebtorRecoveriesTotal;
+            OnPropertyChanged(nameof(HasReconciliationDebtorRepayment));
+            IncludedDebtorRepaymentsTotal = report.IncludedDebtorRepaymentsTotal;
+            OnPropertyChanged(nameof(HasIncludedDebtorRepayment));
+            OnPropertyChanged(nameof(IncludeDebtorRepaymentInTotal));
+            OnPropertyChanged(nameof(DebtorRepaymentReconciliationLabel));
             PersonalLedgerTotal = personalLedgerTotal;
             OnPropertyChanged(nameof(HasPersonalLedger));
             CollectionReductionTotal = collectionReductionTotal;
@@ -694,6 +729,7 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
             {
                 var nozzleGroupsList = await _inventoryService.BuildNozzleGroupsForDateRangeAsync(StartDate, EndDate, todayEntriesForNozzles);
                 if (currentSeq != _activeLoadSequence) return;
+                AttachTankCalibrationHandlers(nozzleGroupsList);
                 NozzleGroups = new ObservableCollection<NozzleGroupDto>(nozzleGroupsList);
                 if (report != null)
                 {
@@ -705,6 +741,7 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
                 _logger.Warning(ex, "Failed to load AGS nozzle groups for day total");
                 var fallbackGroups = await _inventoryService.BuildNozzleGroupsForDateRangeAsync(StartDate, EndDate, todayEntriesForNozzles);
                 if (currentSeq != _activeLoadSequence) return;
+                AttachTankCalibrationHandlers(fallbackGroups);
                 NozzleGroups = new ObservableCollection<NozzleGroupDto>(fallbackGroups);
                 if (report != null)
                 {
@@ -862,7 +899,7 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
         try
         {
             var closingShift = _shiftCycleService?.GetClosingShiftForDate(EndDate) ?? "C";
-            var saveResult = await _inventoryService.SaveAndPersistInventoryAsync(EndDate, closingShift, NozzleGroups.ToList());
+            var saveResult = await _inventoryService.SaveClosingDipMeasurementsAsync(EndDate, closingShift, NozzleGroups.ToList());
             if (saveResult.Success)
             {
                 var propResult = await _inventoryService.PropagateInventoryCalculationsAsync(EndDate, closingShift);
@@ -885,6 +922,25 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
         {
             _logger.Error(ex, "Failed to save tank stocks from day total");
             StatusMessage = $"❌ Error: {ex.Message}";
+        }
+    }
+
+    private static void AttachTankCalibrationHandlers(IEnumerable<NozzleGroupDto> groups)
+    {
+        foreach (var group in groups)
+        {
+            group.PropertyChanged += (_, args) =>
+            {
+                if (args.PropertyName == nameof(NozzleGroupDto.Dip) &&
+                    !group.IsCng &&
+                    group.Dip.HasValue &&
+                    group.Dip.Value > 0.001 &&
+                    group.TankCapacityKL.HasValue &&
+                    TankCalibrationService.TryConvertDipMmToLitres(group.TankCapacityKL.Value, group.Dip.Value, out var calibratedLitres))
+                {
+                    group.ManualStock = calibratedLitres;
+                }
+            };
         }
     }
 
@@ -928,7 +984,7 @@ public partial class DayTotalViewModel : ObservableObject, IDisposable
 
                 tankers = await db.Set<FuelTanker>()
                     .AsNoTracking()
-                    .Where(t => t.TankerDate >= StartDate.Date && t.TankerDate <= EndDate.Date)
+                    .Where(t => t.TankerDate >= StartDate.Date && t.TankerDate < EndDate.Date.AddDays(1))
                     .ToListAsync();
 
                 collectionTypes = await db.Set<CollectionTypeMaster>()

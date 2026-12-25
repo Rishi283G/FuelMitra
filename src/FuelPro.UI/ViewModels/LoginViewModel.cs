@@ -45,6 +45,12 @@ public partial class LoginViewModel : ObservableObject
             if (result.Success && result.Data != null)
             {
                 LoggedInRole = result.Data.ParsedRole;
+                if (LoggedInRole == UserRole.Unknown)
+                {
+                    Pin = string.Empty;
+                    ErrorMessage = "Account role is invalid or unrecognized. Access denied.";
+                    return;
+                }
 
                 // Establish short-lived server-verified operator session in memory (offline-safe; failure does not block local login)
                 if (LoggedInRole != UserRole.Developer)

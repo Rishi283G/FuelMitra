@@ -3,7 +3,7 @@
 //   claim | renew | complete | reject | reset_pending
 // Enforces:
 //   1. Registered Primary/Secondary workstation ECDSA P-256 signature + atomic nonce (Tertiary denied).
-//   2. Independent actor authorization (Manager operator session OR Developer JWT; Owners are denied).
+//   2. Independent actor authorization (Manager/Owner operator session OR Developer JWT).
 //   3. service_role-only execution of DsmSubmissions mutation RPCs.
 
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
@@ -13,12 +13,12 @@ import {
   jsonResponse,
   loadEnvConfig,
   serviceRpc,
-  validateApiKeyHeader,
+  validateApiKeyHeaderWithFallback,
   verifyDeviceRequestPoP,
 } from "../_shared/security.ts";
 
 const ALLOWED_WORKSTATION_ROLES = new Set(["Primary", "Secondary"]);
-const ALLOWED_SUBMISSION_ACTORS = new Set<"Developer" | "Manager" | "Owner">(["Developer", "Manager"]);
+const ALLOWED_SUBMISSION_ACTORS = new Set<"Developer" | "Manager" | "Owner">(["Developer", "Manager", "Owner"]);
 
 serve(async (req: Request): Promise<Response> => {
   if (req.method === "OPTIONS") {
@@ -34,7 +34,7 @@ serve(async (req: Request): Promise<Response> => {
     return jsonResponse(500, { success: false, code: "SERVER_MISCONFIGURED", error: "Server environment is not configured." });
   }
 
-  const keyCheck = validateApiKeyHeader(req, env);
+  const keyCheck = await validateApiKeyHeaderWithFallback(req, env);
   if (!keyCheck.ok) return keyCheck.response;
 
   const deviceCheck = await verifyDeviceRequestPoP(
@@ -52,6 +52,7 @@ serve(async (req: Request): Promise<Response> => {
     env,
     device,
     ALLOWED_SUBMISSION_ACTORS,
+    keyCheck.apiKeyHeader,
   );
   if (!actorCheck.ok) return actorCheck.response;
 

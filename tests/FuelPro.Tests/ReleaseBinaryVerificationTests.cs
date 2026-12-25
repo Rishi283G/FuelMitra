@@ -20,6 +20,9 @@ public class ReleaseBinaryVerificationTests
         var coreDllPath = Path.Combine(repoRoot, "publish_output", "FuelPro.Core.dll");
         string[] candidateNames =
         [
+            "PyroSync_Setup_v1.3.100.exe",
+            "PyroSync_Setup_v1.3.99.exe",
+            "PyroSync_Setup_v1.3.98.exe",
             "PyroSync_Setup_v1.3.68.exe",
             "PyroSync_Setup_v1.3.67.exe",
             "PyroSync_Setup_v1.3.66-pinelab-fix.exe",
@@ -52,6 +55,7 @@ public class ReleaseBinaryVerificationTests
         var uiVer = FileVersionInfo.GetVersionInfo(uiDllPath);
         string[] allowedVersions =
         [
+            "1.3.100.0", "1.3.99.0", "1.3.98.0",
             "1.3.76.0", "1.3.75.0", "1.3.74.0", "1.3.73.0", "1.3.72.0", "1.3.71.0", "1.3.70.0", "1.3.69.0", "1.3.68.0", "1.3.67.0", "1.3.66.0", "1.3.65.0", "1.3.64.0",
             "1.3.63.0", "1.3.62.0", "1.3.61.0", "1.3.60.0", "1.3.59.0", "1.3.58.0",
             "1.3.57.0", "1.3.56.0", "1.3.55.0", "1.3.54.0", "1.3.53.0", "1.3.52.0",

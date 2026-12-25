@@ -19,6 +19,7 @@ public class NozzleDisplayItem
 public class NozzleGroupDto : INotifyPropertyChanged
 {
     public int PumpId { get; set; }
+    public double? TankCapacityKL { get; set; }
     public event PropertyChangedEventHandler? PropertyChanged;
 
     protected virtual void OnPropertyChanged([CallerMemberName] string? propertyName = null)

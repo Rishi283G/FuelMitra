@@ -66,6 +66,14 @@ public static class ReportReconciliationHelper
             || string.Equals(cat, "Other", StringComparison.OrdinalIgnoreCase);
     }
 
+    public static bool IsManualInformationalOilOrDefRow(CollectionCategoryDto? item)
+    {
+        if (item == null) return false;
+        var cat = (item.Category ?? string.Empty).Trim();
+        return string.Equals(cat, "Oil Sale", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(cat, "DEF Sale", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>
     /// Computes authoritative Pine Labs total across DSM summary rows without double-counting
     /// rows represented in both <see cref="DsmSummaryRowDto.PineLabsCard"/> and <see cref="DsmSummaryRowDto.DynamicCollections"/>.
@@ -118,7 +126,9 @@ public static class ReportReconciliationHelper
             report.OilDefSalesTotal,
             (report.DsrFuelSales != null && report.DsrFuelSales.Count > 0) || report.DsrTotalFuelAmount > 0,
             report.DsrTotalFuelAmount,
-            report.TotalFuelAmount);
+            report.TotalFuelAmount,
+            report.IncludedDebtorRepaymentsTotal,
+            report.ManualOilSaleTotal + report.ManualDefSaleTotal);
 
         report.ActualCollection = result.ActualCollection;
         report.GrandTotalSaleAmount = result.GrandTotalSaleAmount;
@@ -146,7 +156,9 @@ public static class ReportReconciliationHelper
             report.OilDefSalesTotal,
             (report.DsrFuelSales != null && report.DsrFuelSales.Count > 0) || report.DsrTotalFuelAmount > 0,
             report.DsrTotalFuelAmount,
-            report.TotalFuelAmount);
+            report.TotalFuelAmount,
+            report.IncludedDebtorRepaymentsTotal,
+            report.ManualOilSaleTotal + report.ManualDefSaleTotal);
 
         report.ActualCollection = result.ActualCollection;
         report.GrandTotalSaleAmount = result.GrandTotalSaleAmount;
@@ -169,13 +181,15 @@ public static class ReportReconciliationHelper
         double oilDefSalesTotal,
         bool hasDsrFuelSales,
         double dsrTotalFuelAmount,
-        double totalFuelAmount)
+        double totalFuelAmount,
+        double includedDebtorRepaymentsTotal = 0,
+        double manualOilDefTotal = 0)
     {
         double oilDefTot = (oilDefRows != null && oilDefRows.Count > 0)
             ? oilDefRows.Sum(s => s.Total)
             : oilDefSalesTotal;
 
-        bool hasOilInBreakdown = breakdown.Any(c => IsOilOrDefCategory(c.Category));
+        bool hasOilInBreakdown = breakdown.Any(c => !IsManualInformationalOilOrDefRow(c) && IsOilOrDefCategory(c.Category));
         if (oilDefTot > 0 && !hasOilInBreakdown)
         {
             breakdown.Add(new CollectionCategoryDto
@@ -217,7 +231,7 @@ public static class ReportReconciliationHelper
         double canonicalExpectedSale = pureFuel + oilDefTot;
 
         double updatedGrandTotal = canonicalExpectedSale;
-        double updatedExpected = canonicalExpectedSale;
+        double updatedExpected = canonicalExpectedSale + Math.Max(0, manualOilDefTotal) + Math.Max(0, includedDebtorRepaymentsTotal);
 
         double actualCollection = breakdown
             .Where(c => !IsExcludedFromActualCollection(c))

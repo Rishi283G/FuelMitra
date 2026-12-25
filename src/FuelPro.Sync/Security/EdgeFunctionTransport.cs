@@ -41,6 +41,79 @@ public static class EdgeFunctionTransport
         var normStation = (stationId ?? string.Empty).Trim().ToUpperInvariant();
         var cleanMachine = (machineId ?? string.Empty).Trim();
 
+        var devSess = preferDeveloperJwt ? operatorSessionService?.CurrentDeveloperSession : null;
+        if (devSess == null && operatorSessionService != null && !string.IsNullOrWhiteSpace(normStation) && !string.IsNullOrWhiteSpace(cleanMachine))
+        {
+            var curOp = operatorSessionService.CurrentOperatorSession;
+            bool needsRenewal = curOp == null ||
+                !string.Equals(curOp.StationId, normStation, StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(curOp.MachineId, cleanMachine, StringComparison.OrdinalIgnoreCase) ||
+                curOp.ExpiresAtUtc <= DateTimeOffset.UtcNow.AddSeconds(30);
+
+            if (needsRenewal && operatorSessionService.CurrentDesktopCredential != null)
+            {
+                await operatorSessionService.EnsureActiveOperatorSessionAsync(
+                    cleanUrl, cleanAnon, normStation, cleanMachine, forceRefresh: false).ConfigureAwait(false);
+            }
+        }
+
+        var response = await SendOnceAsync(
+            supabaseHttpClient, fallbackHttpClient, identityProvider, operatorSessionService,
+            cleanUrl, cleanAnon, cleanFunction, functionPath, action, normStation, cleanMachine, rawJsonBody,
+            preferDeveloperJwt, includeDeviceSignature).ConfigureAwait(false);
+
+        if (response.StatusCode == System.Net.HttpStatusCode.Unauthorized &&
+            devSess == null &&
+            operatorSessionService?.CurrentDesktopCredential != null &&
+            !string.IsNullOrWhiteSpace(normStation) &&
+            !string.IsNullOrWhiteSpace(cleanMachine))
+        {
+            var body = await response.Content.ReadAsStringAsync().ConfigureAwait(false);
+            if (body.Contains("OPERATOR_SESSION_REQUIRED", StringComparison.OrdinalIgnoreCase) ||
+                body.Contains("OPERATOR_SESSION_INVALID", StringComparison.OrdinalIgnoreCase) ||
+                body.Contains("OPERATOR_SESSION_EXPIRED", StringComparison.OrdinalIgnoreCase))
+            {
+                operatorSessionService.InvalidateOperatorSession("OPERATOR_SESSION_EXPIRED");
+                var renewRes = await operatorSessionService.EnsureActiveOperatorSessionAsync(
+                    cleanUrl, cleanAnon, normStation, cleanMachine, forceRefresh: true).ConfigureAwait(false);
+                if (renewRes.Success)
+                {
+                    response.Dispose();
+                    response = await SendOnceAsync(
+                        supabaseHttpClient, fallbackHttpClient, identityProvider, operatorSessionService,
+                        cleanUrl, cleanAnon, cleanFunction, functionPath, action, normStation, cleanMachine, rawJsonBody,
+                        preferDeveloperJwt, includeDeviceSignature).ConfigureAwait(false);
+                }
+                else
+                {
+                    response.Content = new StringContent(body, Encoding.UTF8, "application/json");
+                }
+            }
+            else
+            {
+                response.Content = new StringContent(body, Encoding.UTF8, "application/json");
+            }
+        }
+
+        return response;
+    }
+
+    private static async Task<HttpResponseMessage> SendOnceAsync(
+        SupabaseHttpClient? supabaseHttpClient,
+        HttpClient? fallbackHttpClient,
+        IInstallationIdentityProvider identityProvider,
+        IOperatorSessionService? operatorSessionService,
+        string cleanUrl,
+        string cleanAnon,
+        string cleanFunction,
+        string functionPath,
+        string action,
+        string normStation,
+        string cleanMachine,
+        string rawJsonBody,
+        bool preferDeveloperJwt,
+        bool includeDeviceSignature)
+    {
         SignedDeviceRequest? signed = null;
         if (includeDeviceSignature)
         {
@@ -80,7 +153,7 @@ public static class EdgeFunctionTransport
         if (supabaseHttpClient != null)
         {
             supabaseHttpClient.Configure(cleanUrl, cleanAnon);
-            return await supabaseHttpClient.SendFunctionRequestAsync(cleanFunction, HttpMethod.Post, rawJsonBody, customize);
+            return await supabaseHttpClient.SendFunctionRequestAsync(cleanFunction, HttpMethod.Post, rawJsonBody, customize).ConfigureAwait(false);
         }
 
         var client = fallbackHttpClient ?? throw new ArgumentNullException(nameof(fallbackHttpClient));
@@ -88,6 +161,6 @@ public static class EdgeFunctionTransport
         req.Headers.Add("apikey", cleanAnon);
         req.Content = new StringContent(rawJsonBody, Encoding.UTF8, "application/json");
         customize(req);
-        return await client.SendAsync(req);
+        return await client.SendAsync(req).ConfigureAwait(false);
     }
 }

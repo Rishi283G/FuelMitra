@@ -44,6 +44,9 @@ public class ReleasePackageSmokeTests : IDisposable
         var repoRoot = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "..", "..", "..", "..", ".."));
         string[] candidateNames =
         [
+            "PyroSync_Setup_v1.3.100.exe",
+            "PyroSync_Setup_v1.3.99.exe",
+            "PyroSync_Setup_v1.3.98.exe",
             "PyroSync_Setup_v1.3.68.exe",
             "PyroSync_Setup_v1.3.67.exe",
             "PyroSync_Setup_v1.3.66-pinelab-fix.exe",
@@ -88,6 +91,9 @@ public class ReleasePackageSmokeTests : IDisposable
 
         string[] allowedVersions =
         [
+            "1.3.100.0",
+            "1.3.99.0",
+            "1.3.98.0",
             "1.3.76.0",
             "1.3.75.0",
             "1.3.74.0",

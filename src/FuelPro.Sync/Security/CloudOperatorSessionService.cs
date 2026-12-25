@@ -64,6 +64,16 @@ public interface IOperatorSessionService
         string supabaseAnonKey,
         string email,
         string password);
+
+    Task<Result<OperatorCloudSession>> EnsureActiveOperatorSessionAsync(
+        string supabaseUrl,
+        string supabaseAnonKey,
+        string stationId,
+        string machineId,
+        bool forceRefresh = false)
+        => Task.FromResult(Result<OperatorCloudSession>.Fail("Operator session renewal not supported."));
+
+    void InvalidateOperatorSession(string? reasonCode = null) { }
 }
 
 /// <summary>
@@ -76,6 +86,7 @@ public sealed class CloudOperatorSessionService : IOperatorSessionService
     private readonly SupabaseHttpClient? _supabaseHttpClient;
     private readonly HttpClient _fallbackClient;
     private readonly object _lock = new();
+    private readonly System.Threading.SemaphoreSlim _refreshGate = new(1, 1);
     private readonly ILogger _logger = Log.ForContext<CloudOperatorSessionService>();
 
     private OperatorCloudSession? _operatorSession;
@@ -84,6 +95,7 @@ public sealed class CloudOperatorSessionService : IOperatorSessionService
     private string? _lastOperatorAuthError;
     private string? _lastOperatorAuthFailureCode;
     private bool _lastOperatorAuthWasNetworkFailure;
+    private DateTimeOffset _lastNonNetworkFailureUtc = DateTimeOffset.MinValue;
 
     public CloudOperatorSessionService(
         IInstallationIdentityProvider identityProvider,
@@ -143,6 +155,113 @@ public sealed class CloudOperatorSessionService : IOperatorSessionService
     public bool LastOperatorAuthWasNetworkFailure
     {
         get { lock (_lock) { return _lastOperatorAuthWasNetworkFailure; } }
+    }
+
+    public void InvalidateOperatorSession(string? reasonCode = null)
+    {
+        lock (_lock)
+        {
+            _operatorSession = null;
+            if (!string.IsNullOrWhiteSpace(reasonCode))
+            {
+                _lastOperatorAuthFailureCode = reasonCode;
+            }
+        }
+    }
+
+    public async Task<Result<OperatorCloudSession>> EnsureActiveOperatorSessionAsync(
+        string supabaseUrl,
+        string supabaseAnonKey,
+        string stationId,
+        string machineId,
+        bool forceRefresh = false)
+    {
+        var normStation = (stationId ?? string.Empty).Trim().ToUpperInvariant();
+        var cleanMachine = (machineId ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(supabaseUrl) || string.IsNullOrWhiteSpace(supabaseAnonKey) ||
+            string.IsNullOrWhiteSpace(normStation) || string.IsNullOrWhiteSpace(cleanMachine))
+        {
+            return Result<OperatorCloudSession>.Fail("Cloud configuration and station/machine identity are required.");
+        }
+
+        if (!forceRefresh)
+        {
+            var existing = CurrentOperatorSession;
+            if (existing != null &&
+                string.Equals(existing.StationId, normStation, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(existing.MachineId, cleanMachine, StringComparison.OrdinalIgnoreCase) &&
+                existing.ExpiresAtUtc > DateTimeOffset.UtcNow.AddSeconds(30))
+            {
+                return Result<OperatorCloudSession>.Ok(existing);
+            }
+        }
+
+        await _refreshGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!forceRefresh)
+            {
+                var existing = CurrentOperatorSession;
+                if (existing != null &&
+                    string.Equals(existing.StationId, normStation, StringComparison.OrdinalIgnoreCase) &&
+                    string.Equals(existing.MachineId, cleanMachine, StringComparison.OrdinalIgnoreCase) &&
+                    existing.ExpiresAtUtc > DateTimeOffset.UtcNow.AddSeconds(30))
+                {
+                    return Result<OperatorCloudSession>.Ok(existing);
+                }
+            }
+
+            var cred = CurrentDesktopCredential;
+            if (cred == null || string.IsNullOrWhiteSpace(cred.Username) || string.IsNullOrEmpty(cred.Pin))
+            {
+                return Result<OperatorCloudSession>.Fail("No desktop operator credential available for cloud session renewal. Please log in again.");
+            }
+
+            if (!forceRefresh &&
+                _lastNonNetworkFailureUtc != DateTimeOffset.MinValue &&
+                DateTimeOffset.UtcNow - _lastNonNetworkFailureUtc < TimeSpan.FromSeconds(15) &&
+                (_lastOperatorAuthFailureCode is "INVALID_OPERATOR_CREDENTIALS" or "DEVICE_REVOKED" or "DEVICE_NOT_REGISTERED"))
+            {
+                return Result<OperatorCloudSession>.Fail(_lastOperatorAuthError ?? "Operator cloud session renewal paused after rejection.");
+            }
+
+            try
+            {
+                var authRes = await AuthenticateOperatorWithPinAsync(
+                    supabaseUrl,
+                    supabaseAnonKey,
+                    normStation,
+                    cleanMachine,
+                    cred.Username,
+                    cred.Pin).ConfigureAwait(false);
+
+                if (authRes.Success && authRes.Data != null)
+                {
+                    lock (_lock)
+                    {
+                        _lastNonNetworkFailureUtc = DateTimeOffset.MinValue;
+                    }
+                    _logger.Information("Renewed operator cloud session for '{User}' on {Station}/{Machine} (expires {Exp:O}).",
+                        authRes.Data.Username, normStation, cleanMachine, authRes.Data.ExpiresAtUtc);
+                }
+                else
+                {
+                    lock (_lock)
+                    {
+                        _lastNonNetworkFailureUtc = DateTimeOffset.UtcNow;
+                    }
+                }
+                return authRes;
+            }
+            catch (Exception ex)
+            {
+                return Result<OperatorCloudSession>.Fail(ex.Message);
+            }
+        }
+        finally
+        {
+            _refreshGate.Release();
+        }
     }
 
     public void ClearSessions()

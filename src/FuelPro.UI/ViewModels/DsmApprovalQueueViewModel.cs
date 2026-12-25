@@ -481,8 +481,12 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
     private readonly IDsmCalculationService _dsmCalculationService;
     private readonly AuthService _authService;
     private readonly DsmSubmissionPollingService _pollingService;
+    private readonly SyncEngine? _syncEngine;
     private readonly IFeatureToggleService? _featureToggleService;
     private readonly ICollectionTypeService? _collectionTypeService;
+    private Action? _operationalPulledHandler;
+    private Action<int>? _pendingCountChangedHandler;
+    private DateTime _lastAutoRefreshUtc = DateTime.MinValue;
     private List<CollectionTypeMaster>? _availableCollectionTypes;
 
     private List<CollectionTypeMaster> GetCollectionTypesSnapshot()
@@ -1017,6 +1021,26 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         }
     }
 
+    public bool IsUnifiedDsmEntryEnabled => _featureToggleService?.IsFeatureEnabled("UnifiedDsmEntryEnabled", false) ?? false;
+    public string DebtorRepaymentSectionTitle => IsUnifiedDsmEntryEnabled ? "Debtor Repayment" : "Debtor Repayments (Direct to DSM)";
+
+    private bool ResolveSelectedSubmissionIsUnified(IReadOnlyCollection<int>? explicitConnectedPumpIds = null)
+    {
+        if (!IsUnifiedDsmEntryEnabled)
+            return false;
+
+        if (SelectedSubmission == null)
+            return SelectedApprovedSubmission == null;
+
+        var connectedIds = explicitConnectedPumpIds ?? SelectedSubmission.ConnectedPumpIds;
+        return DsmEntryCalculationBuilder.ResolveIsUnifiedCalculation(
+            IsUnifiedDsmEntryEnabled,
+            SelectedSubmission.DsmName,
+            SelectedSubmission.PumpId,
+            connectedIds,
+            SelectedSubmission.ShiftDate);
+    }
+
     public bool HasActiveSelection => SelectedSubmission != null || SelectedApprovedSubmission != null;
     public string HeaderTitleDisplay => SelectedSubmission != null ? SelectedSubmission.TitleDisplay : (SelectedApprovedSubmission != null ? SelectedApprovedSubmission.TitleDisplay : string.Empty);
     public string HeaderShiftDateDisplay => SelectedSubmission != null ? SelectedSubmission.ShiftDateDisplay : (SelectedApprovedSubmission != null ? SelectedApprovedSubmission.ShiftDateDisplay : string.Empty);
@@ -1119,6 +1143,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             _dsmCalculationService = _serviceProvider.GetService<IDsmCalculationService>()!;
             _authService = _serviceProvider.GetService<AuthService>()!;
             _pollingService = _serviceProvider.GetService<DsmSubmissionPollingService>()!;
+            _syncEngine = _serviceProvider.GetService<SyncEngine>();
             _featureToggleService = _serviceProvider.GetService<IFeatureToggleService>();
             _collectionTypeService = _serviceProvider.GetService<ICollectionTypeService>();
             _shiftCycleService = _serviceProvider.GetService<IShiftCycleService>() ?? new ShiftCycleService();
@@ -1141,6 +1166,8 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                         IsCash3Enabled = _featureToggleService.IsFeatureEnabled("Operations_Cash3", true) || Cash3.TotalAmount > 0;
                         OnPropertyChanged(nameof(PersonalLedgerTitle));
                         OnPropertyChanged(nameof(PersonalLedgerPwaHeader));
+                        OnPropertyChanged(nameof(IsUnifiedDsmEntryEnabled));
+                        OnPropertyChanged(nameof(DebtorRepaymentSectionTitle));
                         OnPropertyChanged(nameof(IsCash1DenominationsEnabled));
                         OnPropertyChanged(nameof(ShowCash1DenominationFields));
                         OnPropertyChanged(nameof(ShowCash1ScalarField));
@@ -1222,6 +1249,37 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         _ = RefreshQueueAsync();
         _ = LoadApprovedHistoryAsync();
         _ = LoadProductsAsync();
+
+        void TriggerLiveQueueSyncRefresh()
+        {
+            if (IsApproving || IsLoadingSubmissions || SelectedSubmission != null) return;
+            var now = DateTime.UtcNow;
+            if ((now - _lastAutoRefreshUtc) < TimeSpan.FromSeconds(5)) return;
+            _lastAutoRefreshUtc = now;
+
+            var dispatcher = System.Windows.Application.Current?.Dispatcher;
+            void RunRefresh()
+            {
+                if (IsApproving || IsLoadingSubmissions || SelectedSubmission != null) return;
+                _ = RefreshQueueAsync();
+                _ = LoadApprovedHistoryAsync();
+            }
+            if (dispatcher != null && !dispatcher.CheckAccess())
+                dispatcher.BeginInvoke((Action)RunRefresh);
+            else
+                RunRefresh();
+        }
+
+        if (_syncEngine != null)
+        {
+            _operationalPulledHandler = TriggerLiveQueueSyncRefresh;
+            _syncEngine.OperationalDataPulled += _operationalPulledHandler;
+        }
+        if (_pollingService != null)
+        {
+            _pendingCountChangedHandler = _ => TriggerLiveQueueSyncRefresh();
+            _pollingService.PendingCountChanged += _pendingCountChangedHandler;
+        }
     }
 
     public void Dispose()
@@ -1229,6 +1287,14 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         if (_featureToggleService != null && _featureChangedHandler != null)
         {
             _featureToggleService.FeatureConfigurationChanged -= _featureChangedHandler;
+        }
+        if (_syncEngine != null && _operationalPulledHandler != null)
+        {
+            _syncEngine.OperationalDataPulled -= _operationalPulledHandler;
+        }
+        if (_pollingService != null && _pendingCountChangedHandler != null)
+        {
+            _pollingService.PendingCountChanged -= _pendingCountChangedHandler;
         }
         GC.SuppressFinalize(this);
     }
@@ -3331,8 +3397,10 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasOilSales));
         OnPropertyChanged(nameof(HasDefSales));
         OnPropertyChanged(nameof(HasOilDefSales));
-        dto.ProductSales = (decimal)TotalOilDefSales;
+        bool isUnified = ResolveSelectedSubmissionIsUnified();
+        dto.ProductSales = isUnified ? 0m : (decimal)TotalOilDefSales;
         dto.SettledDebtorRepayments = (decimal)SettledDebtorRepaymentsTotal;
+        dto.IncludeSettledDebtorRepaymentsInCollection = isUnified;
         var calc = _dsmCalculationService.Calculate(dto);
         TotalTestingAmount = (double)calc.TotalTesting;
         NetFuelSales = (double)calc.NetGrossSales;
@@ -5418,6 +5486,44 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                     return;
                 }
 
+                bool isApiKeyRejection =
+                    claimCode is "INVALID_API_KEY" or "UNAUTHORIZED" or "FORBIDDEN_KEY";
+
+                bool isAuthOrRegistrationRejection =
+                    isApiKeyRejection ||
+                    claimCode is "OPERATOR_SESSION_REQUIRED" or "OPERATOR_SESSION_INVALID" or "OPERATOR_SESSION_EXPIRED"
+                        or "INVALID_OPERATOR_CREDENTIALS" or "OPERATOR_INACTIVE_OR_LOCKED" or "OPERATOR_ROLE_FORBIDDEN" or "OWNER_READ_ONLY"
+                        or "DEVELOPER_JWT_REQUIRED" or "INVALID_DEVELOPER_SESSION" or "FORBIDDEN_NOT_DEVELOPER" or "FORBIDDEN_ROLE"
+                        or "DEVICE_NOT_REGISTERED" or "DEVICE_REVOKED" or "DEVICE_AUTH_HEADERS_REQUIRED"
+                        or "DEVICE_KEY_NOT_ENROLLED" or "DEVICE_KEY_VERSION_MISMATCH" or "DEVICE_SIGNATURE_INVALID"
+                        or "TIMESTAMP_EXPIRED" or "NONCE_REUSED" or "DEVICE_ROLE_FORBIDDEN" or "INVALID_DEVICE_IDENTITY"
+                        or "STATION_HEADER_MISMATCH" or "MACHINE_HEADER_MISMATCH"
+                        or "TERTIARY_READ_ONLY" or "INSUFFICIENT_ROLE" or "FORBIDDEN"
+                        or "CLOUD_UNCONFIGURED" or "EDGE_FUNCTION_NOT_DEPLOYED"
+                        or "HTTP_401" or "HTTP_403";
+
+                if (isAuthOrRegistrationRejection)
+                {
+                    _logger.Warning("Cloud authorization/registration rejected approval for submission {SubId} (Code={Code}): {Error}", submissionId, claimCode, lockResult.Error);
+                    if (isApiKeyRejection)
+                    {
+                        ShowUiMessage(
+                            $"Cannot approve submission in cloud ({claimCode}):\n{lockResult.Error}\n\nVerify the Supabase Anon API Key in Developer Control Center or ensure the latest 'dsm-submission-admin' Edge Function is deployed.",
+                            "Cloud API Credentials Rejected",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Warning);
+                    }
+                    else
+                    {
+                        ShowUiMessage(
+                            $"Cannot approve submission in cloud ({claimCode}):\n{lockResult.Error}\n\nPlease verify workstation registration or log in again before approving.",
+                            "Cloud Authorization Required",
+                            MessageBoxButton.OK,
+                            MessageBoxImage.Warning);
+                    }
+                    return;
+                }
+
                 if (syncSettings != null && syncSettings.MultiComputerEnabled)
                 {
                     _logger.Warning("Cloud approval unreachable in multi-computer mode for submission {SubId}: {Error}", submissionId, lockResult.Error);
@@ -5446,6 +5552,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             {
                 approvalSaveScope = await syncCoordinator.BeginSaveScopeAsync();
             }
+            bool isUnified = ResolveSelectedSubmissionIsUnified(connectedPumpIds);
             var approvalTimings = ShiftCycleService.ResolveShiftDisplayTimings(SelectedSubmission.ShiftType, null, null, _featureToggleService);
             transaction = await context.Database.BeginTransactionAsync();
                 var localSaveResult = await _dsmEntryService.SaveCompleteEntryWithContextAsync(
@@ -5467,9 +5574,10 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                     khandharePetroleumEntries: KhandhareEntries.ToList(),
                     qrPayments: QrPayments.ToList(),
                     connectedPumpIds: connectedPumpIds,
-                    productSales: (decimal)TotalOilDefSales,
+                    productSales: isUnified ? 0m : (decimal)TotalOilDefSales,
                     settledDebtorRepayments: (decimal)SettledDebtorRepaymentsTotal,
-                    mobileSubmittedOpeningReadings: NozzleReadings.ToDictionary(n => n.NozzleId, n => n.SubmittedOpeningReading)
+                    mobileSubmittedOpeningReadings: NozzleReadings.ToDictionary(n => n.NozzleId, n => n.SubmittedOpeningReading),
+                    includeSettledRepaymentsInCollection: isUnified
                 );
 
                 if (!localSaveResult.Success)
@@ -5804,7 +5912,8 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                     cashModels,
                     OilDefSales.ToList(),
                     QrPayments.ToList(),
-                    persistedOilDefLogs);
+                    persistedOilDefLogs,
+                    syncSettings?.StationId);
 
                 await context.SaveChangesAsync();
 
@@ -7364,24 +7473,32 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
         List<CashDenomination>? cashModels,
         List<DsmOilDefSaleRow>? oilDefSales,
         List<DsmQrPaymentEntry>? qrPayments,
-        List<(OilDefDailyLog Log, string DeterministicGuid)>? persistedOilDefLogs = null)
+        List<(OilDefDailyLog Log, string DeterministicGuid)>? persistedOilDefLogs = null,
+        string? stationId = null)
     {
         try
         {
+            var registeredMappings = new List<(string TableName, int LocalId, string Guid)>();
+            async Task RegisterMappedAsync(string tableName, int localId, string deterministicGuid)
+            {
+                var resolved = await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
+                    context, tableName, localId, deterministicGuid, stationId);
+                if (localId > 0 && !string.IsNullOrWhiteSpace(resolved))
+                    registeredMappings.Add((tableName, localId, resolved));
+            }
+
             // 1. DsmApprovalAudit
             if (audit.DsmApprovalAuditId > 0)
             {
                 var auditGuid = DeterministicGuid.CreateDsmApprovalAuditGuid(submissionId);
-                await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
-                    context, "DsmApprovalAudits", audit.DsmApprovalAuditId, auditGuid);
+                await RegisterMappedAsync("DsmApprovalAudits", audit.DsmApprovalAuditId, auditGuid);
             }
 
             // 2. DsmEntry
             if (savedEntry.DsmEntryId > 0)
             {
                 var dsmEntryGuid = DeterministicGuid.CreateDsmEntryGuid(submissionId, savedEntry.PumpId);
-                await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
-                    context, "DsmEntries", savedEntry.DsmEntryId, dsmEntryGuid);
+                await RegisterMappedAsync("DsmEntries", savedEntry.DsmEntryId, dsmEntryGuid);
             }
 
             // 3. NozzleReadings for this entry
@@ -7392,8 +7509,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             foreach (var nr in nozzleReadings)
             {
                 var nrGuid = DeterministicGuid.CreateNozzleReadingGuid(submissionId, savedEntry.PumpId, nr.NozzleNumber);
-                await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
-                    context, "NozzleReadings", nr.NozzleReadingId, nrGuid);
+                await RegisterMappedAsync("NozzleReadings", nr.NozzleReadingId, nrGuid);
             }
 
             // 4. PaymentCollections
@@ -7402,8 +7518,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             if (paymentColl != null && paymentColl.PaymentId > 0)
             {
                 var payGuid = DeterministicGuid.CreatePaymentCollectionGuid(submissionId, savedEntry.PumpId);
-                await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
-                    context, "PaymentCollections", paymentColl.PaymentId, payGuid);
+                await RegisterMappedAsync("PaymentCollections", paymentColl.PaymentId, payGuid);
             }
 
             // 5. CashDenominations
@@ -7413,8 +7528,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             foreach (var cd in cashDenoms)
             {
                 var cdGuid = DeterministicGuid.CreateCashDenominationGuid(submissionId, cd.CashType);
-                await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
-                    context, "CashDenominations", cd.CashDenomId, cdGuid);
+                await RegisterMappedAsync("CashDenominations", cd.CashDenomId, cdGuid);
             }
 
             // 6. DebitEntries
@@ -7426,8 +7540,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             {
                 var d = debits[i];
                 var debitGuid = DeterministicGuid.CreateDebitEntryGuid(submissionId, i, d.SlipNumber);
-                await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
-                    context, "DebitEntries", d.DebitId, debitGuid);
+                await RegisterMappedAsync("DebitEntries", d.DebitId, debitGuid);
             }
 
             // 7. CreditorRepayments
@@ -7444,8 +7557,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                     {
                         var rep = repayments[i];
                         var repGuid = DeterministicGuid.CreateCreditorRepaymentGuid(submissionId, i, rep.CreditorName);
-                        await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
-                            context, "CreditorRepayments", rep.CreditorRepaymentId, repGuid);
+                        await RegisterMappedAsync("CreditorRepayments", rep.CreditorRepaymentId, repGuid);
                     }
                 }
             }
@@ -7459,8 +7571,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             {
                 var t = testings[i];
                 var testGuid = DeterministicGuid.CreateTestingEntryGuid(submissionId, t.FuelType, i);
-                await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
-                    context, "TestingEntries", t.TestingId, testGuid);
+                await RegisterMappedAsync("TestingEntries", t.TestingId, testGuid);
             }
 
             // 9. Expenses
@@ -7472,8 +7583,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             {
                 var e = expenses[i];
                 var expGuid = DeterministicGuid.CreateExpenseGuid(submissionId, i);
-                await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
-                    context, "Expenses", e.ExpenseId, expGuid);
+                await RegisterMappedAsync("Expenses", e.ExpenseId, expGuid);
             }
 
             // 10. OilDefDailyLogs
@@ -7481,8 +7591,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
             {
                 foreach (var (log, oilGuid) in persistedOilDefLogs)
                 {
-                    await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
-                        context, "OilDefDailyLogs", log.Id, oilGuid);
+                    await RegisterMappedAsync("OilDefDailyLogs", log.Id, oilGuid);
                 }
             }
             else if (oilDefSales != null && oilDefSales.Count > 0)
@@ -7495,8 +7604,7 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                 {
                     var o = oilSales[i];
                     var oilGuid = DeterministicGuid.CreateOilDefSaleGuid(submissionId, o.ProductId, i);
-                    await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
-                        context, "OilDefDailyLogs", o.Id, oilGuid);
+                    await RegisterMappedAsync("OilDefDailyLogs", o.Id, oilGuid);
                 }
             }
 
@@ -7511,8 +7619,26 @@ public partial class DsmApprovalQueueViewModel : ObservableObject, IDisposable
                 {
                     var q = qrs[i];
                     var qrGuid = DeterministicGuid.CreateQrPaymentGuid(submissionId, i, q.Tid);
-                    await SyncMappingPreservationHelper.RegisterOrPreserveDeterministicMappingAsync(
-                        context, "DsmQrPayments", q.Id, qrGuid);
+                    await RegisterMappedAsync("DsmQrPayments", q.Id, qrGuid);
+                }
+            }
+
+            // Ensure newly written unsynced SyncChangeLogs carry the deterministic RecordGuid immediately
+            if (registeredMappings.Count > 0)
+            {
+                var targetIds = registeredMappings.Select(m => m.LocalId).Distinct().ToList();
+                var pendingLogs = await context.SyncChangeLogs
+                    .Where(l => !l.IsSynced && targetIds.Contains(l.RecordId) && string.IsNullOrEmpty(l.RecordGuid))
+                    .ToListAsync();
+                var lookup = registeredMappings
+                    .GroupBy(m => (m.TableName, m.LocalId))
+                    .ToDictionary(g => g.Key, g => g.First().Guid);
+                foreach (var log in pendingLogs)
+                {
+                    if (lookup.TryGetValue((log.TableName, log.RecordId), out var resolvedGuid))
+                    {
+                        log.RecordGuid = resolvedGuid;
+                    }
                 }
             }
         }

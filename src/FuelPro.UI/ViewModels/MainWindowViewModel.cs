@@ -235,11 +235,11 @@ public partial class MainWindowViewModel : ObservableObject, IDisposable, IRecov
         SelectedNavIndex = 0;
         bool wasCached = _cachedViews.ContainsKey(typeof(DsmEntryViewModel));
         var dsmVm = GetOrCreateView<DsmEntryViewModel>();
-        if (dsmVm.IsSaved || dsmVm.EditingEntryId.HasValue)
+        if (dsmVm.IsSaved && !dsmVm.IsExplicitEditSession && !dsmVm.IsDirty)
         {
             dsmVm.ClearForm();
         }
-        else if (wasCached)
+        else if (wasCached && !dsmVm.IsExplicitEditSession)
         {
             _ = dsmVm.RefreshOnNavigateAsync();
         }

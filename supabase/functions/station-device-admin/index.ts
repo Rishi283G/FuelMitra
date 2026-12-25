@@ -5,9 +5,9 @@
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { randomBytes } from "node:crypto";
 import {
-  authenticateActor,
   corsHeaders,
   hashOperatorPinPhc,
+  isAnonJwt,
   jsonResponse,
   loadEnvConfig,
   normalizeStationId,
@@ -15,10 +15,13 @@ import {
   serviceRestFetch,
   serviceRpc,
   sha256HexText,
-  validateApiKeyHeader,
+  validateApiKeyHeaderWithFallback,
   verifyDeveloperJwt,
   verifyDeviceRequestPoP,
   verifyOperatorPinPhc,
+  verifyOperatorSessionToken,
+  type EnvConfig,
+  type VerifiedDevice,
 } from "../_shared/security.ts";
 
 const ALL_ACTIVE_ROLES = new Set(["Primary", "Secondary", "Tertiary"]);
@@ -26,6 +29,54 @@ const PRIMARY_ONLY = new Set(["Primary"]);
 
 function getAllowedRoles(): Record<string, string> {
   return { Primary: "Primary", Secondary: "Secondary", Tertiary: "Tertiary" };
+}
+
+async function authorizePrimaryOrDeveloperAction(
+  req: Request,
+  keyCheck: { bearerToken: string; apiKeyHeader: string },
+  env: EnvConfig,
+  device: VerifiedDevice,
+): Promise<{ ok: true; isDeveloper: boolean } | { ok: false; response: Response }> {
+  const isAnonBearer =
+    !keyCheck.bearerToken ||
+    isAnonJwt(keyCheck.bearerToken) ||
+    (env.expectedAnonKey !== "" && keyCheck.bearerToken === env.expectedAnonKey) ||
+    (keyCheck.apiKeyHeader !== "" && keyCheck.bearerToken === keyCheck.apiKeyHeader && !keyCheck.bearerToken.includes("."));
+
+  if (!isAnonBearer) {
+    const devAuth = await verifyDeveloperJwt(keyCheck.bearerToken, env);
+    if (!devAuth.ok) return devAuth;
+    return { ok: true, isDeveloper: true };
+  }
+
+  const opToken = (req.headers.get("x-pyrosync-operator-token") ?? "").trim();
+  if (opToken) {
+    const opAuth = await verifyOperatorSessionToken(req, env, device.stationId, device.machineId);
+    if (!opAuth.ok) return opAuth;
+    if (opAuth.actor.role === "Owner") {
+      return {
+        ok: false,
+        response: jsonResponse(403, {
+          success: false,
+          code: "OWNER_READ_ONLY",
+          error: "Account role 'Owner' is not authorized for this operation.",
+        }),
+      };
+    }
+  }
+
+  if (device.role !== "Primary") {
+    return {
+      ok: false,
+      response: jsonResponse(403, {
+        success: false,
+        code: "FORBIDDEN_NOT_PRIMARY",
+        error: "Only the active Primary workstation or verified Developer can modify workstation roles or authorization.",
+      }),
+    };
+  }
+
+  return { ok: true, isDeveloper: false };
 }
 
 serve(async (req: Request): Promise<Response> => {
@@ -42,7 +93,7 @@ serve(async (req: Request): Promise<Response> => {
     return jsonResponse(500, { success: false, code: "SERVER_MISCONFIGURED", error: "Server environment is not configured." });
   }
 
-  const keyCheck = validateApiKeyHeader(req, env);
+  const keyCheck = await validateApiKeyHeaderWithFallback(req, env);
   if (!keyCheck.ok) return keyCheck.response;
 
   // Peek action safely from raw body for unauthenticated pairing bootstrap vs Developer bootstrap vs Device-signed endpoints
@@ -83,6 +134,20 @@ serve(async (req: Request): Promise<Response> => {
       return jsonResponse(res.status >= 400 ? res.status : 400, res.data ?? { success: false, code: "PAIRING_FAILED", error: "Pairing code redemption failed." });
     }
     return jsonResponse(200, res.data);
+  }
+
+  // ── 1b. Licensed Station Auto-Registration (CONTAINED / DISABLED in v1.3.99) ─
+  // Fail-closed containment: license-only automatic enrollment is disabled until
+  // cryptographic license verification and station-bound enrollment proofs are
+  // implemented. Existing registered devices, Primary-generated pairing codes
+  // (redeem_pairing_code), and Developer JWT registration (register_device)
+  // remain active and unaffected.
+  if (action === "auto_register_licensed_device") {
+    return jsonResponse(403, {
+      success: false,
+      code: "AUTO_REGISTRATION_DISABLED",
+      error: "Automatic license-only device registration is disabled. Pair this workstation using a single-use Pairing Code from the Primary computer or sign in with Developer Cloud Auth.",
+    });
   }
 
   // ── 2. Developer JWT Initial Registration / Key Recovery ──────────────────
@@ -368,6 +433,83 @@ serve(async (req: Request): Promise<Response> => {
     return jsonResponse(200, res.data ?? { success: true });
   }
 
+  // 3c-2. Report Authenticated Workstation Sync Telemetry (Phase 6 / ISS-11)
+  if (action === "report_sync_telemetry") {
+    const parseOptionalTimestamp = (raw: unknown): { ok: true; value: string | null } | { ok: false } => {
+      if (raw === null || raw === undefined) return { ok: true, value: null };
+      const str = String(raw).trim();
+      if (!str) return { ok: true, value: null };
+      const parsedMs = Date.parse(str);
+      if (!Number.isFinite(parsedMs)) return { ok: false };
+      return { ok: true, value: new Date(parsedMs).toISOString() };
+    };
+
+    const parseNonNegativeCount = (raw: unknown): { ok: true; value: number } | { ok: false } => {
+      if (raw === null || raw === undefined || raw === "") return { ok: true, value: 0 };
+      const num = Number(raw);
+      if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0) return { ok: false };
+      return { ok: true, value: num };
+    };
+
+    const heartbeatTs = parseOptionalTimestamp(body.last_heartbeat_at);
+    const syncTs = parseOptionalTimestamp(body.last_successful_sync_at);
+    const pushTs = parseOptionalTimestamp(body.last_successful_push_at);
+    const pullTs = parseOptionalTimestamp(body.last_successful_pull_at);
+    const errorTs = parseOptionalTimestamp(body.last_error_at);
+    if (!heartbeatTs.ok || !syncTs.ok || !pushTs.ok || !pullTs.ok || !errorTs.ok) {
+      return jsonResponse(400, {
+        success: false,
+        code: "INVALID_TELEMETRY_TIMESTAMP",
+        error: "Telemetry timestamp must be a valid ISO-8601 UTC timestamp.",
+      });
+    }
+
+    const pendingCount = parseNonNegativeCount(body.pending_change_count);
+    const reviewCount = parseNonNegativeCount(body.needs_review_count);
+    if (!pendingCount.ok || !reviewCount.ok) {
+      return jsonResponse(400, {
+        success: false,
+        code: "INVALID_TELEMETRY_COUNT",
+        error: "Telemetry change counts must be non-negative integers.",
+      });
+    }
+
+    const installationId = typeof body.installation_id === "string" ? body.installation_id.trim().slice(0, 128) : "";
+    const desktopVersion = typeof body.desktop_version === "string"
+      ? body.desktop_version.trim().replace(/[^0-9A-Za-z._+-]/g, "").slice(0, 40)
+      : "";
+    const rawErrorCode = typeof body.last_error_code === "string" ? body.last_error_code.trim() : "";
+    const safeErrorCode = rawErrorCode
+      ? rawErrorCode.replace(/[^A-Za-z0-9_.:-]/g, "_").slice(0, 80)
+      : "";
+
+    // Always bind station_id, machine_id, and device_role to the server-verified StationDevices record.
+    const res = await serviceRpc<Record<string, unknown>>(env, "upsert_station_sync_telemetry", {
+      p_station_id: device.stationId,
+      p_machine_id: device.machineId,
+      p_installation_id: installationId || null,
+      p_device_role: device.role,
+      p_last_heartbeat_at: heartbeatTs.value,
+      p_last_successful_sync_at: syncTs.value,
+      p_last_successful_push_at: pushTs.value,
+      p_last_successful_pull_at: pullTs.value,
+      p_pending_change_count: pendingCount.value,
+      p_needs_review_count: reviewCount.value,
+      p_desktop_version: desktopVersion || null,
+      p_last_error_code: safeErrorCode || null,
+      p_last_error_at: safeErrorCode ? (errorTs.value ?? new Date().toISOString()) : null,
+    });
+
+    if (!res.ok) {
+      return jsonResponse(res.status >= 400 ? res.status : 500, {
+        success: false,
+        code: "TELEMETRY_UPSERT_FAILED",
+        error: "Failed to record station sync telemetry.",
+      });
+    }
+    return jsonResponse(200, { success: true, telemetry: res.data ?? null });
+  }
+
   // 3d. List Devices for Verified Station
   if (action === "list_devices") {
     const listResp = await serviceRestFetch(
@@ -399,15 +541,9 @@ serve(async (req: Request): Promise<Response> => {
     return jsonResponse(200, res.data);
   }
 
-  // 3f. Create Pairing Code (Primary + Manager or Developer JWT)
+  // 3f. Create Pairing Code (Primary ECDSA PoP or Developer JWT)
   if (action === "create_pairing_code") {
-    const actorAuth = await authenticateActor(
-      req,
-      keyCheck.bearerToken,
-      env,
-      device,
-      new Set<"Developer" | "Manager" | "Owner">(["Developer", "Manager"]),
-    );
+    const actorAuth = await authorizePrimaryOrDeveloperAction(req, keyCheck, env, device);
     if (!actorAuth.ok) return actorAuth.response;
 
     const cleanCode = String(body.pairing_code ?? "").trim().toUpperCase();
@@ -427,25 +563,12 @@ serve(async (req: Request): Promise<Response> => {
     return jsonResponse(200, res.data);
   }
 
-  // 3g. Update Role or Authorization (Developer JWT OR Primary + Manager)
+  // 3g. Update Role or Authorization (Primary ECDSA PoP or Developer JWT)
   if (action === "update_role" || action === "set_authorization") {
-    const actorAuth = await authenticateActor(
-      req,
-      keyCheck.bearerToken,
-      env,
-      device,
-      new Set<"Developer" | "Manager" | "Owner">(["Developer", "Manager"]),
-    );
+    const actorAuth = await authorizePrimaryOrDeveloperAction(req, keyCheck, env, device);
     if (!actorAuth.ok) return actorAuth.response;
 
-    const isDeveloper = actorAuth.actor.actorType === "DEVELOPER";
-    if (!isDeveloper && device.role !== "Primary") {
-      return jsonResponse(403, {
-        success: false,
-        code: "FORBIDDEN_NOT_PRIMARY",
-        error: "Only the active Primary workstation or verified Developer can modify workstation roles or authorization.",
-      });
-    }
+    const isDeveloper = actorAuth.isDeveloper;
 
     const targetMachineId = String(body.target_machine_id ?? "").trim();
     if (action === "update_role") {

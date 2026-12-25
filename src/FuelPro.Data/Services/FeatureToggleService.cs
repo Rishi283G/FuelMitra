@@ -17,6 +17,7 @@ public class FeatureToggleService : IFeatureToggleService
     private readonly ILogger _logger = Log.ForContext<FeatureToggleService>();
     private readonly ConcurrentDictionary<string, bool> _cache = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, string> _nameCache = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<string, string?> _configCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _initLock = new();
     private volatile bool _initialized;
 
@@ -54,6 +55,7 @@ public class FeatureToggleService : IFeatureToggleService
                 foreach (var item in all)
                 {
                     _cache[item.FeatureKey] = item.IsEnabled;
+                    _configCache[item.FeatureKey] = item.ConfigurationJson;
                     if (!string.IsNullOrWhiteSpace(item.DisplayName))
                     {
                         _nameCache[item.FeatureKey] = item.DisplayName;
@@ -79,10 +81,65 @@ public class FeatureToggleService : IFeatureToggleService
 
         if (_cache.TryGetValue(featureKey, out var enabled))
         {
+            if (enabled && string.Equals(featureKey, "UnifiedDsmEntryEnabled", StringComparison.OrdinalIgnoreCase))
+            {
+                return IsStationScopedFeatureAllowed(featureKey);
+            }
             return enabled;
         }
 
         return defaultIfMissing;
+    }
+
+    private bool IsStationScopedFeatureAllowed(string featureKey)
+    {
+        if (!_configCache.TryGetValue(featureKey, out var configJson) || string.IsNullOrWhiteSpace(configJson))
+        {
+            return true;
+        }
+
+        string? scopedStationId = null;
+        try
+        {
+            using var doc = System.Text.Json.JsonDocument.Parse(configJson);
+            if (doc.RootElement.ValueKind == System.Text.Json.JsonValueKind.Object)
+            {
+                if (doc.RootElement.TryGetProperty("scopedStationId", out var prop) ||
+                    doc.RootElement.TryGetProperty("ScopedStationId", out prop))
+                {
+                    scopedStationId = prop.GetString();
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "Invalid ConfigurationJson on {FeatureKey}; keeping feature disabled for safety.", featureKey);
+            return false;
+        }
+
+        if (string.IsNullOrWhiteSpace(scopedStationId))
+        {
+            return true;
+        }
+
+        try
+        {
+            using var scope = _serviceProvider.CreateScope();
+            var db = scope.ServiceProvider.GetRequiredService<FuelProDbContext>();
+            var currentStationId = db.AppMeta
+                .AsNoTracking()
+                .Where(m => m.Key == "Sync.StationId")
+                .Select(m => m.Value)
+                .FirstOrDefault();
+
+            return !string.IsNullOrWhiteSpace(currentStationId)
+                && string.Equals(currentStationId.Trim(), scopedStationId.Trim(), StringComparison.OrdinalIgnoreCase);
+        }
+        catch (Exception ex)
+        {
+            _logger.Warning(ex, "Could not verify Sync.StationId for station-scoped feature {FeatureKey}; keeping disabled.", featureKey);
+            return false;
+        }
     }
 
     public string GetFeatureDisplayName(string featureKey, string defaultName = "")
@@ -348,6 +405,7 @@ public class FeatureToggleService : IFeatureToggleService
                 foreach (var item in allFeatures)
                 {
                     _cache[item.FeatureKey] = item.IsEnabled;
+                    _configCache[item.FeatureKey] = item.ConfigurationJson;
                     if (!string.IsNullOrWhiteSpace(item.DisplayName))
                     {
                         _nameCache[item.FeatureKey] = item.DisplayName;
@@ -381,6 +439,7 @@ public class FeatureToggleService : IFeatureToggleService
             foreach (var item in all)
             {
                 _cache[item.FeatureKey] = item.IsEnabled;
+                _configCache[item.FeatureKey] = item.ConfigurationJson;
                 if (!string.IsNullOrWhiteSpace(item.DisplayName))
                 {
                     _nameCache[item.FeatureKey] = item.DisplayName;

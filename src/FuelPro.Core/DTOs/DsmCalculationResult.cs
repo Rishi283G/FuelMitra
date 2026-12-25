@@ -7,6 +7,8 @@ public class DsmCalculationResult
     public decimal TotalTesting { get; set; }
     public decimal NetGrossSales { get; set; }
     public decimal ProductSales { get; set; }
+    public decimal OilSale { get; set; }
+    public decimal DefSale { get; set; }
     public decimal SalesLiability { get; set; }
     public decimal TotalInDirect { get; set; }
     public decimal TotalCreditors { get; set; }

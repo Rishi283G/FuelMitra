@@ -151,7 +151,7 @@ hr.div{border:none;border-top:1px solid #e4ecf2;margin:0 24px}
           <div class="rpt-title" id="rptTitle">MITALI SERVICE STATION</div>
           <div class="rpt-tagline" id="rptSubtitle" style="font-size: 11px; font-weight: bold; letter-spacing: 0.08em; margin-top: 2px; color: #ffffff; opacity: 0.95; display: none;"></div>
           <div class="rpt-address" id="rptAddress" style="font-size: 10px; color: #e2e8f0; margin-top: 1px; display: none;"></div>
-          <div class="rpt-sub">Daily Shift Report &mdash; Final Calculation</div>
+          <div class="rpt-sub" id="rptSubTitle">Daily Shift Report &mdash; Final Calculation</div>
         </div>
       </div>
       <div>
@@ -162,7 +162,7 @@ hr.div{border:none;border-top:1px solid #e4ecf2;margin:0 24px}
     <div class="rpt-meta">
       <span>Date <strong id="hDate">&ndash;</strong></span>
       <span>Station <strong id="hStation">&ndash;</strong></span>
-      <span>DSMs <strong id="hDsms">&ndash;</strong></span>
+      <span id="metaDsmsWrap">DSMs <strong id="hDsms">&ndash;</strong></span>
       <span>Printed <strong id="hPrinted">&ndash;</strong></span>
     </div>
   </div>
@@ -180,7 +180,7 @@ hr.div{border:none;border-top:1px solid #e4ecf2;margin:0 24px}
   </div>
   <hr class="div">
   <div class="sec">
-    <div class="sec-title">DSM Summary &mdash; All Pumps</div>
+    <div class="sec-title" id="dsmSummaryTitle">DSM Summary &mdash; All Pumps</div>
     <table class="dsm-summary-table"><thead id="thDsm"><tr><th>DSM Name</th><th>Pump</th><th>PhonePe (M)</th><th>PhonePe (N)</th><th>Card (M)</th><th>Card (N)</th><th>Petro (M)</th><th>Petro (N)</th><th>Bank Cash</th><th>Debtors</th><th>Expenses</th><th>Testing</th><th>Hand Cash</th><th class="col-others">Others</th><th>Gross Sale</th><th class="col-short">Short</th></tr></thead><tbody id="tDsm"></tbody></table>
   </div>
   <hr class="div">
@@ -229,7 +229,7 @@ hr.div{border:none;border-top:1px solid #e4ecf2;margin:0 24px}
         <table>
           <thead>
             <tr>
-              <th style="text-align:left;">DSM Name</th>
+              <th style="text-align:left;" id="thPersonalDebtorDsm">DSM Name</th>
               <th>Product</th>
               <th>Slip No / Remarks</th>
               <th>Amount (&#8377;)</th>
@@ -243,7 +243,7 @@ hr.div{border:none;border-top:1px solid #e4ecf2;margin:0 24px}
         <table>
           <thead>
             <tr>
-              <th style="text-align:left;">DSM Name</th>
+              <th style="text-align:left;" id="thPersonalRepDsm">DSM Name</th>
               <th>Mode</th>
               <th>Ref No / TID</th>
               <th>Amount (&#8377;)</th>
@@ -260,7 +260,7 @@ hr.div{border:none;border-top:1px solid #e4ecf2;margin:0 24px}
       </div>
       <div>
         <div class="mini-hdr">Expenses Register (Informational)</div>
-        <table><thead><tr><th>DSM</th><th>Description</th><th>Amount (&#8377;)</th></tr></thead><tbody id="tExp"></tbody></table>
+        <table><thead><tr><th id="thExpDsm">DSM</th><th>Description</th><th>Amount (&#8377;)</th></tr></thead><tbody id="tExp"></tbody></table>
       </div>
       <div id="secKhandhare" style="display:none; margin-top: 12px;">
         <div class="mini-hdr">Personal Ledger</div>
@@ -281,8 +281,8 @@ hr.div{border:none;border-top:1px solid #e4ecf2;margin:0 24px}
         <table>
           <thead>
             <tr>
-              <th style="text-align:left;">Submitting DSM</th>
-              <th style="text-align:left;">Scanned QR DSM</th>
+              <th style="text-align:left;" id="thQrDsm1">Submitting DSM</th>
+              <th style="text-align:left;" id="thQrDsm2">Scanned QR DSM</th>
               <th>TID / Batch</th>
               <th>Amount (&#8377;)</th>
             </tr>
@@ -296,7 +296,7 @@ hr.div{border:none;border-top:1px solid #e4ecf2;margin:0 24px}
         <tbody id="tRecon"></tbody>
         <tfoot>
           <tr class="tr-recon-total"><td>TOTAL COLLECTION</td><td id="rTotal">&ndash;</td></tr>
-          <tr class="tr-sub"><td>Expected Gross Sale</td><td id="rGross">&ndash;</td></tr>
+          <tr class="tr-sub"><td id="rGrossLabel">Expected Gross Sale</td><td id="rGross">&ndash;</td></tr>
           <tr><td colspan="2" id="rDiff" class="diff-ok">&ndash;</td></tr>
         </tfoot>
         </table></div>
@@ -352,10 +352,12 @@ function renderData(){
       rptAddr.style.display = 'none';
     }
   }
+  var isUnifiedMode = Boolean(d.isUnifiedDsmEntryEnabled);
+  var includeRepaymentInTotal = Boolean(d.includeDebtorRepaymentInFinalReconciliation);
   var previewTitle = document.getElementById('previewTitle');
   if(previewTitle) previewTitle.innerHTML = '&#9981; ' + station + ' &mdash; Print Preview';
   var ftrStation = document.getElementById('ftrStation');
-  if(ftrStation) ftrStation.innerHTML = station + ' &mdash; Confidential Shift Report';
+  if(ftrStation) ftrStation.innerHTML = station + (isUnifiedMode ? ' &mdash; Confidential Unified Report' : ' &mdash; Confidential Shift Report');
   if(d.logo){
     var logoImg = document.getElementById('logo');
     if(logoImg){
@@ -363,9 +365,27 @@ function renderData(){
       logoImg.style.display = 'block';
     }
   }
-  document.getElementById('hShift').textContent='SHIFT '+(d.shiftLabel||'\u2013');
+  var subTitleEl = document.getElementById('rptSubTitle');
+  if (subTitleEl && isUnifiedMode) subTitleEl.innerHTML = 'Unified Reconciliation Report &mdash; Final Calculation';
+  var hShiftEl = document.getElementById('hShift');
   var mgrEl = document.getElementById('hManager');
-  if(mgrEl) mgrEl.textContent = 'Manager: ' + (d.managerName || d.ManagerName || '\u2013');
+  var metaDsmsWrap = document.getElementById('metaDsmsWrap');
+  var dsmSumTitle = document.getElementById('dsmSummaryTitle');
+  if (isUnifiedMode) {
+    if (hShiftEl) hShiftEl.style.display = 'none';
+    if (mgrEl) mgrEl.style.display = 'none';
+    if (metaDsmsWrap) metaDsmsWrap.style.display = 'none';
+    if (dsmSumTitle) dsmSumTitle.innerHTML = 'Pump Summary';
+    var repHdr = document.querySelector('#secRepayments .mini-hdr');
+    if (repHdr) repHdr.textContent = 'Debtor Repayment';
+    ['thPersonalDebtorDsm', 'thPersonalRepDsm', 'thExpDsm', 'thQrDsm1', 'thQrDsm2'].forEach(function(id) {
+      var el = document.getElementById(id);
+      if (el) el.style.display = 'none';
+    });
+  } else {
+    if (hShiftEl) hShiftEl.textContent='SHIFT '+(d.shiftLabel||'\u2013');
+    if (mgrEl) mgrEl.textContent = 'Manager: ' + (d.managerName || d.ManagerName || '\u2013');
+  }
   document.getElementById('hDate').textContent=d.dateString||d.date||'\u2013';
   document.getElementById('hStation').textContent=station;
   document.getElementById('hDsms').textContent=(d.dsmSummaryRows||d.dsmEntries||[]).map(function(x){return x.dsmName;}).join(', ')||'\u2013';
@@ -383,6 +403,9 @@ function renderData(){
 
   var grossFuel = (d.grandTotalSaleAmount !== undefined && d.grandTotalSaleAmount !== null) ? d.grandTotalSaleAmount : ((d.dsrTotalFuelAmount !== undefined && d.dsrTotalFuelAmount !== null) ? d.dsrTotalFuelAmount : (d.totalFuelAmount || 0));
   var pureFuel = (d.dsrTotalFuelAmount !== undefined && d.dsrTotalFuelAmount !== null) ? d.dsrTotalFuelAmount : (d.totalFuelAmount || 0);
+  if (isUnifiedMode && d.dsrTotalFuelAmount !== undefined && d.dsrTotalFuelAmount !== null) {
+    grossFuel = d.dsrTotalFuelAmount;
+  }
   if (oilDefTot > 0 && grossFuel < pureFuel + oilDefTot) {
     grossFuel = pureFuel + oilDefTot;
   }
@@ -392,6 +415,7 @@ function renderData(){
   }
   var recTotal = d.actualCollection || 0;
   var hasOilInBreakdown = (d.collectionBreakdown || []).some(function(c) {
+    if (c.isInformational) return false;
     var cat = (c.category || '').toLowerCase();
     return cat.indexOf('oil') !== -1 || cat.indexOf('def') !== -1;
   });
@@ -454,7 +478,9 @@ function renderData(){
     }
   }
 
-  var totalL = d.totalFuelLitres || 0;
+  var totalL = isUnifiedMode
+    ? ((d.dsrTotalFuelLitres !== undefined && d.dsrTotalFuelLitres !== null) ? d.dsrTotalFuelLitres : (d.totalFuelLitres || 0))
+    : (d.totalFuelLitres || 0);
   var diff = (d.difference !== undefined && d.difference !== null) ? d.difference : (recTotal - expTarget);
 
   document.getElementById('sGross').textContent=inrZ(grossFuel);
@@ -541,7 +567,7 @@ function renderData(){
   var hasCash3 = (d.isCash3Enabled !== false) || (d.cash3 && ((d.cash3.grandTotal || 0) > 0 || (d.cash3.total || 0) > 0 || (d.cash3.cashDepositTotal || 0) > 0)) ||
                  (d.dsmSummaryRows || []).some(function(r) { return (getVal(r, 'cash3') || 0) > 0; });
 
-  var thHtml = '<tr><th>DSM Name</th><th>Pump</th>';
+  var thHtml = isUnifiedMode ? '<tr><th>Pump</th>' : '<tr><th>DSM Name</th><th>Pump</th>';
   if (isPhActive) thHtml += '<th>' + phTitle + '</th>';
   if (isCcActive) thHtml += '<th>' + ccTitle + '</th>';
   if (isPcActive) thHtml += '<th>' + pcTitle + '</th>';
@@ -589,7 +615,11 @@ function renderData(){
     var c2 = getVal(r, 'cashInHand') || getVal(r, 'cash2') || 0;
     var c3 = getVal(r, 'cash3') || 0;
     var oth = getVal(r, 'others') || 0;
-    var sale = getVal(r, 'grossSales') || getVal(r, 'grossSale') || 0;
+    var rawSale = getVal(r, 'grossSales') || getVal(r, 'grossSale') || 0;
+    var netSaleVal = getVal(r, 'netGrossSales');
+    var sale = isUnifiedMode
+      ? ((netSaleVal !== undefined && netSaleVal !== null && !isNaN(netSaleVal)) ? netSaleVal : Math.max(0, rawSale - test))
+      : rawSale;
 
     var dynMap = getVal(r, 'dynamicCollections') || {};
     var dynTotalRow = 0;
@@ -610,12 +640,15 @@ function renderData(){
     if (rMis === undefined || rMis === null || isNaN(rMis)) rMis = getVal(r, 'shortAmount');
     var mismatch = (rMis !== undefined && rMis !== null && !isNaN(rMis))
         ? rMis
-        : (((isPhActive ? ph : 0) + (isCcActive ? cc : 0) + (isPcActive ? pc : 0) + dynTotalRow + deb + exp + test + c1 + c2 + c3) - sale);
+        : (isUnifiedMode
+            ? (((isPhActive ? ph : 0) + (isCcActive ? cc : 0) + (isPcActive ? pc : 0) + dynTotalRow + deb + exp + c1 + c2 + c3) - sale)
+            : (((isPhActive ? ph : 0) + (isCcActive ? cc : 0) + (isPcActive ? pc : 0) + dynTotalRow + deb + exp + test + c1 + c2 + c3) - sale));
     var pVal = getVal(r, 'pumpNoDisplay') || getVal(r, 'pumpId') || getVal(r, 'pumpNo') || '';
     var pDisp = pVal ? (pVal.toString().startsWith('P-') ? pVal : 'P-' + pVal) : '\u2013';
 
-    var rowHtml = '<td>'+(getVal(r, 'dsmName')||'')+'</td>' +
-                 '<td>'+pDisp+'</td>';
+    var rowHtml = isUnifiedMode
+                 ? ('<td>'+pDisp+'</td>')
+                 : ('<td>'+(getVal(r, 'dsmName')||'')+'</td><td>'+pDisp+'</td>');
     if (isPhActive) rowHtml += '<td>'+inr(ph)+'</td>';
     if (isCcActive) rowHtml += '<td>'+inr(cc)+'</td>';
     if (isPcActive) rowHtml += '<td>'+inr(pc)+'</td>';
@@ -649,7 +682,7 @@ function renderData(){
   });
 
   var tr2=document.createElement('tr');tr2.className='tr-total';
-  var totHtml = '<td>TOTAL</td><td>\u2013</td>';
+  var totHtml = isUnifiedMode ? '<td>TOTAL</td>' : '<td>TOTAL</td><td>\u2013</td>';
   if (isPhActive) totHtml += '<td>'+inrZ(tot.ph)+'</td>';
   if (isCcActive) totHtml += '<td>'+inrZ(tot.cc)+'</td>';
   if (isPcActive) totHtml += '<td>'+inrZ(tot.pc)+'</td>';
@@ -769,7 +802,7 @@ function renderData(){
     });
     var trTot = document.createElement('tr');
     trTot.className = 'tr-total';
-    trTot.innerHTML = '<td colspan="3" style="text-align:left;">Total Debtor Recoveries</td><td>' + inrZ(repTot) + '</td>';
+    trTot.innerHTML = '<td colspan="3" style="text-align:left;">' + (isUnifiedMode ? 'Total Debtor Repayment' : 'Total Debtor Recoveries') + '</td><td>' + inrZ(repTot) + '</td>';
     tRep.appendChild(trTot);
   } else {
     if (secRep) secRep.style.display = 'none';
@@ -787,7 +820,7 @@ function renderData(){
     personalDebtors.forEach(function(p) {
       persTot += (p.amount || 0);
       var tr = document.createElement('tr');
-      tr.innerHTML = '<td style="text-align:left;">' + (p.dsmName || '') + '</td>' +
+      tr.innerHTML = (isUnifiedMode ? '' : ('<td style="text-align:left;">' + (p.dsmName || '') + '</td>')) +
                      '<td>' + (p.fuelProduct || '\u2013') + '</td>' +
                      '<td>' + (p.remarks || '\u2013') + '</td>' +
                      '<td>' + inr(p.amount) + '</td>';
@@ -795,7 +828,7 @@ function renderData(){
     });
     var trTot = document.createElement('tr');
     trTot.className = 'tr-total';
-    trTot.innerHTML = '<td colspan="3" style="text-align:left;">Total DSM Loss</td><td>' + inrZ(persTot) + '</td>';
+    trTot.innerHTML = '<td colspan="' + (isUnifiedMode ? 2 : 3) + '" style="text-align:left;">Total DSM Loss</td><td>' + inrZ(persTot) + '</td>';
     tPers.appendChild(trTot);
   } else {
     if (secPers) secPers.style.display = 'none';
@@ -813,7 +846,7 @@ function renderData(){
     lossRepayments.forEach(function(p) {
       calcLossSum += (p.amount || 0);
       var tr = document.createElement('tr');
-      tr.innerHTML = '<td style="text-align:left;">' + (p.dsmName || '') + '</td>' +
+      tr.innerHTML = (isUnifiedMode ? '' : ('<td style="text-align:left;">' + (p.dsmName || '') + '</td>')) +
                      '<td>' + (p.paymentMethod || 'Cash') + '</td>' +
                      '<td>' + (p.refNo || '\u2013') + '</td>' +
                      '<td>' + inr(p.amount) + '</td>';
@@ -822,7 +855,7 @@ function renderData(){
     if (!lossRepTot && calcLossSum > 0) lossRepTot = calcLossSum;
     var trTot = document.createElement('tr');
     trTot.className = 'tr-total';
-    trTot.innerHTML = '<td colspan="3" style="text-align:left;">Total DSM Recoveries</td><td>' + inrZ(lossRepTot) + '</td>';
+    trTot.innerHTML = '<td colspan="' + (isUnifiedMode ? 2 : 3) + '" style="text-align:left;">Total DSM Recoveries</td><td>' + inrZ(lossRepTot) + '</td>';
     tLossRep.appendChild(trTot);
   } else {
     if (secLossRep) secLossRep.style.display = 'none';
@@ -869,15 +902,14 @@ function renderData(){
       qrTot += (qr.amount || 0);
       var tidBatch = (qr.tid ? 'TID: ' + qr.tid : '') + (qr.batch ? ' B:' + qr.batch : '');
       var tr = document.createElement('tr');
-      tr.innerHTML = '<td style="text-align:left;">' + (qr.dsmName || '') + '</td>' +
-                     '<td style="text-align:left;">' + (qr.targetDsmName || '') + '</td>' +
+      tr.innerHTML = (isUnifiedMode ? '' : ('<td style="text-align:left;">' + (qr.dsmName || '') + '</td><td style="text-align:left;">' + (qr.targetDsmName || '') + '</td>')) +
                      '<td>' + (tidBatch || '\u2013') + '</td>' +
                      '<td>' + inr(qr.amount) + '</td>';
       tQr.appendChild(tr);
     });
     var trTot = document.createElement('tr');
     trTot.className = 'tr-total';
-    trTot.innerHTML = '<td colspan="3" style="text-align:left;">Total Cross-DSM QR</td><td>' + inrZ(qrTot) + '</td>';
+    trTot.innerHTML = '<td colspan="' + (isUnifiedMode ? 1 : 3) + '" style="text-align:left;">Total Cross-DSM QR</td><td>' + inrZ(qrTot) + '</td>';
     tQr.appendChild(trTot);
   } else {
     if (secQr) secQr.style.display = 'none';
@@ -888,7 +920,9 @@ function renderData(){
     tRecon.innerHTML = '';
     (d.collectionBreakdown || []).forEach(function(c) {
       var catLower = (c.category || '').toLowerCase();
-      var isRecoveryInfo = Boolean(c.isInformational) &&
+      var isManualOilDef = catLower === 'oil sale' || catLower === 'def sale';
+      var isDebtorRepaymentRow = catLower === 'debtor repayment';
+      var isRecoveryInfo = Boolean(c.isInformational) && !isDebtorRepaymentRow && !isManualOilDef &&
           (catLower.indexOf('recovery') !== -1 || catLower.indexOf('repayment') !== -1 ||
            (Number(c.baseAmount || 0) === 0 && Number(c.recoveryAmount || 0) > 0));
       if (isRecoveryInfo) {
@@ -899,9 +933,15 @@ function renderData(){
       if (vol > 0 && name.indexOf('Ltr') === -1) {
         name = name + ' (' + parseFloat(vol).toFixed(2) + ' Ltr)';
       }
-      var catLower = (c.category || '').toLowerCase();
+      if (c.isInformational && !isManualOilDef && name.indexOf('Info') === -1) {
+        name = name + ' (Info)';
+      }
       var colorStyle = "";
-      if (catLower.indexOf('cash') !== -1 || catLower.indexOf('phonepe') !== -1 || catLower.indexOf('card') !== -1 || catLower.indexOf('oil') !== -1 || catLower.indexOf('def') !== -1) {
+      if (isDebtorRepaymentRow) {
+        colorStyle = c.isInformational ? "color:#00796B; font-weight:bold;" : "color:#2E7D32; font-weight:bold;";
+      } else if (isManualOilDef) {
+        colorStyle = "color:#00796B; font-weight:bold;";
+      } else if (catLower.indexOf('cash') !== -1 || catLower.indexOf('phonepe') !== -1 || catLower.indexOf('card') !== -1 || catLower.indexOf('oil') !== -1 || catLower.indexOf('def') !== -1) {
         colorStyle = "color:#00C853; font-weight:bold;";
       } else if (catLower.indexOf('cheque') !== -1 || catLower.indexOf('bank') !== -1 || catLower.indexOf('transfer') !== -1) {
         colorStyle = "color:#E65100; font-weight:bold;";
@@ -918,6 +958,20 @@ function renderData(){
   if (oilDefTot > 0 && expectedSale < grossFuel) {
     expectedSale = grossFuel;
   }
+  var rGrossLabel = document.getElementById('rGrossLabel');
+  if (rGrossLabel) {
+    var hasManualOilDef = isUnifiedMode && ((d.manualOilSaleTotal || 0) + (d.manualDefSaleTotal || 0) > 0.005);
+    var hasRepInc = (d.includedDebtorRepaymentsTotal || 0) > 0.005;
+    if (hasManualOilDef && hasRepInc) {
+      rGrossLabel.textContent = 'Expected Collection (incl. Oil/DEF & Debtor Repayment)';
+    } else if (hasManualOilDef) {
+      rGrossLabel.textContent = 'Expected Collection (incl. Oil/DEF)';
+    } else if (hasRepInc) {
+      rGrossLabel.textContent = 'Expected Collection (incl. Debtor Repayment)';
+    } else {
+      rGrossLabel.textContent = 'Expected Gross Sale';
+    }
+  }
   var diff = (d.difference !== undefined && d.difference !== null) ? d.difference : (recTotal - expectedSale);
   document.getElementById('rTotal').textContent=inrZ(recTotal);
   document.getElementById('rGross').textContent=inrZ(expectedSale);
@@ -932,11 +986,11 @@ function renderData(){
   var et=document.getElementById('tExp');et.innerHTML='';var expTot=d.expensesTotal||0;
   (d.expenseRows||d.expenses||[]).forEach(function(e){
     var tr=document.createElement('tr');
-    tr.innerHTML='<td>'+(e.dsmName||'')+'</td><td>'+(e.description||'')+'</td><td>'+inr(e.amount)+'</td>';
+    tr.innerHTML=(isUnifiedMode ? '' : ('<td>'+(e.dsmName||'')+'</td>'))+'<td>'+(e.description||'')+'</td><td>'+inr(e.amount)+'</td>';
     et.appendChild(tr);
   });
   var etr=document.createElement('tr');etr.className='tr-total';
-  etr.innerHTML='<td colspan="2">Total Expenses</td><td>'+inrZ(expTot)+'</td>';et.appendChild(etr);
+  etr.innerHTML='<td colspan="'+(isUnifiedMode ? 1 : 2)+'">Total Expenses</td><td>'+inrZ(expTot)+'</td>';et.appendChild(etr);
 
   function getVal(obj, key) {
     if (!obj) return undefined;
@@ -1015,17 +1069,26 @@ function renderData(){
       var testing = getVal(g, 'testingLitres') || 0;
       var receipts = getVal(g, 'receipts') || 0;
       var calculated = getVal(g, 'calculatedStock') || 0;
-      var variance = stock - calculated;
+      var hasMeasurement = !!getVal(g, 'hasMeasurement');
+      var manualStock = getVal(g, 'manualStock');
+      var hasStockVal = hasMeasurement && manualStock !== null && manualStock !== undefined;
+      var rawDip = getVal(g, 'dip');
+      var dipDisplay = isCng ? 'N/A' : (hasMeasurement && rawDip !== null && rawDip !== undefined ? parseFloat(rawDip).toFixed(2) + ' mm' : '—');
+      var stockDisplay = hasStockVal ? parseFloat(manualStock).toFixed(2) + unitFull : '—';
+      var variance = hasStockVal ? (parseFloat(manualStock) - calculated) : 0;
+      var varianceHtml = (hasStockVal && opening > 0)
+        ? ('<span style="color:' + (variance >= 0 ? '#0B6E4F' : '#D32F2F') + ';">' + (variance >= 0 ? '+' : '') + parseFloat(variance).toFixed(2) + unit + '</span>')
+        : '<span style="color:#666;">—</span>';
 
       tankInfo.innerHTML = 
         '<div class="tank-badge-row">' +
-        '  <span style="font-weight:bold; color:#222;">Dip: ' + parseFloat(dip).toFixed(2) + ' mm</span>' +
-        '  <span style="font-weight:bold; color:#0B6E4F;">Stock: ' + parseFloat(stock).toFixed(2) + unitFull + '</span>' +
+        '  <span style="font-weight:bold; color:#222;">Dip: ' + dipDisplay + '</span>' +
+        '  <span style="font-weight:bold; color:#0B6E4F;">Stock: ' + stockDisplay + '</span>' +
         '</div>' +
         '<table class="tank-summary-table">' +
         '<tr><td style="color:#555; width:22%;">Opening:</td><td style="text-align:right; font-weight:500; width:28%;">' + parseFloat(opening).toFixed(2) + unit + '</td><td style="color:#555; width:22%; padding-left:4px;">Sales:</td><td style="text-align:right; font-weight:500; width:28%;">-' + parseFloat(sales).toFixed(2) + unit + '</td></tr>' +
         '<tr><td style="color:#555;">Testing:</td><td style="text-align:right; font-weight:500;">+' + parseFloat(testing).toFixed(2) + unit + '</td><td style="color:#555; padding-left:4px;">Receipts:</td><td style="text-align:right; font-weight:500;">+' + parseFloat(receipts).toFixed(2) + unit + '</td></tr>' +
-        '<tr style="border-top:1px dashed #ccc; font-weight:bold; color:#16211C;"><td colspan="2">Calculated: <span style="font-weight:bold;">' + parseFloat(calculated).toFixed(2) + unit + '</span></td><td colspan="2" style="text-align:right; padding-left:4px;">Variance: <span style="color:' + (variance >= 0 ? '#0B6E4F' : '#D32F2F') + ';">' + (variance >= 0 ? '+' : '') + parseFloat(variance).toFixed(2) + unit + '</span></td></tr>' +
+        '<tr style="border-top:1px dashed #ccc; font-weight:bold; color:#16211C;"><td colspan="2">Calculated: <span style="font-weight:bold;">' + parseFloat(calculated).toFixed(2) + unit + '</span></td><td colspan="2" style="text-align:right; padding-left:4px;">Variance: ' + varianceHtml + '</td></tr>' +
         '</table>';
       card.appendChild(tankInfo);
       
@@ -1088,7 +1151,9 @@ function renderData(){
     });
   }
 
-  document.getElementById('ftrMid').innerHTML='<strong>Shift '+d.shiftLabel+'</strong> \u00B7 '+d.date+' \u00B7 '+parseFloat(ftTotL).toFixed(2)+' L \u00B7 '+inrZ(grossFuel);
+  document.getElementById('ftrMid').innerHTML = isUnifiedMode
+    ? ('Unified Report \u00B7 '+(d.date||d.dateString||'')+' \u00B7 '+parseFloat(ftTotL).toFixed(2)+' L \u00B7 '+inrZ(grossFuel))
+    : ('<strong>Shift '+d.shiftLabel+'</strong> \u00B7 '+d.date+' \u00B7 '+parseFloat(ftTotL).toFixed(2)+' L \u00B7 '+inrZ(grossFuel));
 }
 
 function hasNonZeroDenoms(c, isC1) {

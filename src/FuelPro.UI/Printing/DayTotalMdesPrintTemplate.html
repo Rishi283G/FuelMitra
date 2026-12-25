@@ -259,10 +259,10 @@
       <table id="credMdesTable">
         <thead>
           <tr>
-            <th class="th-cred" colspan="3">CREDITORS DESCRIPTION</th>
+            <th class="th-cred" id="thCredMdesTitle" colspan="3">CREDITORS DESCRIPTION</th>
           </tr>
           <tr>
-            <th class="th-cred" style="width:28%;">DSM</th>
+            <th class="th-cred" id="thCredMdesDsm" style="width:28%;">DSM</th>
             <th class="th-cred" style="width:46%;">DEBTOR / VEHICLE / SLIP</th>
             <th class="th-cred num" style="width:26%;">AMOUNT</th>
           </tr>
@@ -270,7 +270,7 @@
         <tbody id="credMdesBody"></tbody>
         <tfoot>
           <tr class="total-row">
-            <td colspan="2" style="text-align:right;">Total Creditors</td>
+            <td id="tdCredMdesTotalLabel" colspan="2" style="text-align:right;">Total Creditors</td>
             <td class="num" id="credMdesTotal"></td>
           </tr>
         </tfoot>
@@ -385,6 +385,20 @@ nb.innerHTML = '';
 });
 
 // Financial Rows
+const isUnifiedMode = Boolean(data.isUnifiedDsmEntryEnabled);
+if (isUnifiedMode) {
+  const thDay = document.querySelector('#nozzleMdesTable .th-day');
+  if (thDay) thDay.textContent = 'DAY SALE';
+  const thNight = document.querySelector('#nozzleMdesTable .th-night');
+  if (thNight) thNight.textContent = 'NIGHT SALE';
+  const thCredDsm = document.getElementById('thCredMdesDsm');
+  if (thCredDsm) thCredDsm.style.display = 'none';
+  const thCredTitle = document.getElementById('thCredMdesTitle');
+  if (thCredTitle) thCredTitle.setAttribute('colspan', '2');
+  const tdCredTotLbl = document.getElementById('tdCredMdesTotalLabel');
+  if (tdCredTotLbl) tdCredTotLbl.setAttribute('colspan', '1');
+}
+
 const fb = document.getElementById('finMdesBody');
 fb.innerHTML = '';
 (data.financialRows || []).forEach(f => {
@@ -413,11 +427,11 @@ const cb = document.getElementById('credMdesBody');
 cb.innerHTML = '';
 const creds = data.creditorDescriptions || [];
 if (creds.length === 0) {
-  cb.innerHTML = '<tr><td colspan="3" class="ctr" style="color:#64748B;">No Creditor Entries</td></tr>';
+  cb.innerHTML = `<tr><td colspan="${isUnifiedMode ? 2 : 3}" class="ctr" style="color:#64748B;">No Creditor Entries</td></tr>`;
 } else {
   creds.forEach(c => {
     cb.innerHTML += `<tr>
-      <td>${c.dsm || ''}</td>
+      ${isUnifiedMode ? '' : `<td>${c.dsm || ''}</td>`}
       <td>${c.description || ''}</td>
       <td class="num" style="font-weight:600;">${INR(c.amount)}</td>
     </tr>`;
@@ -455,10 +469,17 @@ document.getElementById('stockTotalNight').textContent = NUM(data.totalNightSale
 document.getElementById('stockGrandLitres').textContent = NUM(data.grandTotalSaleLitres, 2);
 document.getElementById('stockGrandAmount').textContent = '₹' + INR(data.grandTotalFuelAmount);
 
-if (data.shift1Manager) document.getElementById('sigShiftA').textContent = `Day Shift Manager (${data.shift1Manager})`;
-if (data.shift2Manager || data.shift3Manager) {
-  const nMgr = [data.shift2Manager, data.shift3Manager].filter(Boolean).join(' / ');
-  document.getElementById('sigShiftB').textContent = `Night Shift Manager (${nMgr})`;
+if (isUnifiedMode) {
+  const sigA = document.getElementById('sigShiftA');
+  if (sigA) sigA.textContent = 'Day Manager';
+  const sigB = document.getElementById('sigShiftB');
+  if (sigB) sigB.textContent = 'Night Manager';
+} else {
+  if (data.shift1Manager) document.getElementById('sigShiftA').textContent = `Day Shift Manager (${data.shift1Manager})`;
+  if (data.shift2Manager || data.shift3Manager) {
+    const nMgr = [data.shift2Manager, data.shift3Manager].filter(Boolean).join(' / ');
+    document.getElementById('sigShiftB').textContent = `Night Shift Manager (${nMgr})`;
+  }
 }
 document.getElementById('printFooter').textContent = `${station} | MDES | Date: ${data.dateString || ''} | Printed: ${data.printedAt || ''}`;
 </script>

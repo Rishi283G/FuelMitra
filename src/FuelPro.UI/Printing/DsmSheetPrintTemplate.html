@@ -153,7 +153,7 @@
   }
   .left-cash3-pay-grid {
     display: grid;
-    grid-template-columns: 0.78fr 1.22fr;
+    grid-template-columns: 0.68fr 1.32fr;
     gap: 5px;
     align-items: start;
   }
@@ -173,6 +173,13 @@
   .payment-grid { display: grid; grid-template-columns: 1fr; gap: 0; border: 1px solid #ddd; border-bottom: none; }
   .payment-row { display: flex; justify-content: space-between; padding: 2px 4px; border-bottom: 1px solid #e5e7eb; font-size: 10.5px; }
   .payment-row:nth-child(even) { background: #F8FBFF; }
+  .payment-table { width: 100%; border-collapse: collapse; table-layout: auto; border: 1px solid #ddd; font-size: 9.5px; }
+  .payment-table th { background: #EEF7FF; color: #1565C0; font-size: 8.5px; font-weight: 700; text-align: left; padding: 2px 4px; border-bottom: 1px solid #90CAF9; }
+  .payment-table td { padding: 2px 4px; border-bottom: 1px solid #e5e7eb; vertical-align: middle; line-height: 1.2; }
+  .payment-table tbody tr:nth-child(even) { background: #F8FBFF; }
+  .pay-method { color: #222; font-weight: 600; white-space: nowrap; }
+  .pay-meta { color: #555; font-size: 8.5px; word-break: break-word; overflow-wrap: anywhere; }
+  .pay-amt { font-weight: 700; color: #111; text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
   .payment-label { color: #333; font-weight: 500; }
   .payment-value { font-weight: 700; color: #111; font-variant-numeric: tabular-nums; }
   .payment-summary-pair {
@@ -238,6 +245,29 @@
     margin-top: 6px; border-top: 1px solid #eee; padding-top: 3px;
   }
 
+  /* ── Narrow paper / A5 overflow safeguard (does not affect A4 210mm) ─ */
+  @media print and (max-width: 170mm), screen and (max-width: 170mm) {
+    .main-2col {
+      grid-template-columns: 1fr;
+    }
+    .left-cash3-pay-grid {
+      grid-template-columns: 1fr;
+    }
+    .payment-table {
+      table-layout: fixed;
+      width: 100%;
+      font-size: 8.5px;
+    }
+    .payment-table th,
+    .payment-table td {
+      padding: 2px 3px;
+    }
+    .pay-method {
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+  }
+
   /* ── @media print ─────────────────────────────────────────────────── */
   @media print {
     #toolbar { display: none !important; }
@@ -283,8 +313,8 @@
 
   <div class="meta-grid">
     <div class="meta-item"><span class="meta-label">Date:</span><span class="meta-value" id="metaDate"></span></div>
-    <div class="meta-item"><span class="meta-label">Shift:</span><span class="meta-value" id="metaShift"></span></div>
-    <div class="meta-item dsm-highlight"><span class="meta-label">DSM Name:</span><span class="meta-value" id="metaDsm"></span></div>
+    <div class="meta-item" id="metaShiftItem"><span class="meta-label">Shift:</span><span class="meta-value" id="metaShift"></span></div>
+    <div class="meta-item dsm-highlight" id="metaDsmItem"><span class="meta-label">DSM Name:</span><span class="meta-value" id="metaDsm"></span></div>
     <div class="meta-item"><span class="meta-label">Pump No:</span><span class="meta-value" id="metaPump"></span></div>
     <div class="meta-item"><span class="meta-label">Start:</span><span class="meta-value" id="metaStart"></span></div>
     <div class="meta-item"><span class="meta-label">End:</span><span class="meta-value" id="metaEnd"></span></div>
@@ -466,7 +496,7 @@
 
       <!-- SECTION 8: Debtor Repayments / Recoveries -->
       <div class="section" id="personalDebtorSection" style="display:none;margin-bottom:0;">
-        <div class="section-title">👤 Section 8 — Debtor Repayments / Recoveries</div>
+        <div class="section-title" id="personalDebtorTitle">👤 Section 8 — Debtor Repayments / Recoveries</div>
         <table class="compact-cash-table">
           <thead>
             <tr><th>#</th><th>Debtor</th><th>Method</th><th>Remarks</th><th class="num">Amount (₹)</th></tr>
@@ -544,9 +574,21 @@ if (data.logo) {
 }
 
 // Header
+const isUnifiedMode = Boolean(data.isUnifiedDsmEntryEnabled);
+if (isUnifiedMode) {
+  document.title = station + ' — Unified DSM Entry Sheet';
+  const tbTitle = document.getElementById('toolbarTitle');
+  if (tbTitle) tbTitle.textContent = `🖨️ ${station} — Unified DSM Entry Sheet`;
+  const pdTitle = document.getElementById('personalDebtorTitle');
+  if (pdTitle) pdTitle.textContent = '👤 Section 8 — Debtor Repayment';
+  const msItem = document.getElementById('metaShiftItem');
+  if (msItem) msItem.style.display = 'none';
+  const mdItem = document.getElementById('metaDsmItem');
+  if (mdItem) mdItem.style.display = 'none';
+}
 document.getElementById('metaDate').textContent = data.date || '';
-document.getElementById('metaShift').textContent = 'Shift ' + (data.shift || '');
-document.getElementById('metaDsm').textContent = data.dsmName || '';
+document.getElementById('metaShift').textContent = isUnifiedMode ? '' : ('Shift ' + (data.shift || ''));
+document.getElementById('metaDsm').textContent = isUnifiedMode ? '' : (data.dsmName || '');
 let pumpDisplay = data.pumpNo || '';
 if (data.connectedPumpsDisplay && data.connectedPumpsDisplay.trim()) {
   pumpDisplay += ' (+ ' + data.connectedPumpsDisplay.trim() + ')';
@@ -611,7 +653,7 @@ if (cumList.length > 0) {
 
 // Section 3 — Payment Collection
 const p = data.payments || {};
-let payHtml = '<div class="payment-grid">';
+let payHtml = '';
 const payRows = [];
 
 function normCode(c) {
@@ -695,25 +737,34 @@ otherItems.forEach(function(item) {
 
 if (p.others > 0) payRows.push({ label: 'Others', val: p.others });
 
-payRows.filter(r => r.val > 0).forEach(r => {
-  let details = '';
-  if (r.tid || r.otp) {
-    let parts = [];
-    if (r.tid) parts.push(`TID: ${r.tid}`);
-    else if (r.otp) parts.push(`TID: —`);
-    if (r.batch) parts.push(`Batch: ${r.batch}`);
-    if (r.otp) parts.push(`Slip: ${r.otp}`);
-    details = `<span style="font-size: 8px; color: #666; display: block; line-height: 1.1; font-weight: normal;">${parts.join(' | ')}</span>`;
-  }
-  payHtml += `<div class="payment-row" style="flex-direction: column; align-items: stretch; height: auto; padding: 2px 4px;">
-    <div style="display: flex; justify-content: space-between;">
-      <span class="payment-label">${r.label}</span>
-      <span class="payment-value">${INR(r.val)}</span>
-    </div>
-    ${details}
-  </div>`;
-});
-payHtml += `</div>`;
+const activePayRows = payRows.filter(r => r.val > 0);
+if (activePayRows.length > 0) {
+  payHtml += `<table class="payment-table">
+    <thead><tr>
+      <th>Method</th>
+      <th>TID</th>
+      <th>Slip / Batch</th>
+      <th style="text-align:right;">Amount</th>
+    </tr></thead>
+    <tbody>`;
+  activePayRows.forEach(r => {
+    const esc = s => String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+    const tidText = r.tid ? (/^TID/i.test(String(r.tid).trim()) ? esc(String(r.tid).trim()) : `TID-${esc(String(r.tid).trim())}`) : '—';
+    const slipParts = [];
+    if (r.otp) slipParts.push(`SLIP.NO.-${esc(String(r.otp).trim())}`);
+    if (r.batch) slipParts.push(`Batch-${esc(String(r.batch).trim())}`);
+    const slipText = slipParts.length > 0 ? slipParts.join(' | ') : '—';
+    payHtml += `<tr>
+      <td class="pay-method">${esc(r.label)}</td>
+      <td class="pay-meta">${tidText}</td>
+      <td class="pay-meta">${slipText}</td>
+      <td class="pay-amt">${INR(r.val)}</td>
+    </tr>`;
+  });
+  payHtml += `</tbody></table>`;
+} else {
+  payHtml += `<div style="border:1px solid #ddd;padding:4px 6px;font-size:9.5px;color:#777;text-align:center;">No digital payments</div>`;
+}
 
 // Side-by-side summary strip: Collection-Type Totals (left) & Total Digital Payments (right)
 if (p.collectionTypeTotals && p.collectionTypeTotals.length > 0) {
@@ -862,11 +913,13 @@ let breakdownSum = 0;
 if (data.collectionBreakdown && data.collectionBreakdown.length > 0) {
   data.collectionBreakdown.forEach((c) => {
     const isInfo = Boolean(c.isInformational);
+    const catLower = (c.category || '').toLowerCase();
+    const isManualOilDef = catLower === 'oil sale' || catLower === 'def sale';
     if (!isInfo) {
       breakdownSum += Number(c.amount || 0);
     }
     reb.innerHTML += `<tr class="total-row">
-      <td style="font-weight:600">${c.descriptionWithBreakdown || c.category}${isInfo ? ' (Info)' : ''}</td>
+      <td style="font-weight:600">${c.descriptionWithBreakdown || c.category}${(isInfo && !isManualOilDef) ? ' (Info)' : ''}</td>
       <td class="num">${INR(c.amount)}</td>
     </tr>`;
   });
@@ -875,26 +928,43 @@ if (data.collectionBreakdown && data.collectionBreakdown.length > 0) {
     <td style="font-weight:700">Total Collection</td>
     <td class="num" style="font-weight:700">${INR(totCol)}</td>
   </tr>`;
-  const expGross = (rc.grossSales != null && rc.grossSales > 0) ? rc.grossSales : Number(data.grossSales || 0);
+  const expGross = (isUnifiedMode && rc.expectedGrossAmount != null && rc.expectedGrossAmount > 0)
+    ? rc.expectedGrossAmount
+    : ((rc.grossSales != null && rc.grossSales > 0) ? rc.grossSales : Number(data.grossSales || 0));
   reb.innerHTML += `<tr class="total-row">
-    <td style="font-weight:600">Expected Gross Sale</td>
+    <td style="font-weight:600">${isUnifiedMode ? 'Expected Gross Sale' : 'Expected Gross Sale'}</td>
     <td class="num">${INR(expGross)}</td>
   </tr>`;
-  if (Number(rc.oilTotal || 0) > 0) {
+  const oilAmt = Number(rc.oilTotal ?? data.oilSale ?? 0);
+  const defAmt = Number(rc.defTotal ?? data.defSale ?? 0);
+  const hasOilInBreakdown = (data.collectionBreakdown || []).some(c => {
+    const cat = (c.category || '').toLowerCase();
+    return cat === 'oil sale' || cat === 'oil total' || cat.includes('oil');
+  });
+  const hasDefInBreakdown = (data.collectionBreakdown || []).some(c => {
+    const cat = (c.category || '').toLowerCase();
+    return cat === 'def sale' || cat === 'def total' || cat.includes('def');
+  });
+  const hasRepaymentInBreakdown = (data.collectionBreakdown || []).some(c => {
+    const cat = (c.category || '').toLowerCase();
+    return cat.includes('repayment');
+  });
+
+  if (!hasOilInBreakdown && (oilAmt > 0 || isUnifiedMode)) {
     reb.innerHTML += `<tr class="total-row">
-      <td style="font-weight:600;color:#00796B">Oil Total</td>
-      <td class="num" style="color:#00796B">${INR(rc.oilTotal)}</td>
+      <td style="font-weight:600;color:#00796B">${isUnifiedMode ? 'Oil Sale' : 'Oil Total'}</td>
+      <td class="num" style="color:#00796B">${INR(oilAmt)}</td>
     </tr>`;
   }
-  if (Number(rc.defTotal || 0) > 0) {
+  if (!hasDefInBreakdown && (defAmt > 0 || isUnifiedMode)) {
     reb.innerHTML += `<tr class="total-row">
-      <td style="font-weight:600;color:#00796B">DEF Total</td>
-      <td class="num" style="color:#00796B">${INR(rc.defTotal)}</td>
+      <td style="font-weight:600;color:#00796B">${isUnifiedMode ? 'DEF Sale' : 'DEF Total'}</td>
+      <td class="num" style="color:#00796B">${INR(defAmt)}</td>
     </tr>`;
   }
-  if (Number(rc.settledDebtorRepayments || 0) > 0) {
+  if (!hasRepaymentInBreakdown && Number(rc.settledDebtorRepayments || 0) > 0) {
     reb.innerHTML += `<tr class="total-row">
-      <td style="font-weight:600;color:#2E7D32">Debtor Repayments (in Collections)</td>
+      <td style="font-weight:600;color:#2E7D32">${isUnifiedMode ? 'Debtor Repayment' : 'Debtor Repayments (in Collections)'}</td>
       <td class="num" style="color:#2E7D32">${INR(rc.settledDebtorRepayments)}</td>
     </tr>`;
   }
@@ -930,8 +1000,9 @@ reb.innerHTML += `<tr class="mismatch-row">
 </tr>`;
 
 // Footer
-document.getElementById('printFooter').textContent =
-  `${station} | DSM: ${data.dsmName} | Shift ${data.shift} | ${data.date} | Printed: ${data.printedAt || new Date().toLocaleString('en-IN')}`;
+document.getElementById('printFooter').textContent = isUnifiedMode
+  ? `${station} | Unified DSM Entry | ${data.date} | Printed: ${data.printedAt || new Date().toLocaleString('en-IN')}`
+  : `${station} | DSM: ${data.dsmName} | Shift ${data.shift} | ${data.date} | Printed: ${data.printedAt || new Date().toLocaleString('en-IN')}`;
 </script>
 </body>
 </html>

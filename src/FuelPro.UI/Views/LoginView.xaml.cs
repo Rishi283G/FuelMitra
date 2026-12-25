@@ -31,9 +31,10 @@ public partial class LoginView : Window
 
     internal static Window CreateWindowForRole(UserRole role) => role switch
     {
+        UserRole.Manager => new MainWindow(),
         UserRole.Owner => new OwnerMainWindow(),
         UserRole.Developer => new DeveloperMainWindow(),
-        _ => new MainWindow()
+        _ => throw new InvalidOperationException($"Unsupported or unrecognized user role: {role}")
     };
 
     internal bool CompleteLoginTransition(

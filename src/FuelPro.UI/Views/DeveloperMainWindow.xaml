@@ -511,7 +511,7 @@
                                         <!-- Developer Cloud Auth Panel (Required for Primary Key Enrollment & Recovery) -->
                                         <Border Background="#F5F7FA" BorderBrush="#CFD8DC" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,12">
                                             <StackPanel>
-                                                <TextBlock Text="Developer Cloud Authentication (Required for Workstation Registration &amp; Operator Sync)" FontSize="12" FontWeight="SemiBold" Foreground="#37474F" Margin="0,0,0,8"/>
+                                                <TextBlock Text="Developer Cloud Authentication (Optional — Only required for Registering Unpaired PCs or Operator PIN Sync)" FontSize="12" FontWeight="SemiBold" Foreground="#37474F" Margin="0,0,0,8"/>
                                                 <Grid>
                                                     <Grid.ColumnDefinitions>
                                                         <ColumnDefinition Width="*"/>
@@ -1062,12 +1062,13 @@
                                                 </DataGridTemplateColumn.CellTemplate>
                                             </DataGridTemplateColumn>
                                             <DataGridTextColumn Header="Business Key" Binding="{Binding BusinessKey}" Width="*"/>
-                                            <DataGridTextColumn Header="Original ID" Binding="{Binding OriginalEntryId}" Width="90"/>
-                                            <DataGridTextColumn Header="Duplicate ID" Binding="{Binding DuplicateEntryId}" Width="90"/>
-                                            <DataGridTextColumn Header="Dup Created" Binding="{Binding DuplicateCreatedAt, StringFormat=dd-MMM-yy HH:mm}" Width="130"/>
-                                            <DataGridTextColumn Header="Nozzles" Binding="{Binding DuplicateNozzleCount}" Width="65"/>
-                                            <DataGridTextColumn Header="Debits" Binding="{Binding DuplicateDebitCount}" Width="55"/>
-                                            <DataGridTextColumn Header="Has Payment" Binding="{Binding DuplicateHasPayment}" Width="90"/>
+                                            <DataGridTextColumn Header="Keep ID" Binding="{Binding OriginalEntryId}" Width="75"/>
+                                            <DataGridTextColumn Header="Keep Coll" Binding="{Binding OriginalTotalCollection, StringFormat=₹{0:N0}}" Width="85"/>
+                                            <DataGridTextColumn Header="Keep Noz" Binding="{Binding OriginalNozzleCount}" Width="70"/>
+                                            <DataGridTextColumn Header="Dup ID" Binding="{Binding DuplicateEntryId}" Width="70"/>
+                                            <DataGridTextColumn Header="Dup Coll" Binding="{Binding DuplicateTotalCollection, StringFormat=₹{0:N0}}" Width="85"/>
+                                            <DataGridTextColumn Header="Dup Noz" Binding="{Binding DuplicateNozzleCount}" Width="65"/>
+                                            <DataGridTextColumn Header="Safety Check" Binding="{Binding SafetyStatus}" Width="160"/>
                                             <DataGridTemplateColumn Header="Action" Width="120">
                                                 <DataGridTemplateColumn.CellTemplate>
                                                     <DataTemplate>
@@ -1743,6 +1744,11 @@
                                     </StackPanel>
 
                                     <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+                                        <TextBox Text="{Binding FeatureSearchText, UpdateSourceTrigger=PropertyChanged}"
+                                                 Width="190" Height="32" Foreground="White" Background="#37474F"
+                                                 Padding="8,4" Margin="0,0,12,0" VerticalContentAlignment="Center"
+                                                 materialDesign:HintAssist.Hint="Search feature / key..."
+                                                 ToolTip="Filter features by key, name, category, or description"/>
                                         <TextBlock Text="Filter Role:" Foreground="#ECEFF1" VerticalAlignment="Center" Margin="0,0,8,0" FontSize="12"/>
                                         <ComboBox ItemsSource="{Binding FeatureRoleFilterOptions}" SelectedItem="{Binding SelectedFeatureRoleFilter}"
                                                   Width="110" Height="32" Foreground="White" Background="#37474F" Margin="0,0,12,0"/>
@@ -1794,10 +1800,19 @@
                                                 </Style>
                                             </DataGridTextColumn.ElementStyle>
                                         </DataGridTextColumn>
-                                        <DataGridTextColumn Header="Category" Binding="{Binding Category}" Width="140" IsReadOnly="True">
+                                        <DataGridTextColumn Header="Category" Binding="{Binding Category}" Width="125" IsReadOnly="True">
                                             <DataGridTextColumn.ElementStyle>
                                                 <Style TargetType="TextBlock">
                                                     <Setter Property="Foreground" Value="#CFD8DC"/>
+                                                </Style>
+                                            </DataGridTextColumn.ElementStyle>
+                                        </DataGridTextColumn>
+                                        <DataGridTextColumn Header="Feature Key" Binding="{Binding FeatureKey}" Width="210" IsReadOnly="True">
+                                            <DataGridTextColumn.ElementStyle>
+                                                <Style TargetType="TextBlock">
+                                                    <Setter Property="Foreground" Value="#90CAF9"/>
+                                                    <Setter Property="FontFamily" Value="Consolas"/>
+                                                    <Setter Property="FontSize" Value="12"/>
                                                 </Style>
                                             </DataGridTextColumn.ElementStyle>
                                         </DataGridTextColumn>

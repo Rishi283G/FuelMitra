@@ -122,7 +122,10 @@ public class DsmEntryService
         bool suppressChangeNotification = false,
         decimal productSales = 0m,
         decimal settledDebtorRepayments = 0m,
-        IReadOnlyDictionary<int, double>? mobileSubmittedOpeningReadings = null)
+        IReadOnlyDictionary<int, double>? mobileSubmittedOpeningReadings = null,
+        decimal oilSale = 0m,
+        decimal defSale = 0m,
+        bool? includeSettledRepaymentsInCollection = null)
     {
         var capCheck = _serviceProvider?.GetService<IComputerCapabilityService>()?.EnsureCanModifyOperationalData("Save DSM entry");
         if (capCheck != null && !capCheck.Success)
@@ -154,7 +157,8 @@ public class DsmEntryService
                         nozzleReadings, payment, debits, testingEntries, expenses, cashDenominations,
                         connectedPumpId, existingEntryId, startTime, endTime,
                         personalDebtors, khandharePetroleumEntries, qrPayments, connectedPumpIds,
-                        productSales, settledDebtorRepayments, mobileSubmittedOpeningReadings);
+                        productSales, settledDebtorRepayments, mobileSubmittedOpeningReadings,
+                        oilSale, defSale, includeSettledRepaymentsInCollection);
 
                     if (!txResult.Success || txResult.Data == null)
                     {
@@ -307,7 +311,9 @@ public class DsmEntryService
                 ConnectedPumpId = effectiveConnectedPumps.FirstOrDefault() > 0 ? effectiveConnectedPumps.FirstOrDefault() : null,
                 ConnectedPumpIdsJson = effectiveConnectedPumps.Count > 0 ? System.Text.Json.JsonSerializer.Serialize(effectiveConnectedPumps) : null,
                 StartTime = startTime,
-                EndTime = endTime
+                EndTime = endTime,
+                OilSale = oilSale,
+                DefSale = defSale
             };
 
             var saveResult = await _dsmRepo.SaveEntryAsync(entry);
@@ -360,6 +366,14 @@ public class DsmEntryService
             var fullResult = await _dsmRepo.GetFullEntryAsync(savedEntry.DsmEntryId);
             if (fullResult.Success && fullResult.Data != null)
             {
+                bool isUnifiedCalculation = ResolveIsUnifiedCalculation(
+                    includeSettledRepaymentsInCollection,
+                    dsmName,
+                    pumpId,
+                    effectiveConnectedPumps,
+                    shift.ShiftDate);
+                decimal effectiveProductSales = isUnifiedCalculation ? 0m : productSales;
+
                 var splitSettings = await ResolvePaymentSplitSettingsAsync(shiftType);
                 var calcDto = ToCalculationDto(
                     fullResult.Data,
@@ -371,9 +385,12 @@ public class DsmEntryService
                     personalDebtorsFallback: personalDebtors,
                     kpFallback: khandharePetroleumEntries,
                     qrFallback: qrPayments,
-                    productSales: productSales,
+                    productSales: effectiveProductSales,
                     settledDebtorRepayments: settledDebtorRepayments,
-                    splitSettings: splitSettings);
+                    splitSettings: splitSettings,
+                    oilSale: oilSale,
+                    defSale: defSale,
+                    includeSettledDebtorRepaymentsInCollection: isUnifiedCalculation);
 
                 var calc = _dsmCalculationService.Calculate(calcDto);
                 var totalConnectedGross = (decimal)effectiveConnectedPumps
@@ -425,8 +442,11 @@ public class DsmEntryService
                 }
 
                 var netGrossSales = savedEntry.GrossSales - groupTesting;
-                var salesLiability = netGrossSales + productSales;
+                var manualOilDef = isUnifiedCalculation ? (oilSale + defSale) : 0m;
+                var salesLiability = netGrossSales + effectiveProductSales + manualOilDef;
                 savedEntry.Mismatch = savedEntry.TotalCollection - (salesLiability + settledDebtorRepayments);
+                savedEntry.OilSale = oilSale;
+                savedEntry.DefSale = defSale;
                 await _dsmRepo.SaveEntryAsync(savedEntry);
 
                 // Automatic DSM Loss (Personal Debtor) handling based on shortage (no tolerance)
@@ -839,12 +859,23 @@ public class DsmEntryService
 
                     if (hasAnyChildRecords)
                     {
+                        bool isUnifiedCalculation = ResolveIsUnifiedCalculation(
+                            explicitFlag: null,
+                            primary.DsmName,
+                            primary.PumpId,
+                            primary.GetEffectiveConnectedPumpIds(),
+                            shiftDateForNozzles ?? primary.Shift?.ShiftDate);
+                        decimal effectiveProductSales = isUnifiedCalculation ? 0m : productSales;
+
                         var calcDto = DsmEntryCalculationBuilder.FromEntryGroup(
                             group,
                             splitSettings: splitSettings,
-                            productSales: productSales,
+                            productSales: effectiveProductSales,
                             settledDebtorRepayments: settledDebtorRepayments,
-                            dbNozzleToPump: dbNozzleToPump);
+                            dbNozzleToPump: dbNozzleToPump,
+                            oilSale: primary.OilSale,
+                            defSale: primary.DefSale,
+                            includeSettledDebtorRepaymentsInCollection: isUnifiedCalculation);
 
                         // Historical fallback for entries whose child nozzle rows are absent or zeroed while primary.GrossSales holds meter total
                         bool hasNonZeroNozzle = distinctNozzles.Any(n => n.Amount > 0 || n.ClosingReading > 0);
@@ -1239,6 +1270,25 @@ public class DsmEntryService
             .Sum(r => r.Amount);
     }
 
+    private bool ResolveIsUnifiedCalculation(
+        bool? explicitFlag,
+        string? dsmName,
+        int primaryPumpId,
+        IReadOnlyCollection<int>? connectedPumpIds,
+        DateTime? shiftDate)
+    {
+        if (explicitFlag.HasValue)
+            return explicitFlag.Value;
+
+        bool unifiedEnabled = _serviceProvider?.GetService<IFeatureToggleService>()?.IsFeatureEnabled("UnifiedDsmEntryEnabled", false) ?? false;
+        return DsmEntryCalculationBuilder.ResolveIsUnifiedCalculation(
+            unifiedEnabled,
+            dsmName,
+            primaryPumpId,
+            connectedPumpIds,
+            shiftDate);
+    }
+
     private static DsmEntryDto ToCalculationDto(
         DsmEntry entry,
         PaymentCollection? paymentFallback = null,
@@ -1251,7 +1301,10 @@ public class DsmEntryService
         List<DsmQrPaymentEntry>? qrFallback = null,
         decimal productSales = 0m,
         decimal settledDebtorRepayments = 0m,
-        DsmPaymentSplitSettings? splitSettings = null)
+        DsmPaymentSplitSettings? splitSettings = null,
+        decimal? oilSale = null,
+        decimal? defSale = null,
+        bool includeSettledDebtorRepaymentsInCollection = false)
     {
         return DsmEntryCalculationBuilder.FromEntryGroup(
             new[] { entry },
@@ -1264,7 +1317,10 @@ public class DsmEntryService
             kpFallback: kpFallback,
             qrFallback: qrFallback,
             productSales: productSales,
-            settledDebtorRepayments: settledDebtorRepayments);
+            settledDebtorRepayments: settledDebtorRepayments,
+            oilSale: oilSale,
+            defSale: defSale,
+            includeSettledDebtorRepaymentsInCollection: includeSettledDebtorRepaymentsInCollection);
     }
 
     public async Task<Result> PropagateNozzleReadingsAsync(DateTime startDate, string startShiftType)
@@ -1293,7 +1349,10 @@ public class DsmEntryService
         IEnumerable<int>? connectedPumpIds = null,
         decimal productSales = 0m,
         decimal settledDebtorRepayments = 0m,
-        IReadOnlyDictionary<int, double>? mobileSubmittedOpeningReadings = null)
+        IReadOnlyDictionary<int, double>? mobileSubmittedOpeningReadings = null,
+        decimal oilSale = 0m,
+        decimal defSale = 0m,
+        bool? includeSettledRepaymentsInCollection = null)
     {
         try
         {
@@ -1430,10 +1489,26 @@ public class DsmEntryService
                 entry.ConnectedPumpIdsJson = effectiveConnectedPumps.Count > 0 ? System.Text.Json.JsonSerializer.Serialize(effectiveConnectedPumps) : null;
                 entry.StartTime = startTime;
                 entry.EndTime = endTime;
+                entry.OilSale = oilSale;
+                entry.DefSale = defSale;
                 entry.UpdatedAt = DateTime.Now;
             }
             else
             {
+                var normalizedDsmName = (dsmName ?? string.Empty).Trim().ToLowerInvariant();
+                var duplicatePrimary = await context.Set<DsmEntry>()
+                    .AsNoTracking()
+                    .FirstOrDefaultAsync(e => e.ShiftId == shift.ShiftId
+                        && e.PumpId == pumpId
+                        && e.ReconciledToPumpId == null
+                        && e.DsmName != null
+                        && e.DsmName.Trim().ToLower() == normalizedDsmName);
+                if (duplicatePrimary != null)
+                {
+                    return Result<DsmEntry>.Fail(
+                        $"A DSM entry (#{duplicatePrimary.DsmEntryId}) already exists for '{dsmName}' on Pump {pumpId} ({shift.ShiftDate:dd-MMM-yyyy} Shift {shift.ShiftType}). Please edit the existing entry instead of creating a duplicate.");
+                }
+
                 entry = new DsmEntry
                 {
                     ShiftId = shift.ShiftId,
@@ -1443,6 +1518,8 @@ public class DsmEntryService
                     ConnectedPumpIdsJson = effectiveConnectedPumps.Count > 0 ? System.Text.Json.JsonSerializer.Serialize(effectiveConnectedPumps) : null,
                     StartTime = startTime,
                     EndTime = endTime,
+                    OilSale = oilSale,
+                    DefSale = defSale,
                     CreatedAt = DateTime.Now,
                     UpdatedAt = DateTime.Now
                 };
@@ -1582,6 +1659,14 @@ public class DsmEntryService
             {
                 var targetEntry = fullEntry ?? entry;
                 var splitSettings = await ResolvePaymentSplitSettingsAsync(shiftType);
+                bool isUnifiedCalculation = ResolveIsUnifiedCalculation(
+                    includeSettledRepaymentsInCollection,
+                    dsmName,
+                    pumpId,
+                    effectiveConnectedPumps,
+                    shift.ShiftDate);
+                decimal effectiveProductSales = isUnifiedCalculation ? 0m : productSales;
+
                 var calcDto = ToCalculationDto(
                     targetEntry,
                     paymentFallback: payment,
@@ -1592,9 +1677,12 @@ public class DsmEntryService
                     personalDebtorsFallback: personalDebtors,
                     kpFallback: khandharePetroleumEntries,
                     qrFallback: qrPayments,
-                    productSales: productSales,
+                    productSales: effectiveProductSales,
                     settledDebtorRepayments: settledDebtorRepayments,
-                    splitSettings: splitSettings);
+                    splitSettings: splitSettings,
+                    oilSale: oilSale,
+                    defSale: defSale,
+                    includeSettledDebtorRepaymentsInCollection: isUnifiedCalculation);
 
                 var calc = _dsmCalculationService.Calculate(calcDto);
                 var totalConnectedGross = (decimal)effectiveConnectedPumps
@@ -1652,8 +1740,11 @@ public class DsmEntryService
                 }
 
                 var netGrossSales = entry.GrossSales - groupTesting;
-                var salesLiability = netGrossSales + productSales;
+                var manualOilDef = isUnifiedCalculation ? (oilSale + defSale) : 0m;
+                var salesLiability = netGrossSales + effectiveProductSales + manualOilDef;
                 entry.Mismatch = entry.TotalCollection - (salesLiability + settledDebtorRepayments);
+                entry.OilSale = oilSale;
+                entry.DefSale = defSale;
                 entry.UpdatedAt = DateTime.Now;
 
                 // Automatic DSM Loss (Personal Debtor) handling based on shortage (no tolerance)
@@ -1749,6 +1840,8 @@ public class DsmEntryService
                     existingConnectedEntry.DsmName = dsmName;
                     existingConnectedEntry.StartTime = startTime;
                     existingConnectedEntry.EndTime = endTime;
+                    existingConnectedEntry.OilSale = 0m;
+                    existingConnectedEntry.DefSale = 0m;
                     existingConnectedEntry.UpdatedAt = DateTime.Now;
                     connectedEntry = existingConnectedEntry;
                 }
@@ -1762,6 +1855,8 @@ public class DsmEntryService
                         ReconciledToPumpId = entry.DsmEntryId,
                         StartTime = startTime,
                         EndTime = endTime,
+                        OilSale = 0m,
+                        DefSale = 0m,
                         CreatedAt = DateTime.Now,
                         UpdatedAt = DateTime.Now
                     };
@@ -2119,6 +2214,10 @@ public class DsmEntryService
         IReadOnlyDictionary<int, double>? mobileSubmittedOpeningReadings)
     {
         var authService = _serviceProvider?.GetService<AuthService>();
+        if (authService?.CurrentUser != null && authService.CurrentUser.ParsedRole == UserRole.Unknown)
+        {
+            return "Permission denied: Unrecognized user role cannot modify nozzle Opening Readings.";
+        }
         if (authService?.CurrentUser == null || authService.IsDeveloper || authService.IsOwner || !authService.IsManager)
         {
             return null;

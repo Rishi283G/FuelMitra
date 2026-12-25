@@ -10,7 +10,10 @@ public class DsmEntryDto
     public List<TestingEntryDto> TestingEntries { get; set; } = new();
     public List<CashDenominationDto> CashDenominations { get; set; } = new();
     public decimal ProductSales { get; set; } = 0m;
+    public decimal OilSale { get; set; } = 0m;
+    public decimal DefSale { get; set; } = 0m;
     public decimal SettledDebtorRepayments { get; set; } = 0m;
+    public bool IncludeSettledDebtorRepaymentsInCollection { get; set; } = false;
 }
 
 public class NozzleReadingDto

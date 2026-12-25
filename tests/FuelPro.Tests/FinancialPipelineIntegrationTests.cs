@@ -296,9 +296,9 @@ public class FinancialPipelineIntegrationTests : IDisposable
         //                    + (Bank Cash) 100 + (Cash in hand) 100 + (Debtors) 50 + (Expenses) 50 + (Testing) 50
         //                  = 3050
         // Sales = 3000
-        // Expected Mismatch = -1250 from report.Difference (DayTotalViewModel now faithfully preserves ReportService difference without override)
+        // Expected Mismatch = -1250 from report.Difference (DayTotalViewModel and DashboardViewModel both reflect canonical ReportService difference)
         Assert.Equal(-1250, dayTotalVm.Difference);
-        Assert.Equal(50, dashboardVm.TodayTotalMismatch);
+        Assert.Equal(-1250, dashboardVm.TodayTotalMismatch);
         Assert.Equal(-1050, ownerVm.TodayTotalMismatch);
 
     }

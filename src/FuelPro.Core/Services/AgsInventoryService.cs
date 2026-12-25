@@ -281,7 +281,7 @@ public class AgsInventoryService : IAgsInventoryService
                 if (tankNozzles.Count == 0)
                 {
                     tankNozzles = dynamicMappings
-                        .Where(m => string.Equals(m.FuelType, tank.FuelType, StringComparison.OrdinalIgnoreCase))
+                        .Where(m => FuelMatches(m.FuelType, tank.FuelType))
                         .OrderBy(m => m.NozzleNumber)
                         .Select(m => CreateItem(m.NozzleNumber, m.FuelType))
                         .ToList();
@@ -338,8 +338,8 @@ public class AgsInventoryService : IAgsInventoryService
                     }
                 }
 
-                var tankStock = import?.TankStocks?.FirstOrDefault(ts => string.Equals(ts.FuelType, tank.FuelType, StringComparison.OrdinalIgnoreCase));
-                var prevTankStock = prevImport?.TankStocks?.FirstOrDefault(ts => string.Equals(ts.FuelType, tank.FuelType, StringComparison.OrdinalIgnoreCase));
+                var tankStock = import?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, tank.FuelType));
+                var prevTankStock = prevImport?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, tank.FuelType));
 
                 double openingStock = (prevTankStock != null) ? prevTankStock.ClosingStockLitres : (tankStock?.OpeningStockLitres ?? 0.0);
                 var prov = ResolveMeasurementProvenance(tankStock, import, dailySummary?.ShiftBreakdownJson, shiftType, tank.FuelType);
@@ -348,6 +348,7 @@ public class AgsInventoryService : IAgsInventoryService
                 {
                     GroupName = $"{tank.FuelType} ({tank.TankName})",
                     FuelType = tank.FuelType,
+                    TankCapacityKL = tank.CapacityKL,
                     OpeningStock = openingStock,
                     FuelDispensed = dispensed,
                     TestingLitres = testingLitres,
@@ -539,6 +540,55 @@ public class AgsInventoryService : IAgsInventoryService
         groups.Add(hsdGroup3);
 
         return groups;
+    }
+
+    public async Task<Result<AgsShiftImport>> SaveClosingDipMeasurementsAsync(DateTime date, string closingShiftType, IEnumerable<NozzleGroupDto> dayGroups)
+    {
+        var normalizedShift = NormalizeShiftType(closingShiftType);
+        var shiftGroups = await BuildNozzleGroupsAsync(date.Date, normalizedShift, null);
+        var dayGroupList = (dayGroups ?? Enumerable.Empty<NozzleGroupDto>()).ToList();
+
+        foreach (var sg in shiftGroups)
+        {
+            var dg = dayGroupList.FirstOrDefault(d => string.Equals(d.GroupName, sg.GroupName, StringComparison.OrdinalIgnoreCase))
+                     ?? dayGroupList.FirstOrDefault(d => FuelMatches(d.FuelType, sg.FuelType));
+            if (dg == null) continue;
+
+            if (dg.TankCapacityKL.HasValue && !sg.TankCapacityKL.HasValue)
+            {
+                sg.TankCapacityKL = dg.TankCapacityKL;
+            }
+
+            if (dg.HasManualStockEntry && dg.ManualStock.HasValue)
+            {
+                sg.Dip = dg.Dip;
+                sg.ManualStock = dg.ManualStock;
+                sg.HasPhysicalDip = dg.HasPhysicalDip ?? true;
+                sg.HasManualDipEntry = dg.HasManualDipEntry || (dg.Dip.HasValue && dg.Dip.Value > 0.001);
+                sg.HasManualStockEntry = true;
+                sg.DipSource = dg.DipSource ?? "Manual";
+            }
+            else if (dg.HasManualDipEntry && dg.Dip.HasValue && (dg.Dip.Value > 0.001 || dg.HasPhysicalDip == true))
+            {
+                sg.ManualStock = null;
+                sg.Dip = dg.Dip;
+                sg.HasPhysicalDip = true;
+                sg.HasManualDipEntry = true;
+                sg.HasManualStockEntry = false;
+                sg.DipSource = "DipOnly";
+            }
+            else if (!dg.HasMeasurement)
+            {
+                sg.ManualStock = null;
+                sg.Dip = null;
+                sg.HasPhysicalDip = false;
+                sg.HasManualDipEntry = false;
+                sg.HasManualStockEntry = false;
+                sg.DipSource = null;
+            }
+        }
+
+        return await SaveAndPersistInventoryAsync(date.Date, normalizedShift, shiftGroups);
     }
 
     public async Task<Result<AgsShiftImport>> SaveAndPersistInventoryAsync(DateTime date, string shiftType, List<NozzleGroupDto> groups)
@@ -817,6 +867,16 @@ public class AgsInventoryService : IAgsInventoryService
             .ToList();
         var lastShift = sortedShifts.LastOrDefault();
 
+        AgsDailySummary? endDailySummary = null;
+        if (lastShift != null)
+        {
+            var endSummaryRes = await _agsRepo.GetDailySummaryAsync(lastShift.ImportDate.Date);
+            if (endSummaryRes.Success && endSummaryRes.Data != null)
+            {
+                endDailySummary = endSummaryRes.Data;
+            }
+        }
+
         var hsdTank = lastShift?.TankStocks?.FirstOrDefault(t => t.FuelType == "HSD");
         var msITank = lastShift?.TankStocks?.FirstOrDefault(t => t.FuelType == "MS-I");
         var msIITank = lastShift?.TankStocks?.FirstOrDefault(t => t.FuelType == "MS-II" || t.FuelType == "SPEED");
@@ -971,7 +1031,7 @@ public class AgsInventoryService : IAgsInventoryService
                 if (tankNozzles.Count == 0)
                 {
                     tankNozzles = dynamicMappings
-                        .Where(m => string.Equals(m.FuelType, tank.FuelType, StringComparison.OrdinalIgnoreCase))
+                        .Where(m => FuelMatches(m.FuelType, tank.FuelType))
                         .OrderBy(m => m.NozzleNumber)
                         .Select(m => CreateItem(m.NozzleNumber, m.FuelType))
                         .ToList();
@@ -1002,9 +1062,9 @@ public class AgsInventoryService : IAgsInventoryService
                 }
 
                 double testingLitres = 0;
-                if (loadedEntries != null && !isCng)
+                if (!isCng)
                 {
-                    foreach (var entry in loadedEntries)
+                    foreach (var entry in validEntries)
                     {
                         foreach (var t in entry.TestingEntries ?? Enumerable.Empty<TestingEntry>())
                         {
@@ -1025,16 +1085,17 @@ public class AgsInventoryService : IAgsInventoryService
                     receipts = tankers.Where(t => FuelMatches(t.FuelType, tank.FuelType)).Sum(t => t.Quantity);
                 }
 
-                var tankStock = lastShift?.TankStocks?.FirstOrDefault(ts => string.Equals(ts.FuelType, tank.FuelType, StringComparison.OrdinalIgnoreCase));
-                var prevTankStock = prevImport?.TankStocks?.FirstOrDefault(ts => string.Equals(ts.FuelType, tank.FuelType, StringComparison.OrdinalIgnoreCase));
+                var tankStock = lastShift?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, tank.FuelType));
+                var prevTankStock = prevImport?.TankStocks?.FirstOrDefault(ts => FuelMatches(ts.FuelType, tank.FuelType));
 
                 double openingStock = (prevTankStock != null) ? prevTankStock.ClosingStockLitres : (tankStock?.OpeningStockLitres ?? 0.0);
-                var prov = ResolveMeasurementProvenance(tankStock, lastShift, null, lastShift?.ShiftType ?? "", tank.FuelType);
+                var prov = ResolveMeasurementProvenance(tankStock, lastShift, endDailySummary?.ShiftBreakdownJson, lastShift?.ShiftType ?? "", tank.FuelType);
 
                 var groupDto = new NozzleGroupDto
                 {
                     GroupName = $"{tank.FuelType} ({tank.TankName})",
                     FuelType = tank.FuelType,
+                    TankCapacityKL = tank.CapacityKL,
                     OpeningStock = openingStock,
                     FuelDispensed = dispensed,
                     TestingLitres = testingLitres,
@@ -1110,9 +1171,9 @@ public class AgsInventoryService : IAgsInventoryService
             }
         }
 
-        var provMsI = ResolveMeasurementProvenance(msITank, lastShift, null, lastShift?.ShiftType ?? "", "MS-I");
-        var provHsd = ResolveMeasurementProvenance(hsdTank, lastShift, null, lastShift?.ShiftType ?? "", "HSD");
-        var provMsII = ResolveMeasurementProvenance(msIITank, lastShift, null, lastShift?.ShiftType ?? "", "MS-II");
+        var provMsI = ResolveMeasurementProvenance(msITank, lastShift, endDailySummary?.ShiftBreakdownJson, lastShift?.ShiftType ?? "", "MS-I");
+        var provHsd = ResolveMeasurementProvenance(hsdTank, lastShift, endDailySummary?.ShiftBreakdownJson, lastShift?.ShiftType ?? "", "HSD");
+        var provMsII = ResolveMeasurementProvenance(msIITank, lastShift, endDailySummary?.ShiftBreakdownJson, lastShift?.ShiftType ?? "", "MS-II");
 
         // Petrol (Tank 1)
         var msGroup1 = new NozzleGroupDto

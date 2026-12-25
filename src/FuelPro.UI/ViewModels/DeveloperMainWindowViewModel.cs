@@ -58,6 +58,7 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
     public ObservableCollection<AppFeatureSetting> FeatureSettings { get; } = new();
     public ObservableCollection<AppFeatureSetting> FilteredFeatureSettings { get; } = new();
     [ObservableProperty] private string _selectedFeatureRoleFilter = "All";
+    [ObservableProperty] private string _featureSearchText = "";
     public string[] FeatureRoleFilterOptions { get; } = { "All", "Manager", "Owner", "Global" };
     [ObservableProperty] private string _featureStatusMessage = "";
 
@@ -662,10 +663,13 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
     private async Task LoadCloudConfigAsync()
     {
         var settings = await _syncConfigService.GetSettingsAsync();
+        var effectiveApiKey = !string.IsNullOrWhiteSpace(settings.SupabaseApiKey)
+            ? settings.SupabaseApiKey
+            : settings.PortableRecoveredApiKey;
         SupabaseUrl = settings.SupabaseUrl;
-        SupabaseApiKey = settings.SupabaseApiKey;
+        SupabaseApiKey = effectiveApiKey;
         MaskedSupabaseUrl = settings.MaskedSupabaseUrl;
-        MaskedSupabaseApiKey = settings.MaskedSupabaseApiKey;
+        MaskedSupabaseApiKey = SyncSettings.MaskSecret(effectiveApiKey);
         StationId = settings.StationId;
         MachineId = settings.MachineId;
         ShortMachineId = settings.ShortMachineId;
@@ -2301,10 +2305,25 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
     {
         if (group == null) return;
 
+        if (group.IsAmbiguousConflict)
+        {
+            MessageBox.Show(
+                $"Automatic duplicate deletion is blocked for Shift {group.ShiftId} | Pump {group.PumpId} | DSM {group.DsmName}.\n\n" +
+                $"Reason: {group.AmbiguityReason}\n\n" +
+                $"Survivor #{group.OriginalEntryId} (Coll: ₹{group.OriginalTotalCollection:N2}, Nozzles: {group.OriginalNozzleCount})\n" +
+                $"Candidate #{group.DuplicateEntryId} (Coll: ₹{group.DuplicateTotalCollection:N2}, Nozzles: {group.DuplicateNozzleCount})\n\n" +
+                "Please inspect both entries manually before deleting any record.",
+                "Manual Review Required",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
+
         var confirm = MessageBox.Show(
             $"Delete duplicate DsmEntry {group.DuplicateEntryId}?\n\n" +
             $"DSM: {group.DsmName}  |  Pump: {group.PumpId}\n" +
-            $"Surviving entry: {group.OriginalEntryId} (created {group.OriginalCreatedAt:dd MMM yyyy})\n\n" +
+            $"Surviving entry: #{group.OriginalEntryId} (Coll: ₹{group.OriginalTotalCollection:N2}, Nozzles: {group.OriginalNozzleCount}, created {group.OriginalCreatedAt:dd MMM yyyy})\n" +
+            $"Deleting entry: #{group.DuplicateEntryId} (Coll: ₹{group.DuplicateTotalCollection:N2}, Nozzles: {group.DuplicateNozzleCount}, created {group.DuplicateCreatedAt:dd MMM yyyy})\n\n" +
             "This will permanently delete the duplicate and all its child rows.\n" +
             "The surviving record will not be affected.",
             "Confirm Delete Duplicate",
@@ -2449,6 +2468,19 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
         var selected = DuplicateDsmGroups.Where(g => g.IsSelected).ToList();
         if (selected.Count == 0) return;
 
+        var ambiguous = selected.Where(g => g.IsAmbiguousConflict).ToList();
+        if (ambiguous.Count > 0)
+        {
+            MessageBox.Show(
+                $"{ambiguous.Count} selected group(s) are flagged for manual review (both records hold collections/audits or distinct readings).\n\n" +
+                $"First conflict: {ambiguous[0].BusinessKey} — {ambiguous[0].AmbiguityReason}\n\n" +
+                "Deselect ambiguous groups or resolve them manually.",
+                "Manual Review Required",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+            return;
+        }
+
         var confirm = MessageBox.Show(
             $"Delete {selected.Count} selected duplicate DsmEntry record(s)?\n\n" +
             "This will permanently delete all selected duplicates and their child rows.\n" +
@@ -2483,6 +2515,46 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
     private async Task DeleteAllDsmEntriesAsync()
     {
         if (DuplicateDsmGroups.Count == 0) return;
+
+        if (DuplicateDsmGroups.Any(g => g.IsAmbiguousConflict))
+        {
+            var safeGroups = DuplicateDsmGroups.Where(g => !g.IsAmbiguousConflict).ToList();
+            if (safeGroups.Count == 0)
+            {
+                MessageBox.Show(
+                    "All detected DSM duplicate groups require manual review because both records hold significant data or audit links. Automatic batch deletion is blocked.",
+                    "Manual Review Required",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+
+            var confirmSafe = MessageBox.Show(
+                $"{DuplicateDsmGroups.Count - safeGroups.Count} ambiguous group(s) will be skipped for safety.\n\n" +
+                $"Delete only the {safeGroups.Count} verified safe duplicate DsmEntry record(s)?",
+                "Confirm Safe Duplicate Deletion",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            if (confirmSafe != MessageBoxResult.Yes) return;
+
+            var safePairs = safeGroups.Select(g => (g.DuplicateEntryId, g.OriginalEntryId)).ToList();
+            var safeResult = await _resolutionService.DeleteMultipleDuplicateDsmEntriesAsync(safePairs);
+            if (safeResult.Success)
+            {
+                foreach (var item in safeGroups)
+                    DuplicateDsmGroups.Remove(item);
+                IntegrityDsmDuplicates = DuplicateDsmGroups.Count;
+                UpdateDsmSelectionState();
+                IntegrityHasIssues = IntegrityDsmDuplicates > 0 || IntegrityDebitDuplicates > 0
+                    || IntegrityRepaymentDuplicates > 0 || IntegrityOrphans > 0;
+                IntegrityScanMessage = $"✅ {safeResult.Data}";
+            }
+            else
+            {
+                MessageBox.Show(safeResult.Error, "Delete Failed", MessageBoxButton.OK, MessageBoxImage.Error);
+            }
+            return;
+        }
 
         var confirm = MessageBox.Show(
             $"Delete ALL {DuplicateDsmGroups.Count} duplicate DsmEntry record(s)?\n\n" +
@@ -2794,9 +2866,16 @@ public partial class DsmEntryDuplicateGroupVm : ObservableObject
     public int ShiftId { get; set; }
     public DateTime OriginalCreatedAt { get; set; }
     public DateTime DuplicateCreatedAt { get; set; }
+    public int OriginalNozzleCount { get; set; }
+    public decimal OriginalTotalCollection { get; set; }
+    public bool OriginalHasPayment { get; set; }
     public int DuplicateNozzleCount { get; set; }
     public int DuplicateDebitCount { get; set; }
+    public decimal DuplicateTotalCollection { get; set; }
     public bool DuplicateHasPayment { get; set; }
+    public bool IsAmbiguousConflict { get; set; }
+    public string AmbiguityReason { get; set; } = string.Empty;
+    public string SafetyStatus => IsAmbiguousConflict ? $"Review: {AmbiguityReason}" : "Safe (complete survivor)";
     public string BusinessKey => $"Shift {ShiftId} | DSM: {DsmName} | Pump: {PumpId}";
 
     public static DsmEntryDuplicateGroupVm FromModel(DsmEntryDuplicateGroup g)
@@ -2811,9 +2890,15 @@ public partial class DsmEntryDuplicateGroupVm : ObservableObject
             ShiftId = g.OriginalRecord.ShiftId,
             OriginalCreatedAt = g.OriginalRecord.CreatedAt,
             DuplicateCreatedAt = dup.CreatedAt,
+            OriginalNozzleCount = g.OriginalNozzleCount,
+            OriginalTotalCollection = g.OriginalTotalCollection,
+            OriginalHasPayment = g.OriginalHasNonEmptyPayment,
             DuplicateNozzleCount = dup.NozzleReadings?.Count ?? 0,
             DuplicateDebitCount = dup.DebitEntries?.Count ?? 0,
-            DuplicateHasPayment = dup.PaymentCollection != null
+            DuplicateTotalCollection = g.DuplicateTotalCollection,
+            DuplicateHasPayment = g.DuplicateHasNonEmptyPayment,
+            IsAmbiguousConflict = g.IsAmbiguousConflict,
+            AmbiguityReason = g.AmbiguityReason
         };
     }
 }
@@ -3025,6 +3110,11 @@ public partial class DeveloperMainWindowViewModel
         FilterFeatures();
     }
 
+    partial void OnFeatureSearchTextChanged(string value)
+    {
+        FilterFeatures();
+    }
+
     [RelayCommand]
     public async Task LoadFeaturesAsync()
     {
@@ -3032,13 +3122,22 @@ public partial class DeveloperMainWindowViewModel
         try
         {
             var features = await _featureToggleService.GetAllFeaturesAsync();
-            var canonicalOpening = AppFeatureSetting.GetCanonicalDefaults()
-                .FirstOrDefault(f => string.Equals(f.FeatureKey, "Operations_AllowManagerEditOpeningReadings", StringComparison.OrdinalIgnoreCase));
-            if (canonicalOpening != null
-                && !features.Any(f => string.Equals(f.FeatureKey, canonicalOpening.FeatureKey, StringComparison.OrdinalIgnoreCase)))
+            var canonicalDefaults = AppFeatureSetting.GetCanonicalDefaults();
+            foreach (var requiredKey in new[] { "Operations_AllowManagerEditOpeningReadings", "UnifiedDsmEntryEnabled", "Reconciliation_IncludeDebtorRepayment" })
             {
-                features.Add(canonicalOpening);
+                var canonicalFeature = canonicalDefaults
+                    .FirstOrDefault(f => string.Equals(f.FeatureKey, requiredKey, StringComparison.OrdinalIgnoreCase));
+                if (canonicalFeature != null
+                    && !features.Any(f => string.Equals(f.FeatureKey, canonicalFeature.FeatureKey, StringComparison.OrdinalIgnoreCase)))
+                {
+                    features.Add(canonicalFeature);
+                }
             }
+            features = features
+                .OrderBy(f => f.TargetRole)
+                .ThenBy(f => f.Category)
+                .ThenBy(f => f.DisplayOrder)
+                .ToList();
             void UpdateUi()
             {
                 FeatureSettings.Clear();
@@ -3086,6 +3185,16 @@ public partial class DeveloperMainWindowViewModel
                 query = query.Where(f => string.Equals(f.TargetRole, filter, StringComparison.OrdinalIgnoreCase));
             }
 
+            if (!string.IsNullOrWhiteSpace(FeatureSearchText))
+            {
+                var search = FeatureSearchText.Trim();
+                query = query.Where(f =>
+                    (!string.IsNullOrEmpty(f.FeatureKey) && f.FeatureKey.Contains(search, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrEmpty(f.DisplayName) && f.DisplayName.Contains(search, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrEmpty(f.Category) && f.Category.Contains(search, StringComparison.OrdinalIgnoreCase)) ||
+                    (!string.IsNullOrEmpty(f.Description) && f.Description.Contains(search, StringComparison.OrdinalIgnoreCase)));
+            }
+
             foreach (var item in query)
             {
                 FilteredFeatureSettings.Add(item);
@@ -3122,6 +3231,31 @@ public partial class DeveloperMainWindowViewModel
             {
                 finalCalcFeature.IsEnabled = true;
                 MessageBox.Show("Final Calculation is a core module required to reconcile shifts and calculate day sales.", "Core Protection", MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+
+            var unifiedFeature = FeatureSettings.FirstOrDefault(f => string.Equals(f.FeatureKey, "UnifiedDsmEntryEnabled", StringComparison.OrdinalIgnoreCase));
+            if (unifiedFeature != null)
+            {
+                if (unifiedFeature.IsEnabled)
+                {
+                    var effectiveStationId = StationId;
+                    if (string.IsNullOrWhiteSpace(effectiveStationId) && _syncConfigService != null)
+                    {
+                        try
+                        {
+                            var syncSettings = await _syncConfigService.GetSettingsAsync();
+                            effectiveStationId = syncSettings.StationId;
+                        }
+                        catch { }
+                    }
+                    unifiedFeature.ConfigurationJson = !string.IsNullOrWhiteSpace(effectiveStationId)
+                        ? System.Text.Json.JsonSerializer.Serialize(new { scopedStationId = effectiveStationId.Trim() })
+                        : null;
+                }
+                else
+                {
+                    unifiedFeature.ConfigurationJson = null;
+                }
             }
 
             var success = await _featureToggleService.SaveFeaturesAsync(FeatureSettings);
@@ -3191,6 +3325,15 @@ public partial class DeveloperMainWindowViewModel
                 {
                     f.IsEnabled = false; // No morning/night split
                 }
+                else if (string.Equals(f.FeatureKey, "UnifiedDsmEntryEnabled", StringComparison.OrdinalIgnoreCase))
+                {
+                    f.IsEnabled = false; // Station-specific; never auto-enable via preset
+                    f.ConfigurationJson = null;
+                }
+                else if (string.Equals(f.FeatureKey, "Reconciliation_IncludeDebtorRepayment", StringComparison.OrdinalIgnoreCase))
+                {
+                    f.IsEnabled = false; // Independent reconciliation option; never auto-enable via preset
+                }
                 else
                 {
                     f.IsEnabled = true;
@@ -3202,6 +3345,17 @@ public partial class DeveloperMainWindowViewModel
         {
             foreach (var f in FeatureSettings)
             {
+                if (string.Equals(f.FeatureKey, "UnifiedDsmEntryEnabled", StringComparison.OrdinalIgnoreCase))
+                {
+                    f.IsEnabled = false; // Station-specific; must be explicitly enabled per station
+                    f.ConfigurationJson = null;
+                    continue;
+                }
+                if (string.Equals(f.FeatureKey, "Reconciliation_IncludeDebtorRepayment", StringComparison.OrdinalIgnoreCase))
+                {
+                    f.IsEnabled = false; // Independent reconciliation option; never auto-enable via preset
+                    continue;
+                }
                 f.IsEnabled = true;
             }
             FeatureStatusMessage = "Applied 'All Features Enabled' preset. Click 'Save All Features' to persist.";
@@ -4951,6 +5105,10 @@ public partial class DeveloperMainWindowViewModel
             {
                 DeviceManagementStatusMessage = _pairingService.LastListCacheNote ?? $"Offline — showing {StationDevices.Count} cached workstation(s).";
             }
+            else if (StationDevices.Count == 0 && !string.IsNullOrWhiteSpace(_pairingService.LastListError))
+            {
+                DeviceManagementStatusMessage = $"❌ {_pairingService.LastListError}";
+            }
 
             if (!string.IsNullOrWhiteSpace(previousSelectedMachine))
             {
@@ -5080,7 +5238,7 @@ public partial class DeveloperMainWindowViewModel
         IsDeveloperCloudAuthenticated = devSess != null;
         DeveloperCloudStatusMessage = devSess != null
             ? $"✅ Developer Cloud Session active ({devSess.Email}, expires {devSess.ExpiresAtUtc.ToLocalTime():HH:mm})"
-            : "Not signed in — sign in with your Rashtra Developer cloud account to register PCs or transfer Primary roles.";
+            : "Not signed in — role assignment, revocation, and re-authorization work directly from the Primary PC without Cloud sign-in.";
     }
 
     [RelayCommand]
@@ -5094,7 +5252,9 @@ public partial class DeveloperMainWindowViewModel
 
         var settings = await _syncConfigService.GetSettingsAsync();
         var effectiveUrl = !string.IsNullOrWhiteSpace(SupabaseUrl) ? SupabaseUrl : settings.SupabaseUrl;
-        var effectiveKey = !string.IsNullOrWhiteSpace(SupabaseApiKey) ? SupabaseApiKey : settings.SupabaseApiKey;
+        var effectiveKey = !string.IsNullOrWhiteSpace(SupabaseApiKey)
+            ? SupabaseApiKey
+            : (!string.IsNullOrWhiteSpace(settings.SupabaseApiKey) ? settings.SupabaseApiKey : settings.PortableRecoveredApiKey);
 
         var authRes = await _operatorSessionService.AuthenticateDeveloperAsync(
             effectiveUrl,

@@ -683,4 +683,107 @@ public class DebtorRepaymentAndKeyboardNavigationTests : IDisposable
         }
         return null;
     }
+
+    [Fact]
+    public async Task ApprovalQueue_UnifiedModeWithDebtorRepayment_PreviewAndSavedEntryHaveZeroMismatch()
+    {
+        await using (var db = _serviceProvider.GetRequiredService<FuelProDbContext>())
+        {
+            var unifiedFlag = await db.AppFeatureSettings.FirstOrDefaultAsync(f => f.FeatureKey == "UnifiedDsmEntryEnabled");
+            if (unifiedFlag != null)
+            {
+                unifiedFlag.IsEnabled = true;
+            }
+            else
+            {
+                db.AppFeatureSettings.Add(new AppFeatureSetting
+                {
+                    FeatureKey = "UnifiedDsmEntryEnabled",
+                    DisplayName = "Unified DSM Entry Mode",
+                    Category = "Operations",
+                    TargetRole = "Manager",
+                    IsEnabled = true
+                });
+            }
+            await db.SaveChangesAsync();
+        }
+        await ((FeatureToggleService)_serviceProvider.GetRequiredService<IFeatureToggleService>()).RefreshCacheAsync();
+
+        var queueVm = _serviceProvider.GetRequiredService<DsmApprovalQueueViewModel>();
+        var subId = Guid.NewGuid();
+        dynamic customColl = new System.Dynamic.ExpandoObject();
+        customColl.Cash = 6000.0;
+        customColl.UPI = 4000.0;
+        customColl.Card = 0.0;
+        customColl.PetroCard = 0.0;
+        customColl.CashDeposit = 0.0;
+        customColl.Others = 0.0;
+        customColl.Credit = 0.0;
+        customColl.Expense = 0.0;
+        customColl.ExpenseNotes = "";
+        customColl.Short = 0.0;
+        customColl.Excess = 0.0;
+        FakeSupabaseDsmService.CustomCollections[subId] = customColl;
+
+        var sub = new DsmPendingSubmission
+        {
+            Id = subId,
+            DsmName = "Unified",
+            ShiftDate = DateTime.Today,
+            ShiftType = "A",
+            PumpId = 1,
+            SubmittedAt = DateTime.UtcNow,
+            MetadataJson = JsonConvert.SerializeObject(new
+            {
+                formatVersion = 3,
+                debtorRepayments = new[]
+                {
+                    new { debtorName = "Acme Transport", paymentMode = "PhonePe", amount = 2500.0, notes = "Unified PhonePe Recovery" }
+                }
+            })
+        };
+
+        queueVm.SelectedSubmission = sub;
+        await Task.Delay(100);
+        while (queueVm.IsLoadingDetails) await Task.Delay(50);
+
+        queueVm.NozzleReadings.Clear();
+        queueVm.NozzleReadings.Add(new DsmNozzleRow { NozzleId = 1, FuelType = "MS-I", OpeningReading = 100.0, ClosingReading = 200.0, Rate = 100.0 }); // 10,000 gross
+        queueVm.NozzleReadings.Add(new DsmNozzleRow { NozzleId = 5, FuelType = "Speed", OpeningReading = 50.0, ClosingReading = 50.0, Rate = 100.0 });
+        queueVm.SubmissionTestingEntries.Clear();
+        queueVm.DebtorEntries.Clear();
+        queueVm.SubmissionExpenses.Clear();
+        queueVm.KhandhareEntries.Clear();
+        queueVm.QrPayments.Clear();
+
+        // Unified mode Option A: Cash + PhonePe represent ONLY fuel (6,000 + 4,000 = 10,000); repayment (2,500) is separate
+        queueVm.Cash2.Denom500 = 12; // 6,000
+        queueVm.CashAmount = 6000.0;
+        queueVm.CashDepositAmount = 0.0;
+        queueVm.PhonePeMorning = 4000.0;
+        queueVm.UpiAmount = 4000.0;
+        queueVm.CardAmount = 0.0;
+        queueVm.PetroCardAmount = 0.0;
+        queueVm.ExpenseAmount = 0.0;
+        queueVm.CreditAmount = 0.0;
+        queueVm.OthersAmount = 0.0;
+
+        typeof(DsmApprovalQueueViewModel).GetMethod("RecalculateTotals", BindingFlags.NonPublic | BindingFlags.Instance)?.Invoke(queueVm, null);
+
+        Assert.Equal(2500.0, queueVm.SettledDebtorRepaymentsTotal, precision: 2);
+        Assert.Equal(12500.0, queueVm.TotalCollections, precision: 2);
+        Assert.Equal(0.0, queueVm.MismatchAmount, precision: 2);
+        Assert.Equal(0.0, queueVm.ShortAmount, precision: 2);
+        Assert.Equal(0.0, queueVm.ExcessAmount, precision: 2);
+
+        await queueVm.ApproveCommand.ExecuteAsync(null);
+
+        using var verifyCtx = _serviceProvider.GetRequiredService<FuelProDbContext>();
+        var savedEntry = await verifyCtx.DsmEntries
+            .FirstOrDefaultAsync(e => e.DsmName == "Unified" && e.Shift != null && e.Shift.ShiftDate == DateTime.Today);
+
+        Assert.NotNull(savedEntry);
+        Assert.Equal(12500m, savedEntry!.TotalCollection);
+        Assert.Equal(0m, savedEntry.Mismatch);
+    }
 }

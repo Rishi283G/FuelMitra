@@ -376,7 +376,7 @@ public partial class FuelTankerEntryViewModel : ObservableObject
             }
 
             var inventoryService = App.Services.GetRequiredService<IAgsInventoryService>();
-            await inventoryService.PropagateInventoryCalculationsAsync(propagationStartDate, "B");
+            await inventoryService.PropagateInventoryCalculationsAsync(propagationStartDate, "A");
 
             FuelPro.Core.Services.DsmEntryService.RaiseInventoryChanged();
             FuelPro.Core.Services.DsmEntryService.RaiseDsmEntryChanged();
@@ -425,7 +425,7 @@ public partial class FuelTankerEntryViewModel : ObservableObject
                 await _context.SaveChangesAsync();
 
                 var inventoryService = App.Services.GetRequiredService<IAgsInventoryService>();
-                await inventoryService.PropagateInventoryCalculationsAsync(propagationStartDate, "B");
+                await inventoryService.PropagateInventoryCalculationsAsync(propagationStartDate, "A");
 
                 FuelPro.Core.Services.DsmEntryService.RaiseInventoryChanged();
                 FuelPro.Core.Services.DsmEntryService.RaiseDsmEntryChanged();
