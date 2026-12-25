@@ -828,21 +828,14 @@ public partial class DeveloperMainWindowViewModel : ObservableObject
             ShortInstallationId = currentSettings.ShortInstallationId;
             CurrentComputerRoleDisplay = currentSettings.ComputerRole;
 
-            // Register / refresh this workstation cleanly in StationDevices if sync & Developer Cloud Auth are active
+            // Register / refresh this workstation cleanly in StationDevices if sync is configured
             string registrationNote = string.Empty;
             if (_pairingService != null && SyncEnabled && !string.IsNullOrWhiteSpace(SupabaseUrl) && !string.IsNullOrWhiteSpace(SupabaseApiKey))
             {
-                if (_operatorSessionService?.CurrentDeveloperSession != null)
-                {
-                    var regRes = await _pairingService.EnsureDeviceRegisteredAsync(currentSettings.ComputerRole);
-                    registrationNote = regRes.Success
-                        ? $" Device enrolled as '{regRes.Data}'."
-                        : $" (Workstation registration pending: {regRes.Error})";
-                }
-                else
-                {
-                    registrationNote = " Sign in to Developer Cloud Auth below and click 'Register This PC' to enroll device key.";
-                }
+                var regRes = await _pairingService.EnsureDeviceRegisteredAsync(currentSettings.ComputerRole);
+                registrationNote = regRes.Success
+                    ? $" Device enrolled as '{regRes.Data}'."
+                    : $" (Workstation registration pending: {regRes.Error})";
             }
             if (_capabilityService != null)
             {
@@ -5091,7 +5084,20 @@ public partial class DeveloperMainWindowViewModel
 
         try
         {
+            var settings = await _syncConfigService.GetSettingsAsync();
             var devices = await _pairingService.ListStationDevicesAsync(StationId.Trim());
+            if (devices.Count == 0 &&
+                !_pairingService.LastListUsedOfflineCache &&
+                (string.Equals(_pairingService.LastListErrorCode, "DEVICE_NOT_REGISTERED", StringComparison.OrdinalIgnoreCase) ||
+                 string.Equals(_pairingService.LastListErrorCode, "DEVICE_KEY_NOT_ENROLLED", StringComparison.OrdinalIgnoreCase)))
+            {
+                var autoReg = await _pairingService.EnsureDeviceRegisteredAsync(CurrentComputerRoleDisplay);
+                if (autoReg.Success)
+                {
+                    devices = await _pairingService.ListStationDevicesAsync(StationId.Trim());
+                }
+            }
+
             var previousSelectedMachine = SelectedStationDevice?.MachineId;
 
             StationDevices.Clear();
@@ -5116,10 +5122,11 @@ public partial class DeveloperMainWindowViewModel
             }
             if (SelectedStationDevice == null && StationDevices.Count > 0)
             {
-                SelectedStationDevice = StationDevices[0];
+                SelectedStationDevice =
+                    StationDevices.FirstOrDefault(d => string.Equals(d.MachineId, settings.MachineId, StringComparison.OrdinalIgnoreCase))
+                    ?? StationDevices[0];
             }
 
-            var settings = await _syncConfigService.GetSettingsAsync();
             var self = StationDevices.FirstOrDefault(d => string.Equals(d.MachineId, settings.MachineId, StringComparison.OrdinalIgnoreCase));
             if (self != null)
             {
@@ -5163,29 +5170,72 @@ public partial class DeveloperMainWindowViewModel
     [RelayCommand]
     public async Task AssignSelectedDeviceRoleAsync()
     {
-        if (_pairingService == null || SelectedStationDevice == null)
-        {
-            DeviceManagementStatusMessage = "❌ Select a workstation first.";
-            return;
-        }
-
         if (string.IsNullOrWhiteSpace(SelectedDeviceRoleOption))
         {
             DeviceManagementStatusMessage = "❌ Choose a role (Primary, Secondary, or Tertiary).";
             return;
         }
 
-        DeviceManagementStatusMessage = $"⏳ Updating '{SelectedStationDevice.MachineName}' to {SelectedDeviceRoleOption}...";
-        var res = await _pairingService.UpdateDeviceRoleAsync(StationId, SelectedStationDevice.MachineId, SelectedDeviceRoleOption);
-        if (res.Success)
+        if (SelectedStationDevice != null && _pairingService != null)
         {
-            DeviceManagementStatusMessage = $"✅ Role updated to '{SelectedDeviceRoleOption}' for '{SelectedStationDevice.MachineName}'.";
+            DeviceManagementStatusMessage = $"⏳ Updating '{SelectedStationDevice.MachineName}' to {SelectedDeviceRoleOption}...";
+            var res = await _pairingService.UpdateDeviceRoleAsync(StationId, SelectedStationDevice.MachineId, SelectedDeviceRoleOption);
+            if (res.Success)
+            {
+                DeviceManagementStatusMessage = $"✅ Role updated to '{SelectedDeviceRoleOption}' for '{SelectedStationDevice.MachineName}'.";
+                await LoadStationDevicesAsync();
+            }
+            else
+            {
+                DeviceManagementStatusMessage = $"❌ {res.Error}";
+            }
+            return;
+        }
+
+        // No row selected (e.g., empty list or not yet registered) -> apply selected dropdown role directly to this PC
+        var settings = await _syncConfigService.GetSettingsAsync();
+        var effectiveKey = !string.IsNullOrWhiteSpace(settings.SupabaseApiKey)
+            ? settings.SupabaseApiKey
+            : settings.PortableRecoveredApiKey;
+        bool hasCloud = _pairingService != null &&
+                        !string.IsNullOrWhiteSpace(StationId) &&
+                        !string.IsNullOrWhiteSpace(settings.SupabaseUrl) &&
+                        !string.IsNullOrWhiteSpace(effectiveKey);
+
+        if (hasCloud)
+        {
+            DeviceManagementStatusMessage = $"⏳ Assigning '{SelectedDeviceRoleOption}' to this workstation...";
+            var regRes = await _pairingService!.EnsureDeviceRegisteredAsync(SelectedDeviceRoleOption);
+            if (!regRes.Success)
+            {
+                DeviceManagementStatusMessage = $"❌ {regRes.Error}";
+                return;
+            }
+
+            if (!string.Equals(regRes.Data, SelectedDeviceRoleOption, StringComparison.OrdinalIgnoreCase))
+            {
+                var roleRes = await _pairingService.UpdateDeviceRoleAsync(StationId, settings.MachineId, SelectedDeviceRoleOption);
+                if (!roleRes.Success)
+                {
+                    DeviceManagementStatusMessage = $"❌ {roleRes.Error}";
+                    await LoadStationDevicesAsync();
+                    return;
+                }
+            }
+
+            CurrentComputerRoleDisplay = SelectedDeviceRoleOption;
+            DeviceManagementStatusMessage = $"✅ Workstation role set to '{SelectedDeviceRoleOption}'.";
             await LoadStationDevicesAsync();
+            return;
         }
-        else
+
+        await _syncConfigService.SetDeviceAuthorizationAndRoleAsync(true, null, SelectedDeviceRoleOption);
+        CurrentComputerRoleDisplay = SelectedDeviceRoleOption;
+        if (_capabilityService != null)
         {
-            DeviceManagementStatusMessage = $"❌ {res.Error}";
+            await _capabilityService.RefreshAsync();
         }
+        DeviceManagementStatusMessage = $"✅ Local workstation role set to '{SelectedDeviceRoleOption}'.";
     }
 
     [RelayCommand]

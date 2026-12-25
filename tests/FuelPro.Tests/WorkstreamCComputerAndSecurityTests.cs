@@ -240,6 +240,30 @@ public class WorkstreamCComputerAndSecurityTests : IDisposable
                     }
                 }
 
+                if (action == "register_device")
+                {
+                    var reqRole = req["requested_role"]?.ToString() ?? "Secondary";
+                    lock (_gate)
+                    {
+                        var devices = _tables.GetOrAdd("StationDevices", _ => new List<JObject>());
+                        var existing = devices.FirstOrDefault(d =>
+                            string.Equals(d["station_id"]?.ToString(), st, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(d["MachineId"]?.ToString(), actorId, StringComparison.OrdinalIgnoreCase));
+                        if (existing != null)
+                        {
+                            var role = existing["Role"]?.ToString() ?? reqRole;
+                            return JsonOk(new { success = true, role, is_authorized = existing["IsAuthorized"]?.Value<bool>() ?? true });
+                        }
+                        bool hasPrim = devices.Any(d =>
+                            string.Equals(d["station_id"]?.ToString(), st, StringComparison.OrdinalIgnoreCase) &&
+                            string.Equals(d["Role"]?.ToString(), "Primary", StringComparison.OrdinalIgnoreCase) &&
+                            (d["IsAuthorized"]?.Value<bool>() ?? true));
+                        var effRole = (string.Equals(reqRole, "Primary", StringComparison.OrdinalIgnoreCase) && hasPrim) ? "Secondary" : reqRole;
+                        devices.Add(JObject.FromObject(new { station_id = st, MachineId = actorId, MachineName = req["machine_name"]?.ToString() ?? actorId, Role = effRole, IsAuthorized = true }));
+                        return JsonOk(new { success = true, role = effRole, is_authorized = true });
+                    }
+                }
+
                 if (action == "list_devices")
                 {
                     lock (_gate)
@@ -792,6 +816,13 @@ public class WorkstreamCComputerAndSecurityTests : IDisposable
 
         await devVm.ReauthorizeSelectedDeviceCommand.ExecuteAsync(null);
         Assert.True(server.GetRows("StationDevices").Single(d => d["MachineId"]?.ToString() == "PC-TERT")["IsAuthorized"]!.Value<bool>());
+
+        // 5. Assigning role with NO workstation selected in the grid applies directly to the current workstation (never says "Select a workstation first")
+        devVm.SelectedStationDevice = null;
+        devVm.SelectedDeviceRoleOption = "Primary";
+        await devVm.AssignSelectedDeviceRoleCommand.ExecuteAsync(null);
+        Assert.DoesNotContain("Select a workstation", devVm.DeviceManagementStatusMessage, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("Primary", server.GetRows("StationDevices").Single(d => d["MachineId"]?.ToString() == "PC-PRIM")["Role"]?.ToString());
     }
 
     [Fact]

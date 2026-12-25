@@ -72,6 +72,7 @@ public class StationPairingService
     public bool LastListUsedOfflineCache { get; private set; }
     public string? LastListCacheNote { get; private set; }
     public string? LastListError { get; private set; }
+    public string? LastListErrorCode { get; private set; }
 
     private static string ResolveEffectiveApiKey(SyncSettings settings) =>
         !string.IsNullOrWhiteSpace(settings.SupabaseApiKey)
@@ -400,6 +401,7 @@ public class StationPairingService
         LastListUsedOfflineCache = false;
         LastListCacheNote = null;
         LastListError = null;
+        LastListErrorCode = null;
         if (string.IsNullOrWhiteSpace(stationId)) return list;
 
         var normStation = stationId.Trim().ToUpperInvariant();
@@ -443,6 +445,7 @@ public class StationPairingService
 
             if (!resp.IsSuccessStatusCode)
             {
+                LastListErrorCode = obj?["code"]?.ToString();
                 LastListError = ExtractError(resp.StatusCode, obj, json, "load station workstations");
                 _logger.Warning("Failed to list station devices via Edge Function ({StatusCode}: {Error}); falling back to local cache.", (int)resp.StatusCode, LastListError);
                 return await LoadCachedDevicesAsync(normStation, list);
@@ -517,11 +520,6 @@ public class StationPairingService
                 string.IsNullOrWhiteSpace(effectiveApiKey))
             {
                 return Result<string>.Fail("Cloud connection and station identity must be configured before registering this computer.");
-            }
-
-            if (Sessions?.CurrentDeveloperSession == null)
-            {
-                return Result<string>.Fail("Developer Cloud Auth sign-in is required before registering a workstation or binding its cryptographic key.");
             }
 
             var normStation = settings.StationId.Trim().ToUpperInvariant();

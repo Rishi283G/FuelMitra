@@ -142,15 +142,27 @@ public class SecurityRemediationTests : IDisposable
 
                 if (action == "register_device")
                 {
-                    var bearer = req.Headers.Authorization?.Parameter ?? "";
-                    if (!bearer.StartsWith("DEV-JWT:", StringComparison.Ordinal))
-                        return Json(HttpStatusCode.Unauthorized, new { success = false, code = "DEVELOPER_JWT_REQUIRED", error = "Developer session required." });
-
                     var st = (body["station_id"]?.ToString() ?? "").Trim().ToUpperInvariant();
                     var mId = (body["machine_id"]?.ToString() ?? "").Trim();
-                    var role = body["requested_role"]?.ToString() ?? "Secondary";
-                    RegisterDevice(st, mId, role, body["public_key_spki"]!.ToString(), body["key_version"]?.Value<int>() ?? 1, true);
-                    return Json(HttpStatusCode.OK, new { success = true, role, is_authorized = true });
+                    var requestedRole = body["requested_role"]?.ToString() ?? "Secondary";
+                    if (Devices.TryGetValue(DevKey(st, mId), out var existingDev) &&
+                        existingDev["IsAuthorized"]?.Value<bool>() == false)
+                    {
+                        return Json(HttpStatusCode.Forbidden, new { success = false, code = "DEVICE_REVOKED", error = "This computer authorization was revoked." });
+                    }
+
+                    bool hasOtherPrimary = Devices.Values.Any(d =>
+                        string.Equals(d["station_id"]?.ToString(), st, StringComparison.OrdinalIgnoreCase) &&
+                        !string.Equals(d["MachineId"]?.ToString(), mId, StringComparison.OrdinalIgnoreCase) &&
+                        string.Equals(d["Role"]?.ToString(), "Primary", StringComparison.OrdinalIgnoreCase) &&
+                        d["IsAuthorized"]?.Value<bool>() == true);
+
+                    var effectiveRole = (string.Equals(requestedRole, "Primary", StringComparison.OrdinalIgnoreCase) && hasOtherPrimary)
+                        ? "Secondary"
+                        : requestedRole;
+
+                    RegisterDevice(st, mId, effectiveRole, body["public_key_spki"]!.ToString(), body["key_version"]?.Value<int>() ?? 1, true);
+                    return Json(HttpStatusCode.OK, new { success = true, role = effectiveRole, is_authorized = true });
                 }
             }
 
@@ -823,6 +835,26 @@ public class SecurityRemediationTests : IDisposable
         Assert.True(devSettings.SyncEnabled);
         Assert.Equal(validAnonKey, devSettings.SupabaseApiKey);
         Assert.Equal("PC-DPAPI-1", devSettings.MachineId);
+    }
+
+    [Fact]
+    public async Task DeviceRegistration_WorksWithoutDeveloperCloudLogin_AndRevokedCannotSelfRegister()
+    {
+        var sim = new HardenedEdgeSimulator();
+        var (sp, _, sess, _) = BuildNode(sim, "STATION-REG", "PC-NEW-1", "Primary");
+        using var _d1 = sp;
+
+        Assert.Null(sess.CurrentDeveloperSession);
+        var pairing = sp.GetRequiredService<StationPairingService>();
+
+        var regRes = await pairing.EnsureDeviceRegisteredAsync("Primary");
+        Assert.True(regRes.Success, regRes.Error);
+        Assert.Equal("Primary", regRes.Data);
+
+        // Revoking the device blocks subsequent register_device attempts
+        sim.Devices[HardenedEdgeSimulator.DevKey("STATION-REG", "PC-NEW-1")]["IsAuthorized"] = false;
+        var revokedReg = await pairing.EnsureDeviceRegisteredAsync("Primary");
+        Assert.False(revokedReg.Success);
     }
 }
 

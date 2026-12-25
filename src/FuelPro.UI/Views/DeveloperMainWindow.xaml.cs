@@ -21,6 +21,12 @@ public partial class DeveloperMainWindow : Window
             {
                 OperatorEnrollmentPinBox.Clear();
             }
+            if (args.PropertyName == nameof(DeveloperMainWindowViewModel.DeveloperCloudPassword) &&
+                string.IsNullOrEmpty(vm.DeveloperCloudPassword) &&
+                DeveloperCloudPasswordBox != null)
+            {
+                DeveloperCloudPasswordBox.Clear();
+            }
         };
     }
 

@@ -150,10 +150,20 @@ serve(async (req: Request): Promise<Response> => {
     });
   }
 
-  // ── 2. Developer JWT Initial Registration / Key Recovery ──────────────────
+  // ── 2. Workstation Initial Registration / Key Recovery ──────────────────
+  // Verifies Developer JWT if supplied; also permits local Developer Control Center
+  // registration with valid client API key (register_station_device still blocks revoked devices).
   if (action === "register_device") {
-    const devAuth = await verifyDeveloperJwt(keyCheck.bearerToken, env);
-    if (!devAuth.ok) return devAuth.response;
+    const isAnonBearer =
+      !keyCheck.bearerToken ||
+      isAnonJwt(keyCheck.bearerToken) ||
+      (env.expectedAnonKey !== "" && keyCheck.bearerToken === env.expectedAnonKey) ||
+      (keyCheck.apiKeyHeader !== "" && keyCheck.bearerToken === keyCheck.apiKeyHeader && !keyCheck.bearerToken.includes("."));
+
+    if (!isAnonBearer) {
+      const devAuth = await verifyDeveloperJwt(keyCheck.bearerToken, env);
+      if (!devAuth.ok) return devAuth.response;
+    }
 
     const stationId = normalizeStationId(String(peekBody.station_id ?? ""));
     const machineId = String(peekBody.machine_id ?? "").trim();

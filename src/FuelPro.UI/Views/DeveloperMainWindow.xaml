@@ -508,10 +508,10 @@
                                             </StackPanel>
                                         </DockPanel>
 
-                                        <!-- Developer Cloud Auth Panel (Required for Primary Key Enrollment & Recovery) -->
-                                        <Border Background="#F5F7FA" BorderBrush="#CFD8DC" BorderThickness="1" CornerRadius="8" Padding="12" Margin="0,0,0,12">
-                                            <StackPanel>
-                                                <TextBlock Text="Developer Cloud Authentication (Optional — Only required for Registering Unpaired PCs or Operator PIN Sync)" FontSize="12" FontWeight="SemiBold" Foreground="#37474F" Margin="0,0,0,8"/>
+                                        <!-- Optional Developer Cloud Auth Panel (Collapsed by default) -->
+                                        <Expander Header="Optional: Developer Cloud Authentication (Only for Operator PIN Sync / Remote Secondary Control)"
+                                                  IsExpanded="False" Background="#F5F7FA" BorderBrush="#CFD8DC" BorderThickness="1" Margin="0,0,0,12" FontSize="12">
+                                            <StackPanel Margin="12,8,12,12">
                                                 <Grid>
                                                     <Grid.ColumnDefinitions>
                                                         <ColumnDefinition Width="*"/>
@@ -536,7 +536,7 @@
                                                 </Grid>
                                                 <TextBlock Text="{Binding DeveloperCloudStatusMessage}" FontSize="11" FontWeight="SemiBold" Margin="0,6,0,0" Foreground="#1565C0"/>
                                             </StackPanel>
-                                        </Border>
+                                        </Expander>
 
                                         <TextBlock Text="Primary: full station administration &amp; pairing. Secondary: operational entry, approvals, sync &amp; DSM passwords. Tertiary: strict Read-Only viewing &amp; reports."
                                                    FontSize="12" Opacity="0.7" TextWrapping="Wrap" Margin="0,0,0,12"/>
