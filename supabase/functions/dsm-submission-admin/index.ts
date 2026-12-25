@@ -8,17 +8,92 @@
 
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import {
-  authenticateActor,
   corsHeaders,
+  isAnonJwt,
   jsonResponse,
   loadEnvConfig,
+  serviceRestFetch,
   serviceRpc,
   validateApiKeyHeaderWithFallback,
+  verifyDeveloperJwt,
   verifyDeviceRequestPoP,
+  verifyOperatorSessionToken,
+  type EnvConfig,
+  type VerifiedDevice,
+  type VerifiedOperator,
 } from "../_shared/security.ts";
 
 const ALLOWED_WORKSTATION_ROLES = new Set(["Primary", "Secondary"]);
 const ALLOWED_SUBMISSION_ACTORS = new Set<"Developer" | "Manager" | "Owner">(["Developer", "Manager", "Owner"]);
+
+async function authorizeSubmissionActor(
+  req: Request,
+  bearerToken: string,
+  apiKeyHeader: string,
+  env: EnvConfig,
+  device: VerifiedDevice,
+  body: Record<string, unknown>,
+): Promise<{ ok: true; actor: VerifiedOperator } | { ok: false; response: Response }> {
+  const isAnonBearer =
+    !bearerToken ||
+    isAnonJwt(bearerToken) ||
+    (env.expectedAnonKey !== "" && bearerToken === env.expectedAnonKey) ||
+    (apiKeyHeader !== "" && bearerToken === apiKeyHeader && !bearerToken.includes("."));
+
+  if (!isAnonBearer) {
+    const devAuth = await verifyDeveloperJwt(bearerToken, env);
+    if (!devAuth.ok) return devAuth;
+    return devAuth;
+  }
+
+  const opToken = (req.headers.get("x-pyrosync-operator-token") ?? "").trim();
+  if (opToken) {
+    const opAuth = await verifyOperatorSessionToken(req, env, device.stationId, device.machineId);
+    if (!opAuth.ok) return opAuth;
+    if (!ALLOWED_SUBMISSION_ACTORS.has(opAuth.actor.role)) {
+      return {
+        ok: false,
+        response: jsonResponse(403, {
+          success: false,
+          code: opAuth.actor.role === "Owner" ? "OWNER_READ_ONLY" : "OPERATOR_ROLE_FORBIDDEN",
+          error: `Account role '${opAuth.actor.role}' is not authorized for this operation.`,
+        }),
+      };
+    }
+    return opAuth;
+  }
+
+  // Allow unenrolled stations (no active StationOperators rows yet) to approve/reject DSM submissions
+  // using the ECDSA P-256 verified Primary/Secondary workstation identity.
+  const enrolledCheck = await serviceRestFetch(
+    env,
+    `StationOperators?station_id=eq.${encodeURIComponent(device.stationId)}&is_active=eq.true&select=id&limit=1`,
+    { method: "GET" },
+  );
+  if (enrolledCheck.ok) {
+    const enrolledRows = (await enrolledCheck.json()) as Array<Record<string, unknown>>;
+    if (Array.isArray(enrolledRows) && enrolledRows.length > 0) {
+      return {
+        ok: false,
+        response: jsonResponse(401, {
+          success: false,
+          code: "OPERATOR_SESSION_REQUIRED",
+          error: "Operator authentication session is required. Re-unlock with your station Manager or Owner PIN.",
+        }),
+      };
+    }
+  }
+
+  const fallbackUsername = String(body.approved_by ?? "").trim() || device.machineName || "Station Admin";
+  return {
+    ok: true,
+    actor: {
+      actorType: "OPERATOR",
+      username: fallbackUsername,
+      role: "Manager",
+    },
+  };
+}
 
 serve(async (req: Request): Promise<Response> => {
   if (req.method === "OPTIONS") {
@@ -46,13 +121,13 @@ serve(async (req: Request): Promise<Response> => {
   if (!deviceCheck.ok) return deviceCheck.response;
 
   const { body, device } = deviceCheck;
-  const actorCheck = await authenticateActor(
+  const actorCheck = await authorizeSubmissionActor(
     req,
     keyCheck.bearerToken,
+    keyCheck.apiKeyHeader,
     env,
     device,
-    ALLOWED_SUBMISSION_ACTORS,
-    keyCheck.apiKeyHeader,
+    body,
   );
   if (!actorCheck.ok) return actorCheck.response;
 

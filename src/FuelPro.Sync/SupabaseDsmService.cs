@@ -271,6 +271,7 @@ public class SupabaseDsmService
                 station_id = normStation,
                 machine_id = effectiveMachine,
                 submission_id = submissionId,
+                approved_by = (approvedBy ?? string.Empty).Trim(),
                 lock_id = lockId
             });
 

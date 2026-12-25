@@ -4,6 +4,7 @@
 
 import { serve } from "https://deno.land/std@0.224.0/http/server.ts";
 import { randomBytes } from "node:crypto";
+import bcrypt from "npm:bcryptjs@2.4.3";
 import {
   corsHeaders,
   hashOperatorPinPhc,
@@ -241,13 +242,58 @@ serve(async (req: Request): Promise<Response> => {
     );
 
     const opRows = opResp.ok ? ((await opResp.json()) as Array<Record<string, unknown>>) : [];
-    const op = Array.isArray(opRows) && opRows.length > 0 ? opRows[0] : null;
+    let op: Record<string, unknown> | null = Array.isArray(opRows) && opRows.length > 0 ? opRows[0] : null;
     const lockedUntil = op && typeof op.locked_until === "string" ? Date.parse(op.locked_until) : 0;
 
     let pinValid = false;
-    if (op && op.is_active === true && (!lockedUntil || lockedUntil <= Date.now()) && rawPin) {
-      pinValid = await verifyOperatorPinPhc(rawPin, String(op.pin_verifier ?? ""), env);
+    if (op) {
+      if (op.is_active === true && (!lockedUntil || lockedUntil <= Date.now()) && rawPin) {
+        pinValid = await verifyOperatorPinPhc(rawPin, String(op.pin_verifier ?? ""), env);
+      }
     } else if (rawPin) {
+      // Fallback for stations not yet enrolled in StationOperators: verify against synced public."Users"
+      const usersResp = await serviceRestFetch(
+        env,
+        `Users?station_id=eq.${encodeURIComponent(device.stationId)}&IsActive=eq.true&select=Username,Role,PinHash,IsActive`,
+        { method: "GET" },
+      );
+      if (usersResp.ok) {
+        const userRows = (await usersResp.json()) as Array<Record<string, unknown>>;
+        const matchedUser = (Array.isArray(userRows) ? userRows : []).find((u) => {
+          const uName = normalizeUsername(String(u.Username ?? ""));
+          const uRole = String(u.Role ?? "").trim();
+          return (
+            uName === usernameNorm &&
+            (uRole === "Admin" || uRole === "Manager" || uRole === "Owner")
+          );
+        });
+        if (matchedUser && typeof matchedUser.PinHash === "string" && matchedUser.PinHash.startsWith("$2")) {
+          if (bcrypt.compareSync(rawPin, matchedUser.PinHash)) {
+            const mappedRole = String(matchedUser.Role) === "Owner" ? "Owner" : "Manager";
+            const displayUser = String(matchedUser.Username ?? rawUsername).trim() || rawUsername;
+            const verifier = await hashOperatorPinPhc(rawPin, env);
+            await serviceRestFetch(env, "StationOperators?on_conflict=station_id,username_norm", {
+              method: "POST",
+              headers: { Prefer: "resolution=merge-duplicates" },
+              body: JSON.stringify({
+                station_id: device.stationId,
+                username_norm: usernameNorm,
+                display_username: displayUser,
+                role: mappedRole,
+                pin_verifier: verifier,
+                verifier_version: 1,
+                is_active: true,
+                updated_at: new Date().toISOString(),
+              }),
+            });
+            op = { display_username: displayUser, role: mappedRole };
+            pinValid = true;
+          }
+        }
+      }
+    }
+
+    if (!pinValid && rawPin) {
       // Constant-work dummy verify to avoid username enumeration timing side channel
       await verifyOperatorPinPhc(
         rawPin,

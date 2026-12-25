@@ -765,6 +765,13 @@ public class SecurityRemediationTests : IDisposable
         Assert.Contains("authorizeDeviceAdminAction", deviceAdminTs);
         Assert.Contains("FORBIDDEN_NOT_PRIMARY", deviceAdminTs);
         Assert.Contains("OWNER_READ_ONLY", deviceAdminTs);
+        Assert.Contains("Users?station_id=eq.", deviceAdminTs);
+
+        // dsm-submission-admin allows unenrolled stations via ECDSA Primary/Secondary PoP while requiring operator session when StationOperators are enrolled
+        var submissionAdminTs = File.ReadAllText(Path.Combine(repoRoot, "supabase", "functions", "dsm-submission-admin", "index.ts"));
+        Assert.Contains("authorizeSubmissionActor", submissionAdminTs);
+        Assert.Contains("StationOperators?station_id=eq.", submissionAdminTs);
+        Assert.Contains("OPERATOR_SESSION_REQUIRED", submissionAdminTs);
     }
 
     [Fact]
