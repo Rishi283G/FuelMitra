@@ -234,6 +234,18 @@ public class SecurityRemediationTests : IDisposable
                 return Json(HttpStatusCode.OK, new { success = true, key_version = nextVer });
             }
 
+            if (path.Contains("station-device-admin") && act == "check_and_heartbeat")
+            {
+                return Json(HttpStatusCode.OK, new
+                {
+                    success = true,
+                    registered = true,
+                    is_authorized = dev["IsAuthorized"]?.Value<bool>() ?? true,
+                    role = dev["Role"]?.ToString() ?? "Secondary",
+                    revocation_reason = dev["RevocationReason"]?.ToString()
+                });
+            }
+
             if (path.Contains("station-device-admin") && (act == "update_role" || act == "set_authorization" || act == "create_pairing_code"))
             {
                 var bearerHdrDev = req.Headers.Authorization?.Parameter ?? "";
@@ -255,9 +267,9 @@ public class SecurityRemediationTests : IDisposable
                         }
                     }
 
-                    if (devRole != "Primary")
+                    if (act == "create_pairing_code" && devRole != "Primary")
                     {
-                        return Json(HttpStatusCode.Forbidden, new { success = false, code = "FORBIDDEN_NOT_PRIMARY", error = "Only Primary or Developer may modify workstations." });
+                        return Json(HttpStatusCode.Forbidden, new { success = false, code = "FORBIDDEN_NOT_PRIMARY", error = "Only Primary may create pairing codes." });
                     }
                 }
 
@@ -571,10 +583,10 @@ public class SecurityRemediationTests : IDisposable
         sim.RegisterDevice("STATION-A", "PC-SEC-A", "Secondary", idSec.GetOrCreateDeviceKeyInfo().PublicKeySpkiBase64);
         sim.RegisterDevice("STATION-A", "PC-TERT-A", "Tertiary", idTert.GetOrCreateDeviceKeyInfo().PublicKeySpkiBase64);
 
-        // 1. Secondary cannot self-promote to Primary
+        // 1. Secondary cannot generate pairing codes without being Primary
         var secPairing = spSec.GetRequiredService<StationPairingService>();
-        var selfPromote = await secPairing.UpdateDeviceRoleAsync("STATION-A", "PC-SEC-A", "Primary");
-        Assert.False(selfPromote.Success);
+        var secPairingCode = await secPairing.GeneratePairingCodeWithBundleAsync();
+        Assert.False(secPairingCode.Success);
 
         // 2. Primary without operator/developer session CANNOT call DsmAuthAdminService
         await spPrim.GetRequiredService<AuthService>().LoginAsync("Admin", "1234");
@@ -748,24 +760,27 @@ public class SecurityRemediationTests : IDisposable
         int nonceIdx = sharedTs.IndexOf("consume_security_request_nonce", StringComparison.Ordinal);
         Assert.True(sigIdx > 0 && nonceIdx > sigIdx, "ECDSA signature verification MUST execute before nonce consumption.");
 
-        // station-device-admin allows Primary ECDSA PoP for update_role/set_authorization/create_pairing_code without Developer JWT
+        // station-device-admin allows active authorized workstations (Primary/Secondary/Tertiary) for update_role/set_authorization while still protecting create_pairing_code & Owner
         var deviceAdminTs = File.ReadAllText(Path.Combine(repoRoot, "supabase", "functions", "station-device-admin", "index.ts"));
-        Assert.Contains("authorizePrimaryOrDeveloperAction", deviceAdminTs);
+        Assert.Contains("authorizeDeviceAdminAction", deviceAdminTs);
         Assert.Contains("FORBIDDEN_NOT_PRIMARY", deviceAdminTs);
         Assert.Contains("OWNER_READ_ONLY", deviceAdminTs);
     }
 
     [Fact]
-    public async Task PrimaryWorkstation_CanAssignRolesAndRevokeWithoutDeveloperCloudLogin_WhileSecondaryAndOwnerRemainBlocked()
+    public async Task PrimarySecondaryAndTertiaryWorkstations_CanAssignRolesAndRevokeWithoutDeveloperCloudLogin_WhileOwnerRemainsBlocked()
     {
         var sim = new HardenedEdgeSimulator();
         var (spPrim, idPrim, sessPrim, _) = BuildNode(sim, "STATION-P", "PC-PRIM", "Primary");
         var (spSec, idSec, sessSec, _) = BuildNode(sim, "STATION-P", "PC-SEC", "Secondary");
+        var (spTert, idTert, sessTert, _) = BuildNode(sim, "STATION-P", "PC-TERT", "Tertiary");
         using var _d1 = spPrim;
         using var _d2 = spSec;
+        using var _d3 = spTert;
 
         sim.RegisterDevice("STATION-P", "PC-PRIM", "Primary", idPrim.GetOrCreateDeviceKeyInfo().PublicKeySpkiBase64);
         sim.RegisterDevice("STATION-P", "PC-SEC", "Secondary", idSec.GetOrCreateDeviceKeyInfo().PublicKeySpkiBase64);
+        sim.RegisterDevice("STATION-P", "PC-TERT", "Tertiary", idTert.GetOrCreateDeviceKeyInfo().PublicKeySpkiBase64);
 
         // Local Developer login ONLY (no DeveloperCloudSession, no OperatorCloudSession)
         Assert.True((await spPrim.GetRequiredService<AuthService>().LoginAsync("Developer", "9999")).Success);
@@ -783,14 +798,23 @@ public class SecurityRemediationTests : IDisposable
         var ownerRevoke = await primPairing.SetDeviceAuthorizationAsync("STATION-P", "PC-SEC", false, "Should fail");
         Assert.False(ownerRevoke.Success);
 
-        // Secondary without Developer Cloud JWT is still denied
+        // Secondary and Tertiary authorized workstations can ALSO assign roles and revoke/re-authorize without Cloud Dev Login
         var secPairing = spSec.GetRequiredService<StationPairingService>();
-        Assert.False((await secPairing.UpdateDeviceRoleAsync("STATION-P", "PC-SEC", "Primary")).Success);
-        Assert.False((await secPairing.SetDeviceAuthorizationAsync("STATION-P", "PC-PRIM", false, "Should fail")).Success);
+        Assert.True((await secPairing.UpdateDeviceRoleAsync("STATION-P", "PC-SEC", "Primary")).Success);
+        Assert.True((await secPairing.SetDeviceAuthorizationAsync("STATION-P", "PC-TERT", false, "Secondary revoke")).Success);
 
-        // Secondary WITH Developer Cloud JWT succeeds
-        sessSec.SetDeveloperSession(new DeveloperCloudSession("DEV-JWT:dev-1", "dev@pyrosync.app", DateTimeOffset.UtcNow.AddHours(1)));
-        Assert.True((await secPairing.UpdateDeviceRoleAsync("STATION-P", "PC-SEC", "Tertiary")).Success);
+        var tertPairing = spTert.GetRequiredService<StationPairingService>();
+        Assert.True((await tertPairing.SetDeviceAuthorizationAsync("STATION-P", "PC-TERT", true, null)).Success);
+        Assert.True((await tertPairing.UpdateDeviceRoleAsync("STATION-P", "PC-TERT", "Secondary")).Success);
+
+        // Re-authorized workstation clears local revocation flag on CheckDeviceAuthorizationAsync
+        var secCfg = spSec.GetRequiredService<SyncConfigService>();
+        await secCfg.SetDeviceAuthorizationAndRoleAsync(false, "Previously revoked", "Secondary");
+        Assert.True((await secCfg.GetSettingsAsync()).IsDeviceRevoked);
+
+        var checkRes = await secPairing.CheckDeviceAuthorizationAsync("STATION-P", "PC-SEC");
+        Assert.True(checkRes.IsAuthorized);
+        Assert.False((await secCfg.GetSettingsAsync()).IsDeviceRevoked);
     }
 
     [Fact]

@@ -304,16 +304,17 @@ public class StationPairingService
         try
         {
             var localSettings = await _configService.GetSettingsAsync();
-            if (localSettings.IsDeviceRevoked)
-            {
-                return (false, localSettings.DeviceRevocationReason ?? "Device access revoked by station administrator.");
-            }
+            var effectiveApiKey = ResolveEffectiveApiKey(localSettings);
 
             if (string.IsNullOrWhiteSpace(localSettings.SupabaseUrl) ||
-                string.IsNullOrWhiteSpace(localSettings.SupabaseApiKey) ||
+                string.IsNullOrWhiteSpace(effectiveApiKey) ||
                 string.IsNullOrWhiteSpace(stationId) ||
                 string.IsNullOrWhiteSpace(machineId))
             {
+                if (localSettings.IsDeviceRevoked)
+                {
+                    return (false, localSettings.DeviceRevocationReason ?? "Device access revoked by station administrator.");
+                }
                 return (true, null);
             }
 
@@ -332,7 +333,7 @@ public class StationPairingService
                 _configService.IdentityProvider,
                 Sessions,
                 localSettings.SupabaseUrl,
-                localSettings.SupabaseApiKey,
+                effectiveApiKey,
                 EdgeFunctionName,
                 "check_and_heartbeat",
                 normStation,
@@ -365,12 +366,17 @@ public class StationPairingService
 
             if (!resp.IsSuccessStatusCode)
             {
+                if (localSettings.IsDeviceRevoked)
+                {
+                    return (false, localSettings.DeviceRevocationReason ?? "Device access revoked by station administrator.");
+                }
                 return (true, null);
             }
 
             var resolvedRole = parsed?["role"]?.ToString();
-            if (!string.IsNullOrWhiteSpace(resolvedRole) &&
-                !string.Equals(localSettings.ComputerRole, resolvedRole, StringComparison.OrdinalIgnoreCase))
+            if (localSettings.IsDeviceRevoked ||
+                (!string.IsNullOrWhiteSpace(resolvedRole) &&
+                 !string.Equals(localSettings.ComputerRole, resolvedRole, StringComparison.OrdinalIgnoreCase)))
             {
                 await _configService.SetDeviceAuthorizationAndRoleAsync(true, null, resolvedRole);
             }

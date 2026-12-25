@@ -31,11 +31,12 @@ function getAllowedRoles(): Record<string, string> {
   return { Primary: "Primary", Secondary: "Secondary", Tertiary: "Tertiary" };
 }
 
-async function authorizePrimaryOrDeveloperAction(
+async function authorizeDeviceAdminAction(
   req: Request,
   keyCheck: { bearerToken: string; apiKeyHeader: string },
   env: EnvConfig,
   device: VerifiedDevice,
+  requirePrimary: boolean,
 ): Promise<{ ok: true; isDeveloper: boolean } | { ok: false; response: Response }> {
   const isAnonBearer =
     !keyCheck.bearerToken ||
@@ -65,18 +66,19 @@ async function authorizePrimaryOrDeveloperAction(
     }
   }
 
-  if (device.role !== "Primary") {
+  if (requirePrimary && device.role !== "Primary") {
     return {
       ok: false,
       response: jsonResponse(403, {
         success: false,
         code: "FORBIDDEN_NOT_PRIMARY",
-        error: "Only the active Primary workstation or verified Developer can modify workstation roles or authorization.",
+        error: "Only the active Primary workstation or verified Developer can create pairing codes.",
       }),
     };
   }
 
-  return { ok: true, isDeveloper: false };
+  // Verified active station workstation (Primary/Secondary/Tertiary) without Owner read-only session
+  return { ok: true, isDeveloper: !requirePrimary ? true : false };
 }
 
 serve(async (req: Request): Promise<Response> => {
@@ -553,7 +555,7 @@ serve(async (req: Request): Promise<Response> => {
 
   // 3f. Create Pairing Code (Primary ECDSA PoP or Developer JWT)
   if (action === "create_pairing_code") {
-    const actorAuth = await authorizePrimaryOrDeveloperAction(req, keyCheck, env, device);
+    const actorAuth = await authorizeDeviceAdminAction(req, keyCheck, env, device, true);
     if (!actorAuth.ok) return actorAuth.response;
 
     const cleanCode = String(body.pairing_code ?? "").trim().toUpperCase();
@@ -573,9 +575,9 @@ serve(async (req: Request): Promise<Response> => {
     return jsonResponse(200, res.data);
   }
 
-  // 3g. Update Role or Authorization (Primary ECDSA PoP or Developer JWT)
+  // 3g. Update Role or Authorization (Any authorized active workstation: Primary, Secondary, or Tertiary)
   if (action === "update_role" || action === "set_authorization") {
-    const actorAuth = await authorizePrimaryOrDeveloperAction(req, keyCheck, env, device);
+    const actorAuth = await authorizeDeviceAdminAction(req, keyCheck, env, device, false);
     if (!actorAuth.ok) return actorAuth.response;
 
     const isDeveloper = actorAuth.isDeveloper;
