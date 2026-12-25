@@ -2258,6 +2258,15 @@ public class SyncEngine : IDisposable, ISyncSaveCoordinator
                 {
                     settings = await _configService.GetSettingsAsync().ConfigureAwait(false);
                 }
+                else if (!string.IsNullOrWhiteSpace(settings.MachineId) &&
+                         (!string.IsNullOrWhiteSpace(settings.SupabaseApiKey) || !string.IsNullOrWhiteSpace(settings.PortableRecoveredApiKey)))
+                {
+                    var (verified, _) = await _pairingService.CheckDeviceAuthorizationAsync(settings.StationId, settings.MachineId).ConfigureAwait(false);
+                    if (verified)
+                    {
+                        settings = await _configService.GetSettingsAsync().ConfigureAwait(false);
+                    }
+                }
             }
 
             if (!settings.SyncEnabled || string.IsNullOrEmpty(settings.SupabaseUrl) || string.IsNullOrEmpty(settings.SupabaseApiKey))

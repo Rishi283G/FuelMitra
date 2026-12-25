@@ -489,6 +489,23 @@ public class SyncConfigService
         using var context = CreateDbContext();
         await SetMetaValueAsync(context, "Sync.IsDeviceRevoked", (!isAuthorized).ToString()).ConfigureAwait(false);
         await SetMetaValueAsync(context, "Sync.DeviceRevocationReason", isAuthorized ? "" : (revocationReason ?? "")).ConfigureAwait(false);
+        if (isAuthorized)
+        {
+            await SetMetaValueAsync(context, "Sync.RequiresReRegistration", "false").ConfigureAwait(false);
+            var apiKeyRaw = await GetMetaValueAsync(context, "Sync.SupabaseApiKey", "").ConfigureAwait(false);
+            var decryptedApiKey = Security.WindowsDpapiProtection.Unprotect(apiKeyRaw);
+            if (string.IsNullOrWhiteSpace(decryptedApiKey))
+            {
+                var stationId = StationIdNormalizer.Normalize(await GetMetaValueAsync(context, "Sync.StationId", "").ConfigureAwait(false));
+                var bundleRaw = await GetMetaValueAsync(context, "Sync.SupabaseClientKeyBundle", "").ConfigureAwait(false);
+                var recovered = Security.WindowsDpapiProtection.UnprotectStationPortableSecret(stationId, bundleRaw);
+                if (!string.IsNullOrWhiteSpace(recovered) &&
+                    !Security.PairingBootstrapCrypto.IsPrivilegedServiceRoleKey(recovered))
+                {
+                    await SetMetaValueAsync(context, "Sync.SupabaseApiKey", Security.WindowsDpapiProtection.Protect(recovered)).ConfigureAwait(false);
+                }
+            }
+        }
         if (ComputerRoleExtensions.TryParse(role, out var parsedRole))
         {
             await SetMetaValueAsync(context, "Sync.ComputerRole", parsedRole.ToRoleString()).ConfigureAwait(false);

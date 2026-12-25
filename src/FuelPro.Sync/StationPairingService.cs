@@ -370,10 +370,28 @@ public class StationPairingService
                 {
                     return (false, localSettings.DeviceRevocationReason ?? "Device access revoked by station administrator.");
                 }
+                if (localSettings.RequiresReRegistration)
+                {
+                    return (false, localSettings.IdentityDiagnostic ?? "Registration verification required on this workstation.");
+                }
                 return (true, null);
             }
 
             var resolvedRole = parsed?["role"]?.ToString();
+            bool serverConfirmedRegistered =
+                parsed?["registered"]?.Value<bool?>() == true &&
+                parsed?["is_authorized"]?.Value<bool?>() == true;
+
+            if (localSettings.RequiresReRegistration)
+            {
+                if (!serverConfirmedRegistered)
+                {
+                    return (false, localSettings.IdentityDiagnostic ?? "This workstation is not registered for the station.");
+                }
+                await _configService.SetDeviceAuthorizationAndRoleAsync(true, null, resolvedRole);
+                return (true, null);
+            }
+
             if (localSettings.IsDeviceRevoked ||
                 (!string.IsNullOrWhiteSpace(resolvedRole) &&
                  !string.Equals(localSettings.ComputerRole, resolvedRole, StringComparison.OrdinalIgnoreCase)))

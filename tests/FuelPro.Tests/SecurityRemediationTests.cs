@@ -880,5 +880,64 @@ public class SecurityRemediationTests : IDisposable
         var revokedReg = await pairing.EnsureDeviceRegisteredAsync("Primary");
         Assert.False(revokedReg.Success);
     }
+
+    [Fact]
+    public async Task RegisteredPrimaryWorkstation_ClearsRequiresReRegistrationAndUnlocksOperationsAndApprovals()
+    {
+        var sim = new HardenedEdgeSimulator();
+        var (sp, idPrim, _, _) = BuildNode(sim, "STATION-HEAL", "PC-PRIM-HEAL", "Primary");
+        using var _d1 = sp;
+
+        var validAnonKey = BuildJwtWithRole("anon");
+        var portableBundle = WindowsDpapiProtection.ProtectStationPortableSecret("STATION-HEAL", validAnonKey);
+
+        // Simulate stuck RequiresReRegistration + corrupted DPAPI key on an already-registered Primary workstation
+        using (var db = sp.GetRequiredService<FuelProDbContext>())
+        {
+            var reqMeta = await db.AppMeta.FirstAsync(m => m.Key == "Sync.RequiresReRegistration");
+            reqMeta.Value = "true";
+            var apiMeta = await db.AppMeta.FirstAsync(m => m.Key == "Sync.SupabaseApiKey");
+            apiMeta.Value = "dpapi:INVALID_CIPHER_FROM_OTHER_WINDOWS_PROFILE";
+            var bundleMeta = await db.AppMeta.FirstOrDefaultAsync(m => m.Key == "Sync.SupabaseClientKeyBundle");
+            if (bundleMeta == null)
+                db.AppMeta.Add(new AppMeta { Key = "Sync.SupabaseClientKeyBundle", Value = portableBundle });
+            else
+                bundleMeta.Value = portableBundle;
+            await db.SaveChangesAsync();
+            FuelProDbContext.InvalidateSyncMetadataCache();
+        }
+
+        var auth = sp.GetRequiredService<AuthService>();
+        Assert.True((await auth.LoginAsync("Admin", "1234")).Success);
+
+        var cfg = sp.GetRequiredService<SyncConfigService>();
+        var cap = sp.GetRequiredService<IComputerCapabilityService>();
+        await cap.RefreshAsync();
+        Assert.False(cap.IsAuthorizedDevice);
+        Assert.False(cap.CanModifyOperationalData);
+        Assert.False(cap.CanApproveDsmSubmissions);
+
+        // 1. Unregistered device on server does NOT clear RequiresReRegistration
+        var pairing = sp.GetRequiredService<StationPairingService>();
+        var unregCheck = await pairing.CheckDeviceAuthorizationAsync("STATION-HEAL", "PC-PRIM-HEAL");
+        Assert.False(unregCheck.IsAuthorized);
+        Assert.True((await cfg.GetSettingsAsync()).RequiresReRegistration);
+
+        // 2. Once registered and authorized on server, CheckDeviceAuthorizationAsync clears RequiresReRegistration,
+        // repairs DPAPI key for Admin, and unlocks operational writes & DSM approvals immediately.
+        sim.RegisterDevice("STATION-HEAL", "PC-PRIM-HEAL", "Primary", idPrim.GetOrCreateDeviceKeyInfo().PublicKeySpkiBase64);
+        var okCheck = await pairing.CheckDeviceAuthorizationAsync("STATION-HEAL", "PC-PRIM-HEAL");
+        Assert.True(okCheck.IsAuthorized, okCheck.Reason);
+
+        var healed = await cfg.GetSettingsAsync();
+        Assert.False(healed.RequiresReRegistration);
+        Assert.True(healed.SyncEnabled);
+        Assert.Equal(validAnonKey, healed.SupabaseApiKey);
+
+        Assert.True(cap.IsAuthorizedDevice);
+        Assert.False(cap.IsReadOnlyWorkstation);
+        Assert.True(cap.CanModifyOperationalData);
+        Assert.True(cap.CanApproveDsmSubmissions);
+    }
 }
 
